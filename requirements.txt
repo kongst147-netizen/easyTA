@@ -1,0 +1,18 @@
+# TA Data Viewer direct dependencies for Windows x64 and CPython 3.12.
+# Install requirements-lock.txt to reproduce the tested environment.
+# GUI / 交互绘图（.venv 实际安装 PySide6-Essentials，无 PySide6 元包）
+PySide6-Essentials==6.10.3
+shiboken6==6.10.3
+pyqtgraph==0.13.7
+# v3.2.4：移除 PyOpenGL（应用不用 OpenGL；pyqtgraph 的 RawImageWidget 会自动降级，
+# 打包 spec 本来就排除 OpenGL；源码模式启动因此少 import 约 2-4 s）。
+# 数值与三图渲染 / 导出（matplotlib Agg）
+numpy==2.0.2
+matplotlib==3.9.4
+# Windows 集成与 Origin 导出（originpro 依赖 OriginExt）
+pywin32==312
+OriginExt==1.2.5
+originpro==1.1.15
+# 打包（build_main.bat -> PyInstaller onedir）
+pyinstaller==6.22.0
+pyinstaller-hooks-contrib==2026.6

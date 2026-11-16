@@ -1,0 +1,22 @@
+{
+  "format": "TA Analyzer Project",
+  "version": 1,
+  "sources": [
+    {
+      "id": "s1",
+      "rel_path": "synthetic-ta.csv"
+    }
+  ],
+  "pipeline": [
+    {
+      "id": "n1",
+      "op": "background_subtract",
+      "inputs": [
+        "s1"
+      ],
+      "params": {
+        "n_first": 3
+      }
+    }
+  ]
+}

@@ -1,0 +1,37 @@
+# ---- Python ----
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+build/
+dist/
+*.log
+
+# ---- Local datasets and generated output ----
+/data/
+/outputs/
+
+# ---- 编辑器 / 系统 ----
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini
+
+# ---- 本地离线 wheel 与 spike 产物 ----
+.wheels/
+/spike/build/
+/spike/dist/
+
+# ---- 临时 ----
+/tmp/
+*.tmp
+
+# ---- 运行期图标缓存回退目录（icons.py 在 %TEMP% 不可写时使用）----
+.ta_ui_icons/
+ta_analyzer_ui_icons/

@@ -1,0 +1,12 @@
+* text=auto
+*.py   text eol=lf
+*.md   text eol=lf
+*.json text eol=lf
+*.csv  -text
+*.ufs  -text
+*.bat  text eol=crlf
+*.ps1  text eol=crlf
+*.png  binary
+*.ico  binary
+*.pptx binary
+*.xlsx binary

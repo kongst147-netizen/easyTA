@@ -1,0 +1,202 @@
+# -*- coding: utf-8 -*-
+"""右上动力学卡片（B2，b2-plan.md §2.3/§2.5）。
+
+objectName 契约：panel_tr / tr_plot / tr_scale_combo / tr_style_combo /
+tr_sel_entry / tr_show_check；坐标轴贴边按钮 tr_lock_btn / tr_auto_btn /
+tr_x_cur_btn / tr_x_all_btn（v1 _build_axis_buttons 语义）。
+
+横轴刻度：Lin 用自动刻度；Log 时数据先取 log10 再画（与 pyqtgraph 的
+PlotDataItem 日志模式等价，但由面板统一控制刻度文本，见 plotting.apply_time_axis）。
+"""
+import numpy as np
+from PySide6 import QtCore, QtGui, QtWidgets
+
+from ..i18n import t
+from ..plotting import (apply_time_axis, plot_to_data_y, set_axis_label,
+                        signal_label, transform_time_axes)
+from .profile import ProfilePanel, PickPlotWidget  # noqa: F401 - 导出给烟测/复用
+
+
+class KineticsPanel(ProfilePanel):
+    """Kinetics card: badge toolbar + plot + axis-hugging buttons."""
+
+    OBJECT_NAME = "panel_tr"
+    PLOT_NAME = "tr_plot"
+    TITLE_KEY = "tr_title"
+    WHICH = "tr"
+    # v3.7.3：右上图例独立成小浮窗，避免多条保留曲线挡住曲线本身。
+    FLOATING_LEGEND = True
+    HAS_SCALE = True
+    HAS_STYLE = True
+    SCALE_OPTIONS = (("Lin", "linear"), ("Log", "log"))
+    STYLE_OPTIONS = (("Line", "line"), ("L+Pt", "line_marker"),
+                     ("Points", "marker"))
+
+    def __init__(self, parent=None, lang="EN"):
+        super().__init__(parent, lang)
+        self._source_name = ""
+        self._source_wavelength = ""
+        self.source_label = QtWidgets.QLabel(self)
+        self.source_label.setObjectName("tr_current_source")
+        self.source_label.setTextFormat(QtCore.Qt.PlainText)
+        self.source_label.setSizePolicy(QtWidgets.QSizePolicy.Ignored,
+                                        QtWidgets.QSizePolicy.Fixed)
+        self.source_label.installEventFilter(self)
+        self.source_label.hide()
+        self.layout().insertWidget(1, self.source_label)
+
+    def set_current_source(self, dataset, wavelength=""):
+        name = str(getattr(dataset, "name", "") or "")
+        self._source_name = name
+        self._source_wavelength = wavelength
+        self.source_label.setToolTip(self._dataset_tip(dataset))
+        self._refresh_source_label()
+        self.source_label.setVisible(bool(name))
+
+    def _refresh_source_label(self):
+        if not self._source_name:
+            self.source_label.clear()
+            return
+        prefix = t(self._lang, "current") + " · "
+        suffix = " · " + self._source_wavelength
+        metrics = self.source_label.fontMetrics()
+        available = self.source_label.contentsRect().width()
+        name_width = max(0, available - metrics.horizontalAdvance(prefix + suffix))
+        name = metrics.elidedText(self._source_name, QtCore.Qt.ElideMiddle, name_width)
+        self.source_label.setText(prefix + name + suffix)
+
+    def _build_controls(self, layout):
+        label_font = self.font()
+        # Lin / Log（objectName 供冒烟断言）
+        self.scale_combo = QtWidgets.QComboBox(self.badge)
+        self.scale_combo.setObjectName("tr_scale_combo")
+        self.scale_combo.addItems([label for label, _value in self.SCALE_OPTIONS])
+        self.scale_combo.setMinimumWidth(60)
+        self.scale_combo.setFixedHeight(28)
+        self.scale_combo.currentIndexChanged.connect(self._emit_scale)
+        layout.addWidget(self.scale_combo)
+
+        # Line / L+Pt / Points
+        self.style_combo = QtWidgets.QComboBox(self.badge)
+        self.style_combo.setObjectName("tr_style_combo")
+        self.style_combo.addItems([label for label, _value in self.STYLE_OPTIONS])
+        self.style_combo.setMinimumWidth(82)
+        self.style_combo.setFixedHeight(28)
+        self.style_combo.currentIndexChanged.connect(self._emit_style)
+        layout.addWidget(self.style_combo)
+
+        # t: 输入框（显示当前波长，回车/双击跳转）
+        time_label = QtWidgets.QLabel("t:", self.badge)
+        time_label.setFont(label_font)
+        layout.addWidget(time_label)
+        self.sel_entry = QtWidgets.QLineEdit(self.badge)
+        self.sel_entry.setObjectName("tr_sel_entry")
+        self.sel_entry.setProperty("role", "numeric")
+        self.sel_entry.setFixedWidth(62)
+        self.sel_entry.setFixedHeight(28)
+        mono = QtGui.QFont()
+        mono.setFamilies(["Cascadia Mono", "Consolas", "monospace"])
+        mono.setStyleHint(QtGui.QFont.Monospace)
+        self.sel_entry.setFont(mono)
+        self.sel_entry.setAlignment(QtCore.Qt.AlignRight)
+        self.sel_entry.returnPressed.connect(self._emit_entry)
+        self.sel_entry.installEventFilter(self)
+        self._fit_entry_width("")
+        layout.addWidget(self.sel_entry)
+        unit_label = QtWidgets.QLabel("nm", self.badge)
+        unit_label.setFont(label_font)
+        layout.addWidget(unit_label)
+
+        # Cur 复选框
+        self.show_check = QtWidgets.QCheckBox("Cur", self.badge)
+        self.show_check.setObjectName("tr_show_check")
+        self.show_check.setChecked(True)
+        self.show_check.toggled.connect(self.show_changed.emit)
+        layout.addWidget(self.show_check)
+
+    # ---- 工具条 → 信号 ----
+    def _emit_scale(self, index):
+        self.scale_changed.emit(self.SCALE_OPTIONS[int(index)][1])
+
+    def _emit_style(self, index):
+        self.style_changed.emit(self.STYLE_OPTIONS[int(index)][1])
+
+    def _emit_entry(self):
+        text = self.sel_entry.text().strip()
+        if not text:
+            return
+        try:
+            value = float(text)
+        except ValueError:
+            return
+        if np.isfinite(value):
+            self.selection_entered.emit(value)
+
+    def eventFilter(self, obj, event):
+        if (obj is getattr(self, "source_label", None)
+                and event.type() in (QtCore.QEvent.Resize, QtCore.QEvent.FontChange)):
+            self._refresh_source_label()
+        if obj is getattr(self, "sel_entry", None) and event.type() == QtCore.QEvent.MouseButtonDblClick:
+            self._emit_entry()
+            return True
+        return super().eventFilter(obj, event)
+
+    def set_selection_text(self, wavelength):
+        """工具条输入框显示当前波长（v1 tr_sel_var: %.2f）。
+
+        v3.6.0：按字体实际宽度自适应，四位数的波长（如 1190.13）不再被截断。
+        """
+        text = "" if wavelength is None else "%.2f" % float(wavelength)
+        self.sel_entry.setText(text)
+        self._fit_entry_width(text)
+
+    def _fit_entry_width(self, text):
+        # QSS 给 QLineEdit 的内边距是 3px 9px（左右各 9）+ 1px 边；右对齐时
+        # 少留 1px 就会把首位数字裁掉，所以这里把 padding/border 单独加进去。
+        metrics = self.sel_entry.fontMetrics()
+        chrome = 18 + 2 + 8          # padding 18 + border 2 + 安全余量 8
+        width = metrics.horizontalAdvance(text or "0000.00") + chrome
+        self.sel_entry.setFixedWidth(max(62, min(int(width), 150)))
+
+    # ---- ProfilePanel 抽象实现 ----
+    def _map_x(self, values, state):
+        return transform_time_axes(values, state.view.tr_scale)
+
+    def _map_x_inverse(self, values, state):
+        # v3.3.5：绘图坐标 → 数据时间（log 轴是 10**value，不是再取 log10）。
+        # 旧实现误用 data_to_plot_y（data→plot），对数轴拖动时选点被二次取对数，
+        # marker 不跟鼠标。
+        return np.asarray(plot_to_data_y(values, state.view.tr_scale), dtype=float)
+
+    def _current_mask(self, x_plot, values):
+        return np.isfinite(x_plot) & np.isfinite(values)
+
+    def _map_range(self, xlim, state):
+        lo, hi = sorted(float(v) for v in xlim)
+        if state.view.tr_scale == "log":
+            positive = self._x_raw[np.isfinite(self._x_raw) & (self._x_raw > 0)]
+            floor = float(positive.min()) if positive.size else 1e-3
+            if lo <= 0:
+                lo = floor
+            if hi <= lo:
+                return (None, None)
+            return (float(np.log10(lo)), float(np.log10(hi)))
+        return (lo, hi)
+
+    def _apply_axes(self, state):
+        plot_item = self.plot_item
+        set_axis_label(plot_item, "bottom", t(state.lang, "time"),
+                       self._spec)
+        ylabel = getattr(self, "ylabel_override", None) or signal_label(
+            state.view.unit_scale)
+        set_axis_label(plot_item, "left", ylabel, self._spec)
+        x_range = plot_item.getViewBox().viewRange()[0]
+        apply_time_axis(plot_item, float(x_range[0]), float(x_range[1]),
+                        state.view.tr_scale, self._spec, side="bottom")
+
+    def retranslate(self, lang):
+        super().retranslate(lang)
+        if hasattr(self, "source_label"):
+            self._refresh_source_label()
+        self.plot_item.setLabel("bottom", t(lang, "time"))
+        self.plot_item.setLabel("left", signal_label(1000.0))

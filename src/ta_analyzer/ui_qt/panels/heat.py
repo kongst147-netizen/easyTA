@@ -1,0 +1,1020 @@
+# -*- coding: utf-8 -*-
+"""左上热图卡片（B2，b2-plan.md §1 行 2/3、§2.3/§2.5、§3）。
+
+结构：卡头 + PlotWidget(objectName `heat_view`) + 右侧 ColorBarItem；图像用
+ImageItem 显示，十字线用两条 InfiniteLine；鼠标点击/拖拽换算到最近
+wl_idx / t_idx 并发出 :attr:`picked` 信号。
+
+**网格方案（与 b2-plan §6 取舍一致）**：4 个 fixture 的波长/时间轴都不是均匀
+网格，且数据含 NaN，因此不能直接用 ImageItem 表达 `pcolormesh(shading="auto")`
+的 cell 边界。这里先用 :mod:`ta_analyzer.ui_qt.plotting` 的纯函数算出
+pcolormesh 语义的 cell 边界（非均匀网格 + per-wavelength 二维时间轴），再按当前
+绘图区像素尺寸栅格化成 RGBA（NaN→透明），最后交给 ImageItem 显示 —— matplotlib
+的 Agg 路径同样是在像素级栅格化 QuadMesh，因此显示语义一致而无需逐 quad 记录
+QPicture（后者在 10 万级 cell 时明显更慢）。数值 Z 原样保存在面板里供断言使用。
+"""
+import time
+
+import numpy as np
+from PySide6 import QtCore, QtGui, QtWidgets
+import pyqtgraph as pg
+
+from .. import icons
+from ..i18n import t
+from ..plotting import (WavelengthAxisItem, apply_plot_style,
+                        apply_wl_axis_mode, axis_band_at, cell_lut_indices,
+                        clip_span, colorize_cells, data_to_plot_y, heat_edges,
+                        heat_values, invalidate_scene_rects, log_tick_pairs,
+                        make_color_map, make_lut, pixel_cell_maps,
+                        plot_to_data_y, safe_axis_limits, set_axis_label,
+                        signal_label, transform_heat_y, ui_axis_label_font,
+                        ui_tick_font, wl_axis_label)
+from ..strings import ui_text
+from .profile import (PANEL_MIN_SIZE, PickPlotWidget, box_selection_item,
+                      range_tool_button)
+
+HEAT_LINE_GRAB_PX = 6            # v1 HEAT_LINE_GRAB_PX
+DRAG_DEBOUNCE = 0.02             # v1 DRAG_DEBOUNCE
+
+
+class HeatColorBarItem(pg.ColorBarItem):
+    """色标：不带 pyqtgraph 自带右键菜单。
+
+    双击编辑上下限由 HeatPanel._on_axis_double_click 命中场景矩形后发
+    color_range_requested（v3.3.4：ColorBarItem 是 PlotItem/GraphicsWidget，
+    双击事件不会派发到 mouseClickEvent，旧入口收不到事件）。
+    """
+
+    color_range_requested = QtCore.Signal()
+
+
+class HeatPanel(QtWidgets.QFrame):
+    """Heatmap card: PlotWidget + ImageItem + ColorBarItem + draggable crosshair."""
+
+    OBJECT_NAME = "panel_heat"
+    VIEW_NAME = "heat_view"
+    IMAGE_NAME = "heat_image"
+    COLORBAR_NAME = "heat_colorbar"
+    TITLE_KEY = "heat_title"
+
+    picked = QtCore.Signal(int, int)                 # wl_idx, t_idx
+    interaction_finished = QtCore.Signal()           # 点选/拖拽结束（app 补全量重绘）
+    scale_changed = QtCore.Signal(str)                # "linear" / "log"
+    color_range_requested = QtCore.Signal()
+    context_menu_requested = QtCore.Signal(object)   # global QPoint（B6 gap-ui）
+    axis_range_requested = QtCore.Signal(str)        # "x" / "y"（B6 gap-ui）
+
+    def __init__(self, parent=None, lang="EN", *, show_overlays=True):
+        super().__init__(parent)
+        self._lang = lang
+        self._show_overlays = show_overlays
+        self._spec = None
+        self._state = None
+        self._dataset = None
+        self._z = None
+        self._x = np.array([], dtype=float)
+        self._times = np.array([], dtype=float)
+        self._x_edges = None
+        self._y_edges_plot = None
+        self._data_limits = None
+        self._base_limits = None
+        self._zoom_limits = None
+        self._image_rect = None
+        self._levels = (-1.0, 1.0)
+        self._lut = make_lut("RdBu_r")
+        self._cmap_name = None
+        self._color_map = None
+        self._use_individual = False
+        self._log = False
+        self._pixel_size_cache = None
+        self._span_cache = None          # v3.3.2：上次栅格化用的可见范围
+        self._raster_refresh_pending = False
+        self._col_map = None
+        self._row_map = None
+        self._wl_idx = None
+        self._t_idx = None
+        self._crosshair = (None, None, False)
+        self._last_drag = 0.0
+        self._dragging = False
+        self._drag_zone = None
+        self._navigation_mode = None
+        self._navigation_start = None
+        self._box_rect = None
+
+        self.setObjectName(self.OBJECT_NAME)
+        self.setMinimumSize(*PANEL_MIN_SIZE)
+        layout = QtWidgets.QVBoxLayout(self)
+        # v3.3.1：保留 v3.3.0 的卡内网格（U2）；U1/U3 已按用户要求回退——
+        # 读数 chip 回到绘图区右上角浮层（v3.2.2 行为），不再有卡内顶栏。
+        layout.setContentsMargins(14, 10, 14, 12)
+        layout.setSpacing(8)
+
+        # v3.2.2：卡片不再有标题行；十字线读数 chip 改为浮在绘图区右上角
+        # （见下方 _place_readout），把整个卡头高度让给热图。
+
+        # 热图 X 轴与 v1 一致：位置/范围是 nm，eV 模式只换刻度文本
+        self.plot = PickPlotWidget(
+            axis_items={"bottom": WavelengthAxisItem("bottom")})
+        self.plot.setObjectName(self.VIEW_NAME)
+        self.plot.setMinimumHeight(180)
+        self.plot_item = self.plot.getPlotItem()
+        self.plot_item.setMenuEnabled(False)
+        self.plot_item.hideButtons()
+        self.view_box = self.plot_item.getViewBox()
+        self.view_box.setMouseEnabled(False, False)
+        self.view_box.setMenuEnabled(False)
+        layout.addWidget(self.plot, 1)
+        # 色标插入/布局变化会改变 view_box 的宽度，读数 chip 需要跟着重新定位
+        # （只监听 heat 面板 resize 不足以覆盖内部布局变化）。
+        self.view_box.sigResized.connect(
+            lambda *_args: self._place_readout(defer=True))
+        # v3.3.2：视图范围变化（编辑时间范围/缩放）后按新的可见范围重建栅格。
+        # render() 自身也会重建；这里兜底覆盖任何直接 setRange 的路径。
+        self.view_box.sigRangeChanged.connect(self._schedule_raster_refresh)
+
+        # 十字线读数 chip：绘图区右上角浮层（不占布局高度，不拦截鼠标）
+        self.readout_label = QtWidgets.QLabel("", self.plot.viewport())
+        self.readout_label.setObjectName("panel_heat_readout")
+        self.readout_label.setAlignment(QtCore.Qt.AlignRight
+                                        | QtCore.Qt.AlignVCenter)
+        self.readout_label.setAttribute(QtCore.Qt.WA_TransparentForMouseEvents,
+                                         True)
+        self.readout_label.hide()
+        self._readout_place_pending = False
+        self._build_navigation_tools()
+
+        self.image_item = pg.ImageItem(axisOrder="row-major")
+        self.image_item.setObjectName(self.IMAGE_NAME)
+        self.image_item.setZValue(0)
+        self.plot_item.addItem(self.image_item)
+
+        self.colorbar = HeatColorBarItem(
+            values=(0.0, 1.0), width=12,
+            colorMap=make_color_map(self._lut),
+            interactive=False, colorMapMenu=False)
+        self.colorbar.setObjectName(self.COLORBAR_NAME)
+        self.colorbar.setImageItem([], insert_in=self.plot_item)
+        self.colorbar.color_range_requested.connect(
+            lambda: self.color_range_requested.emit())
+        # B6 gap-ui：双击坐标轴编辑范围 + 右键菜单（Origin/PNG/Copy）
+        self.plot.double_clicked.connect(self._on_axis_double_click)
+        self.plot.setContextMenuPolicy(QtCore.Qt.CustomContextMenu)
+        self.plot.customContextMenuRequested.connect(self._emit_context_menu)
+
+        # 十字线（infinite、不可拖动；点击/拖拽由面板换算到最近采样点）
+        self.vline_wl = pg.InfiniteLine(
+            angle=90, movable=False,
+            pen=pg.mkPen("#E11D48", width=1, style=QtCore.Qt.DashLine))
+        self.vline_wl.setObjectName("heat_crosshair_wl")
+        self.vline_wl.setZValue(20)
+        self.hline_t = pg.InfiniteLine(
+            angle=0, movable=False,
+            pen=pg.mkPen("#E11D48", width=1, style=QtCore.Qt.DashLine))
+        self.hline_t.setObjectName("heat_crosshair_t")
+        self.hline_t.setZValue(20)
+        # 十字线本身不拦截鼠标：press 必须落到 PlotWidget 上，由面板按像素
+        # 距离判断是否抓住轴线（v1 同）。
+        for line in (self.vline_wl, self.hline_t):
+            try:
+                line.setAcceptedMouseButtons(QtCore.Qt.NoButton)
+            except Exception:       # noqa: BLE001 - 旧版 pyqtgraph 无此方法
+                pass
+        self.plot_item.addItem(self.vline_wl, ignoreBounds=True)
+        self.plot_item.addItem(self.hline_t, ignoreBounds=True)
+        self.vline_wl.setVisible(False)
+        self.hline_t.setVisible(False)
+
+        self._placeholder = pg.TextItem(anchor=(0.5, 0.5), color="#64748B")
+        self._placeholder.setZValue(30)
+        self.plot_item.addItem(self._placeholder, ignoreBounds=True)
+
+        self.plot.pressed.connect(self._on_pressed)
+        self.plot.dragged.connect(self._on_dragged)
+        self.plot.released.connect(self._on_released)
+        self.plot.hovered.connect(self._on_hovered)
+        self.plot.pointer_left.connect(self._on_pointer_left)
+        self.set_placeholder()
+        self.retranslate(lang)
+
+    def _build_navigation_tools(self):
+        self._navigation_bar = QtWidgets.QFrame(self.plot.viewport())
+        self._navigation_bar.setObjectName("range_group")
+        self._navigation_bar.setFrameShape(QtWidgets.QFrame.NoFrame)
+        layout = QtWidgets.QHBoxLayout(self._navigation_bar)
+        layout.setContentsMargins(4, 2, 4, 2)
+        layout.setSpacing(1)
+        self._navigation_buttons = {}
+        for mode, cursor in (("box", QtCore.Qt.CrossCursor),
+                             ("drag", QtCore.Qt.OpenHandCursor)):
+            button = range_tool_button(
+                self._navigation_bar, "heat_%s_btn" % mode, cursor)
+            button.clicked.connect(
+                lambda checked, mode=mode: self._set_navigation_mode(
+                    mode if checked else None))
+            layout.addWidget(button)
+            self._navigation_buttons[mode] = button
+        self._refresh_navigation_icons()
+
+        self.scale_combo = QtWidgets.QComboBox(self._navigation_bar)
+        self.scale_combo.setObjectName("heat_scale_combo")
+        self.scale_combo.addItem("Lin", "linear")
+        self.scale_combo.addItem("Log", "log")
+        self.scale_combo.setMinimumWidth(60)
+        self.scale_combo.setFixedHeight(28)
+        self.scale_combo.activated.connect(
+            lambda index: self.scale_changed.emit(self.scale_combo.itemData(index)))
+        layout.addWidget(self.scale_combo)
+
+    def _refresh_navigation_icons(self):
+        spec = self._spec or {}
+        normal = spec.get("muted") or spec.get("text") or "#64748B"
+        accent = spec.get("accent") or spec.get("tr") or "#2563EB"
+        for mode, button in self._navigation_buttons.items():
+            button.setIcon(icons.axis_range_icon(mode, normal, accent))
+
+    # ------------------------------------------------------------------ #
+    # 文案 / 主题
+    # ------------------------------------------------------------------ #
+    def retranslate(self, lang):
+        self._lang = lang
+        for mode, button in self._navigation_buttons.items():
+            tooltip = ui_text(lang, "heat_%s_tooltip" % mode)
+            button.setToolTip(tooltip)
+            button.setAccessibleName(tooltip)
+        scale_label = ui_text(lang, "heat_scale_tooltip")
+        self.scale_combo.setToolTip(scale_label)
+        self.scale_combo.setAccessibleName(scale_label)
+        if self._z is None:
+            self._placeholder.setText(t(lang, "open_prompt"))
+        else:
+            self._apply_labels()
+
+    def apply_plot_colors(self, spec):
+        """主题切换：刷背景/轴线/色标/十字线颜色（D2；图像颜色只由 LUT 决定）。"""
+        self._spec = spec
+        self._apply_plot_style(spec)
+        self._refresh_navigation_icons()
+        marker = pg.mkPen(spec["marker"], width=1, style=QtCore.Qt.DashLine)
+        self.vline_wl.setPen(marker)
+        self.hline_t.setPen(marker)
+        self._placeholder.setColor(spec["muted"])
+        if self._z is not None:
+            self._apply_labels()
+
+    def _apply_plot_style(self, spec):
+        apply_plot_style(self.plot, spec, boxed=True)
+        axis_pen = pg.mkPen(spec["axis"])
+        text_pen = pg.mkPen(spec["text"])
+        # v3.3.0（§1.5）：色标刻度 9pt 等宽数字、标题 9.5pt（plotting helper）。
+        tick_font = ui_tick_font()
+        for side in ("left", "right", "top", "bottom"):
+            axis = self.colorbar.getAxis(side)
+            if axis is None:
+                continue
+            axis.setPen(axis_pen)
+            axis.setTextPen(text_pen)
+            try:
+                axis.setStyle(tickFont=tick_font)
+            except Exception:       # noqa: BLE001 - 轴样式 API 差异时不影响渲染
+                pass
+        self._apply_colorbar_label(spec)
+
+    def _apply_colorbar_label(self, spec):
+        """色标轴标题：单位文案 + 9.5pt 轴标题字体（v3.3.0 §1.5）。"""
+        unit_scale = self._state.view.unit_scale if self._state else 1000.0
+        axis = self.colorbar.getAxis("left")
+        if axis is None:
+            return
+        axis.setLabel(signal_label(unit_scale), color=spec["text"])
+        try:
+            axis.label.setFont(ui_axis_label_font())
+        except Exception:           # noqa: BLE001 - LabelItem 实现差异
+            pass
+
+    # ------------------------------------------------------------------ #
+    # 全量渲染
+    # ------------------------------------------------------------------ #
+    def render(self, dataset, state, colors):
+        """全量重绘（LUT/色标/轴范围/刻度/十字线），同 b2-plan §2.3。"""
+        self._state = state
+        self._spec = colors
+        self._lang = state.lang
+        if dataset is None:
+            self.set_placeholder()
+            return
+        z, x_axis, y_axis, use_individual = heat_values(
+            dataset, state.view.unit_scale, state.view.heatmap_mode)
+        log = state.view.heatmap_time_scale == "log"
+        if (dataset is not self._dataset or use_individual != self._use_individual
+                or log != self._log):
+            self._zoom_limits = None
+            self._cancel_navigation()
+        self._dataset = dataset
+        self._z = np.asarray(z, dtype=float)
+        self._x = np.asarray(x_axis, dtype=float)
+        self._times = np.asarray(dataset.times, dtype=float)
+        self._use_individual = bool(use_individual)
+        self._log = log
+        self.scale_combo.setCurrentIndex(self.scale_combo.findData("log" if log else "linear"))
+        # ColorMap 构造（256×QColor）约 30 ms，只在色图真正变化时重建
+        if self._cmap_name != state.view.cmap_name or self._color_map is None:
+            self._lut = make_lut(state.view.cmap_name)
+            self._color_map = make_color_map(self._lut)
+            self.colorbar.setColorMap(self._color_map)
+            self._cmap_name = state.view.cmap_name
+
+        self._levels = self._resolve_levels(self._z, state)
+        self.colorbar.setLevels(self._levels)
+
+        self._x_edges, y_edges_data = heat_edges(self._x, y_axis, use_individual)
+        self._y_edges_plot = transform_heat_y(
+            y_edges_data, state.view.heatmap_time_scale)
+        finite_y = self._y_edges_plot[np.isfinite(self._y_edges_plot)]
+        y_limits = ((float(finite_y.min()), float(finite_y.max()))
+                    if finite_y.size else (-1.0, 1.0))
+        self._data_limits = ((float(np.nanmin(self._x_edges)),
+                              float(np.nanmax(self._x_edges))), y_limits)
+
+        self._apply_plot_style(colors)
+        self._apply_ranges(state)
+        self._pixel_size_cache = None
+        self._rebuild_pixels(force_maps=True)
+        self._apply_axes(state)
+        self._apply_labels()
+        self._update_readout()
+        self.update_crosshair(state.data.wl_idx, state.data.t_idx)
+        self._placeholder.setVisible(False)
+        self.image_item.setVisible(True)
+        self.colorbar.setVisible(True)
+        self._navigation_bar.setVisible(self._show_overlays)
+        self._place_readout()
+
+    def _resolve_levels(self, z, state):
+        """色标范围：vmin/vmax 优先；否则 = 有限值 min/max（同 v1 clim 自动范围）。"""
+        finite = z[np.isfinite(z)]
+        if finite.size:
+            auto_lo = float(np.min(finite))
+            auto_hi = float(np.max(finite))
+        else:
+            auto_lo, auto_hi = -1.0, 1.0
+        lo = auto_lo if state.ranges.vmin is None else float(state.ranges.vmin)
+        hi = auto_hi if state.ranges.vmax is None else float(state.ranges.vmax)
+        if not (np.isfinite(lo) and np.isfinite(hi)):
+            lo, hi = auto_lo, auto_hi
+        if lo > hi:
+            lo, hi = hi, lo
+        if lo == hi:
+            pad = max(abs(lo) * 0.05, 0.5)
+            lo -= pad
+            hi += pad
+        return (lo, hi)
+
+    def _visible_spans(self):
+        """当前视图可见范围 ∩ 数据边界（绘图坐标；log 模式为 log10 值）。
+
+        v3.3.2：栅格化只覆盖这个范围（而不是整段数据），保证缩放后每个屏幕
+        像素仍对应可见范围内最细的采样；返回 (x_lo, x_hi, y_lo, y_hi)。
+        """
+        if self._data_limits is None:
+            return None
+        try:
+            x_range, y_range = self.view_box.viewRange()
+        except Exception:       # noqa: BLE001 - 场景未就绪时退回数据范围
+            return None
+        x_limits, y_limits = self._data_limits
+        x_lo, x_hi = clip_span(x_range, *x_limits)
+        y_lo, y_hi = clip_span(y_range, *y_limits)
+        return (x_lo, x_hi, y_lo, y_hi)
+
+    def _update_image_rect(self, spans):
+        """按可见范围设置 ImageItem 的数据矩形（v3.3.2）。"""
+        x_lo, x_hi, y_lo, y_hi = spans
+        self._image_rect = (float(x_lo), float(y_lo),
+                            float(x_hi - x_lo), float(y_hi - y_lo))
+        return self._image_rect
+
+    def _schedule_raster_refresh(self, *_args):
+        """视图范围变化后延后一帧检查是否需要重建栅格（v3.3.2）。"""
+        if self._z is None or self._raster_refresh_pending:
+            return
+        self._raster_refresh_pending = True
+        QtCore.QTimer.singleShot(0, self._refresh_raster_after_range)
+
+    def _refresh_raster_after_range(self):
+        self._raster_refresh_pending = False
+        if self._z is None:
+            return
+        spans = self._visible_spans()
+        if spans is None or spans == self._span_cache:
+            return
+        self._rebuild_pixels()
+
+    def _apply_ranges(self, state):
+        """v1 redraw_heatmap 的轴范围逻辑：X 跟随 BL、Y 跟随 TR（common 模式）。"""
+        wavelengths = self._x
+        times = self._times
+        xlim = safe_axis_limits(
+            state.ranges.bl_xlim,
+            (float(np.nanmin(wavelengths)), float(np.nanmax(wavelengths))))
+        if self._use_individual:
+            y_lo, y_hi = self._data_limits[1]
+        else:
+            heat_tr_xlim = state.ranges.tr_xlim
+            t_lo, t_hi = (heat_tr_xlim if heat_tr_xlim is not None
+                          else (float(np.nanmin(times)), float(np.nanmax(times))))
+            t_lo, t_hi = safe_axis_limits(
+                (t_lo, t_hi),
+                (float(np.nanmin(times)), float(np.nanmax(times))))
+            if self._log:
+                positive = times[np.isfinite(times) & (times > 0)]
+                floor = float(positive.min()) if positive.size else 1e-3
+                if not np.isfinite(t_lo) or t_lo <= 0:
+                    t_lo = floor
+                if not np.isfinite(t_hi) or t_hi <= t_lo:
+                    t_hi = max(float(np.nanmax(times)), t_lo * 10.0)
+                y_lo, y_hi = float(np.log10(t_lo)), float(np.log10(t_hi))
+            else:
+                y_lo, y_hi = float(t_lo), float(t_hi)
+        if not np.isfinite(y_lo) or not np.isfinite(y_hi) or y_hi <= y_lo:
+            y_lo, y_hi = -1.0, 1.0
+        limits = (xlim, (y_lo, y_hi))
+        if limits != self._base_limits:
+            self._base_limits = limits
+            self._zoom_limits = None
+            self._cancel_navigation()
+        self._set_view_limits(self._zoom_limits or limits)
+
+    def _set_view_limits(self, limits):
+        x_range, y_range = limits
+        self.view_box.setRange(xRange=x_range, yRange=y_range, padding=0)
+        ticks = log_tick_pairs(*y_range) if self._log else None
+        self.plot_item.getAxis("left").setTicks(ticks)
+
+    def can_reset_zoom(self):
+        return self._zoom_limits is not None
+
+    def reset_zoom(self):
+        if self.can_reset_zoom():
+            self._zoom_limits = None
+            self._cancel_navigation()
+            self._set_view_limits(self._base_limits)
+
+    def _apply_axes(self, state):
+        plot_item = self.plot_item
+        set_axis_label(plot_item, "bottom", wl_axis_label(state.view.wl_mode),
+                       self._spec)
+        set_axis_label(plot_item, "left", t(self._lang, "time"), self._spec)
+        apply_wl_axis_mode(plot_item, state.view.wl_mode, self._spec,
+                           side="bottom")
+
+    def _apply_labels(self):
+        if self._state is None or self._spec is None:
+            return
+        self._apply_colorbar_label(self._spec)
+
+    # ------------------------------------------------------------------ #
+    # 像素栅格化 / 增量刷新
+    # ------------------------------------------------------------------ #
+    def _pixel_size(self):
+        size = self.view_box.size()
+        width = int(size.width())
+        height = int(size.height())
+        if width <= 8 or height <= 8:
+            return (800, 500)
+        return (max(128, min(1600, width)), max(128, min(1200, height)))
+
+    def _rebuild_pixels(self, force_maps=False):
+        """把 cell 数据栅格化成显示像素（改尺寸/改色标/改色图/改范围后调用）。
+
+        v3.3.2：栅格化范围 = 当前可见范围 ∩ 数据边界（不是整段数据）；可见范围
+        或控件像素尺寸变化时重建 col/row map，否则只重上色（改色标/色图）。
+        """
+        if self._z is None:
+            return
+        spans = self._visible_spans()
+        if spans is None:
+            return
+        size = self._pixel_size()
+        if force_maps or size != self._pixel_size_cache \
+                or spans != self._span_cache \
+                or self._col_map is None or self._row_map is None:
+            self._col_map, self._row_map = pixel_cell_maps(
+                self._x_edges, self._y_edges_plot, size[0], size[1],
+                x_span=spans[0:2], y_span=spans[2:4])
+            self._pixel_size_cache = size
+            self._span_cache = spans
+            self._update_image_rect(spans)
+        cell_indices = cell_lut_indices(self._z, self._levels)
+        rgba = colorize_cells(cell_indices, self._row_map, self._col_map,
+                              self._lut)
+        self.image_item.setImage(rgba, autoLevels=False)
+        x0, y0, width, height = self._image_rect
+        self.image_item.setRect(x0, y0, width, height)
+
+    def _place_readout(self, defer=True):
+        """把十字线读数与工具栏并排放在绘图区右上角。
+
+        resize/render 期间 view_box 的场景矩形可能还没随布局更新，因此默认延后
+        一帧再定位（与图例 overlay 的延后策略一致）；deferred 调用本身不再排期。
+        """
+        bar = getattr(self, "_navigation_bar", None)
+        if bar is None or not bar.isVisible():
+            return
+        if defer and not self._readout_place_pending:
+            self._readout_place_pending = True
+            QtCore.QTimer.singleShot(0, self._place_readout_deferred)
+            return
+        try:
+            rect = self.view_box.sceneBoundingRect()
+            left = self.plot.mapFromScene(rect.topLeft()).x()
+            top_right = self.plot.mapFromScene(rect.topRight())
+        except Exception:       # noqa: BLE001 - 场景未就绪时跳过定位
+            return
+        bar.adjustSize()
+        x = max(0, top_right.x() - bar.width() - 10)
+        y = max(0, top_right.y() + 8)
+        bar.move(x, y)
+        bar.raise_()
+        label = self.readout_label
+        if label.isVisible():
+            label.setWordWrap(False)
+            label.adjustSize()
+            available = max(1, top_right.x() - left)
+            if label.width() > available:
+                label.setWordWrap(True)
+                label.resize(available, label.heightForWidth(available))
+            label_x = x - label.width() - 6
+            label_y = y + (bar.height() - label.height()) // 2
+            if label_x < left:
+                label_x = max(left, top_right.x() - label.width() - 10)
+                label_y = y + bar.height() + 3
+            label.move(label_x, label_y)
+            label.raise_()
+
+    def _place_readout_deferred(self):
+        self._readout_place_pending = False
+        self._place_readout(defer=False)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if self._z is not None:
+            if self._pixel_size() != self._pixel_size_cache:
+                self._rebuild_pixels(force_maps=True)
+        self._place_readout()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._place_readout()
+
+    # ------------------------------------------------------------------ #
+    # 色标范围 / 色图（app 调用）
+    # ------------------------------------------------------------------ #
+    def set_color_levels(self, vmin, vmax):
+        """设置色标上下限并重上色（None 表示该项自动）。"""
+        self._levels = self._resolve_levels_from(vmin, vmax)
+        self.colorbar.setLevels(self._levels)
+        self._rebuild_pixels()
+
+    def _resolve_levels_from(self, vmin, vmax):
+        if self._z is None:
+            return (-1.0, 1.0)
+        finite = self._z[np.isfinite(self._z)]
+        auto_lo = float(np.min(finite)) if finite.size else -1.0
+        auto_hi = float(np.max(finite)) if finite.size else 1.0
+        lo = auto_lo if vmin is None else float(vmin)
+        hi = auto_hi if vmax is None else float(vmax)
+        if lo > hi:
+            lo, hi = hi, lo
+        if lo == hi:
+            pad = max(abs(lo) * 0.05, 0.5)
+            lo -= pad
+            hi += pad
+        return (lo, hi)
+
+    def set_cmap(self, cmap_name):
+        """切换色图：重建 LUT + 色标 + 图像。"""
+        self._lut = make_lut(cmap_name)
+        self._color_map = make_color_map(self._lut)
+        self._cmap_name = cmap_name
+        self.colorbar.setColorMap(self._color_map)
+        self._rebuild_pixels()
+
+    # ------------------------------------------------------------------ #
+    # 十字线 / 标记线
+    # ------------------------------------------------------------------ #
+    def _crosshair_time(self, wl_idx, t_idx):
+        if wl_idx is None or t_idx is None:
+            return None
+        wavelengths = self._x
+        times = self._times
+        if not (0 <= int(wl_idx) < wavelengths.size and 0 <= int(t_idx) < times.size):
+            return None
+        if self._use_individual:
+            individual = getattr(self._dataset, "chirp_individual_times", None)
+            if individual is not None:
+                matrix = np.asarray(individual, dtype=float)
+                if matrix.ndim == 2 and matrix.shape[0] == wavelengths.size \
+                        and matrix.shape[1] == times.size:
+                    return float(matrix[int(wl_idx), int(t_idx)])
+        return float(times[int(t_idx)])
+
+    def _update_readout(self):
+        """卡头 chip：有选择时显示 λ/t；无数据/无选择时隐藏（不占空白 pill）。"""
+        label = getattr(self, "readout_label", None)
+        if label is None:
+            return
+
+        def _clear():
+            label.setText("")
+            label.setVisible(False)
+
+        if self._z is None or not self._show_overlays:
+            _clear()
+            return
+        wl_idx, t_idx = self._wl_idx, self._t_idx
+        if (wl_idx is None or t_idx is None
+                or not (0 <= int(wl_idx) < self._x.size)):
+            _clear()
+            return
+        time_value = self._crosshair_time(int(wl_idx), int(t_idx))
+        if time_value is None or not np.isfinite(float(time_value)):
+            _clear()
+            return
+        label.setText("λ %.2f nm · t %.3f ps"
+                       % (float(self._x[int(wl_idx)]), float(time_value)))
+        label.setVisible(True)
+        self._place_readout()
+
+    def _marker_scene_rects(self):
+        """当前可见 marker 线的场景矩形（移动前抓取，供旧位置重绘用）。"""
+        rects = []
+        for line in (self.vline_wl, self.hline_t):
+            try:
+                if line.isVisible():
+                    rects.append(QtCore.QRectF(line.sceneBoundingRect()))
+            except Exception:       # noqa: BLE001 - 场景未就绪时跳过
+                continue
+        return rects
+
+    def update_crosshair(self, wl_idx, t_idx):
+        """把两条 marker 移到选中的采样点；show_crosshair=False 时隐藏。"""
+        show = bool(getattr(self._state.view, "show_crosshair", False)) \
+            if self._state is not None else False
+        self._wl_idx = wl_idx
+        self._t_idx = t_idx
+        x_value = None
+        time_value = self._crosshair_time(wl_idx, t_idx)
+        # v3.3.3：移动/隐藏前抓取旧位置，显式重绘（见 plotting.invalidate_scene_rects）
+        old_rects = self._marker_scene_rects()
+        if wl_idx is not None and 0 <= int(wl_idx) < self._x.size:
+            x_value = float(self._x[int(wl_idx)])
+        if x_value is None or time_value is None:
+            self.vline_wl.setVisible(False)
+            self.hline_t.setVisible(False)
+            self._crosshair = (None, None, False)
+            self._update_readout()
+            invalidate_scene_rects(self.plot, old_rects)
+            return
+        y_value = float(data_to_plot_y([time_value], self._log)[0])
+        self.vline_wl.setPos(x_value)
+        self.hline_t.setPos(y_value)
+        self.vline_wl.setVisible(show)
+        self.hline_t.setVisible(show and np.isfinite(y_value))
+        self._crosshair = (x_value, time_value, show)
+        self._update_readout()
+        invalidate_scene_rects(self.plot, old_rects)
+
+    # ------------------------------------------------------------------ #
+    # 鼠标交互：点选/拖拽 → picked(wl_idx, t_idx)
+    # ------------------------------------------------------------------ #
+    def _scene_inside(self, scene_pos):
+        return self.view_box.sceneBoundingRect().contains(scene_pos)
+
+    def _hover_zone(self, scene_pos):
+        """v1 _heat_hover_zone：返回 "x"/"y"/"both"/None（按屏幕像素距离）。"""
+        if self._state is None or not self._state.view.show_crosshair:
+            return None
+        if not self._scene_inside(scene_pos):
+            return None
+        if not self.vline_wl.isVisible():
+            return None
+        view = self.view_box
+        vline_scene = view.mapViewToScene(
+            QtCore.QPointF(float(self.vline_wl.value()), 0.0))
+        near_x = abs(scene_pos.x() - vline_scene.x()) <= HEAT_LINE_GRAB_PX
+        near_y = False
+        if self.hline_t.isVisible():
+            hline_scene = view.mapViewToScene(
+                QtCore.QPointF(0.0, float(self.hline_t.value())))
+            near_y = abs(scene_pos.y() - hline_scene.y()) <= HEAT_LINE_GRAB_PX
+        if near_x and near_y:
+            return "both"
+        if near_x:
+            return "x"
+        if near_y:
+            return "y"
+        return None
+
+    def pick_scene(self, scene_pos, zone=None):
+        """把场景坐标换算成最近的 (wl_idx, t_idx) 并发出 picked。
+
+        zone 为锁定方向（"x"/"y"/"both"）；不传时按当前位置 hover zone 推断。
+        空白处/十字线不可见时返回 None（不移动任何选择）。
+        """
+        if self._z is None or self._state is None:
+            return None
+        if not self._scene_inside(scene_pos):
+            return None
+        if zone is None:
+            zone = self._drag_zone or self._hover_zone(scene_pos)
+        if zone is None:
+            return None
+        view_pos = self.view_box.mapSceneToView(scene_pos)
+        x_data = float(view_pos.x())
+        y_plot = float(view_pos.y())
+        if not (np.isfinite(x_data) and np.isfinite(y_plot)):
+            return None
+        # 视图坐标是绘图坐标（log 轴存的是 log10），先反变换回数据时间
+        time_data = float(plot_to_data_y([y_plot], self._log)[0])
+        if not np.isfinite(time_data):
+            return None
+        wl_idx = self._wl_idx
+        t_idx = self._t_idx
+        if zone != "y" and self._x.size:
+            wl_idx = int(np.argmin(np.abs(self._x - x_data)))
+        if zone != "x" and self._times.size:
+            t_idx = int(np.argmin(np.abs(self._times - time_data)))
+        if wl_idx is None or t_idx is None:
+            return None
+        self.picked.emit(int(wl_idx), int(t_idx))
+        return (int(wl_idx), int(t_idx))
+
+    def drag_zone(self):
+        """当前锁定的拖动方向（只读；未拖动时为 None）。"""
+        return self._drag_zone
+
+    def _on_pressed(self, scene_pos):
+        """按下时锁定方向；空白/隐藏状态完全不响应（v1 _on_heat_press）。"""
+        self._drag_zone = None
+        self._dragging = False
+        if self._navigation_mode is not None:
+            self._start_navigation(scene_pos)
+            self._update_cursor(scene_pos)
+            return
+        self._update_cursor(scene_pos)
+        zone = self._hover_zone(scene_pos)
+        if zone is None:
+            return
+        self._drag_zone = zone
+        self._dragging = True
+        self._last_drag = 0.0
+        self.pick_scene(scene_pos, zone)
+
+    def _on_dragged(self, scene_pos):
+        if self._navigation_mode is not None:
+            self._navigate(scene_pos)
+            return
+        if self._drag_zone is None:
+            return
+        now = time.monotonic()
+        if now - self._last_drag < DRAG_DEBOUNCE:
+            return
+        self._last_drag = now
+        self._dragging = True
+        # 关键：整个拖动过程只用按下时锁定的方向，不按当前位置重算 zone；
+        # 否则横拖竖线时新位置靠近横线，zone 会翻成 "y" 导致只改时间。
+        self.pick_scene(scene_pos, self._drag_zone)
+
+    def _on_released(self, scene_pos):
+        if self._navigation_mode is not None:
+            self._navigate(scene_pos, finished=True)
+            return
+        zone = self._drag_zone
+        if zone is None:
+            self._dragging = False
+            return
+        # 松手位置也生效（20ms 节流可能丢最后一帧），随后 app 全量重绘
+        self.pick_scene(scene_pos, zone)
+        self._dragging = False
+        self._drag_zone = None
+        self.interaction_finished.emit()
+
+    def is_dragging(self):
+        return bool(self._dragging)
+
+    def crosshair_scene_positions(self):
+        """供冒烟/测试：十字线竖线/横线/交点/空白处的场景坐标。"""
+        x_value, y_value = self.crosshair_positions()
+        if x_value is None or y_value is None:
+            return None
+        x_range = self.view_box.viewRange()[0]
+        y_range = self.view_box.viewRange()[1]
+        x_mid = (float(x_range[0]) + float(x_range[1])) / 2.0
+        y_mid = (float(y_range[0]) + float(y_range[1])) / 2.0
+        x_span = float(x_range[1]) - float(x_range[0])
+        y_span = float(y_range[1]) - float(y_range[0])
+        return {
+            "vertical": self.view_box.mapViewToScene(
+                QtCore.QPointF(float(x_value), y_mid)),
+            "horizontal": self.view_box.mapViewToScene(
+                QtCore.QPointF(x_mid, float(y_value))),
+            "center": self.view_box.mapViewToScene(
+                QtCore.QPointF(float(x_value), float(y_value))),
+            "blank": self.view_box.mapViewToScene(
+                QtCore.QPointF(float(x_range[0]) + 0.17 * x_span,
+                               float(y_range[0]) + 0.17 * y_span)),
+        }
+
+    def _on_hovered(self, scene_pos):
+        self._update_cursor(scene_pos)
+
+    def _on_pointer_left(self):
+        self.plot.setCursor(QtCore.Qt.ArrowCursor)
+
+    def _update_cursor(self, scene_pos):
+        if not self._scene_inside(scene_pos):
+            cursor = QtCore.Qt.ArrowCursor
+        elif self._navigation_mode == "drag":
+            cursor = (QtCore.Qt.ClosedHandCursor if self._navigation_start is not None
+                      else QtCore.Qt.OpenHandCursor)
+        elif self._navigation_mode == "box":
+            cursor = QtCore.Qt.CrossCursor
+        else:
+            cursor = {
+                "x": QtCore.Qt.SizeHorCursor,
+                "y": QtCore.Qt.SizeVerCursor,
+                "both": QtCore.Qt.SizeAllCursor,
+            }.get(self._hover_zone(scene_pos), QtCore.Qt.CrossCursor)
+        self.plot.setCursor(cursor)
+
+    # ------------------------------------------------------------------ #
+    # Box / Drag：热图视窗的框选缩放和平移
+    # ------------------------------------------------------------------ #
+    def _set_navigation_mode(self, mode):
+        self._cancel_navigation()
+        self._navigation_mode = mode
+        for key, button in self._navigation_buttons.items():
+            button.setChecked(key == mode)
+
+    def _start_navigation(self, scene_pos):
+        self._cancel_navigation()
+        if not self._scene_inside(scene_pos):
+            return
+        self._navigation_start = scene_pos
+        if self._navigation_mode == "box":
+            accent = self._spec.get("accent") or self._spec.get("tr") or "#2563EB"
+            self._box_rect = box_selection_item(QtCore.QRectF(), accent)
+            self._box_rect.setAcceptedMouseButtons(QtCore.Qt.NoButton)
+            self.plot_item.addItem(self._box_rect, ignoreBounds=True)
+
+    def _navigate(self, scene_pos, finished=False):
+        if self._navigation_start is None:
+            return
+        if self._box_rect is None:
+            self._pan_to(scene_pos)
+        else:
+            view = self.view_box
+            selection = QtCore.QRectF(self._navigation_start, scene_pos).normalized()
+            selection = selection.intersected(view.sceneBoundingRect())
+            first = view.mapSceneToView(selection.topLeft())
+            last = view.mapSceneToView(selection.bottomRight())
+            rect = QtCore.QRectF(first, last).normalized()
+            if not finished:
+                self._box_rect.setRect(rect)
+            elif selection.width() > 2 and selection.height() > 2:
+                self._zoom_to(((rect.left(), rect.right()),
+                               (rect.top(), rect.bottom())))
+        if finished:
+            self._cancel_navigation()
+            self._update_cursor(scene_pos)
+
+    def _pan_to(self, scene_pos):
+        view = self.view_box
+        delta = (view.mapSceneToView(self._navigation_start)
+                 - view.mapSceneToView(scene_pos))
+        self._navigation_start = scene_pos
+        current = tuple(tuple(axis) for axis in view.viewRange())
+        limits = []
+        for (lo, hi), (data_lo, data_hi), shift in zip(
+                current, self._data_limits, (delta.x(), delta.y())):
+            # Clamp translation, rather than clipping the ends and changing zoom.
+            min_shift = min(0.0, data_lo - lo)
+            max_shift = max(0.0, data_hi - hi)
+            shift = min(max(shift, min_shift), max_shift)
+            limits.append((lo + shift, hi + shift))
+        limits = tuple(limits)
+        if limits != current:
+            self._zoom_to(limits)
+
+    def _zoom_to(self, limits):
+        self._zoom_limits = limits
+        self._set_view_limits(limits)
+
+    def _cancel_navigation(self):
+        self._navigation_start = None
+        if self._box_rect is not None:
+            self.plot_item.removeItem(self._box_rect)
+            self._box_rect = None
+
+    # ------------------------------------------------------------------ #
+    # B6 gap-ui：坐标轴双击 / 右键菜单
+    # ------------------------------------------------------------------ #
+    def _on_axis_double_click(self, scene_pos):
+        """双击 X/Y 轴区域 -> 请求编辑范围；双击色标 -> 编辑色标上下限。
+
+        v1 _handle_colorbar_click 的 Qt 版：v3.3.4 起色标（渐变条/刻度/
+        标签）任意位置双击都发 color_range_requested；此前该信号只在
+        HeatColorBarItem.mouseClickEvent 里发，而 ColorBarItem 是 PlotItem
+        子类、事件到不了那里，导致双击色标无反应。
+        """
+        try:
+            colorbar = self.colorbar
+            if (colorbar is not None and colorbar.isVisible()
+                    and colorbar.sceneBoundingRect().contains(scene_pos)):
+                self.color_range_requested.emit()
+                return
+        except Exception:       # noqa: BLE001 - 色标尚未建立时不外溢
+            pass
+        name = axis_band_at(self.plot_item, self.view_box, scene_pos)
+        if name is not None:
+            self.axis_range_requested.emit(name)
+
+    def _emit_context_menu(self, pos):
+        self.context_menu_requested.emit(self.plot.mapToGlobal(pos))
+
+    # ------------------------------------------------------------------ #
+    # 空状态
+    # ------------------------------------------------------------------ #
+    def set_placeholder(self, text=None):
+        """无数据时的占位提示（v1 _draw_placeholders 语义）。"""
+        self._set_navigation_mode(None)
+        self._navigation_bar.hide()
+        self._dataset = None
+        self._z = None
+        self._data_limits = None
+        self._base_limits = None
+        self._zoom_limits = None
+        self._col_map = None
+        self._row_map = None
+        self._pixel_size_cache = None
+        self.image_item.setVisible(False)
+        self.colorbar.setVisible(False)
+        self.vline_wl.setVisible(False)
+        self.hline_t.setVisible(False)
+        self._crosshair = (None, None, False)
+        self._update_readout()
+        if text is None:
+            text = t(self._lang, "open_prompt")
+        self._placeholder.setText(text)
+        self._placeholder.setVisible(True)
+        self._placeholder.setPos(0.5, 0.5)
+        for side in ("bottom", "left"):
+            axis = self.plot_item.getAxis(side)
+            if axis is not None:
+                axis.setTicks([[]])
+        self.plot_item.setXRange(0.0, 1.0, padding=0)
+        self.plot_item.setYRange(0.0, 1.0, padding=0)
+
+    # ------------------------------------------------------------------ #
+    # 供冒烟断言读取的只读视图
+    # ------------------------------------------------------------------ #
+    def image_values(self):
+        """v1 口径的热图 Z：dataset.data.T * unit_scale（NaN 原样保留）。"""
+        return self._z
+
+    def levels(self):
+        return tuple(float(v) for v in self._levels)
+
+    def lut_array(self):
+        return self._lut
+
+    def crosshair_positions(self):
+        """两条 marker 的绘图坐标 (x=nm, y=log10(ps) | ps)；不可见时对应 None。"""
+        x_value = float(self.vline_wl.value()) if self.vline_wl.isVisible() else None
+        y_value = float(self.hline_t.value()) if self.hline_t.isVisible() else None
+        return (x_value, y_value)
+
+    def crosshair_data(self):
+        return self._crosshair
+
+    def crosshair_visible(self):
+        return (self.vline_wl.isVisible(), self.hline_t.isVisible())
+
+    def visible_time_limits(self):
+        """当前 Y 轴可见范围换算回数据时间（ps）。"""
+        lo, hi = self.view_box.viewRange()[1]
+        if self._log:
+            return (float(10.0 ** lo), float(10.0 ** hi))
+        return (float(lo), float(hi))
+
+    def image_rect(self):
+        return self._image_rect
+
+    def uses_individual_grid(self):
+        return self._use_individual
+
+    def pixel_size(self):
+        return self._pixel_size_cache
+
+    def colorbar_levels(self):
+        return tuple(float(v) for v in self.colorbar.levels())

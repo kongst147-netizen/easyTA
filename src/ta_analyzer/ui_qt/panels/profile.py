@@ -1,0 +1,1113 @@
+# -*- coding: utf-8 -*-
+"""右上/左下曲线面板的公共底座（B2，b2-plan.md §2.3/§2.5）。
+
+v1 的动力学（kinetics.py）与光谱（spectrum.py）面板结构几乎一致：顶部 badge
+工具条 + pg.PlotWidget + 坐标轴贴边小按钮 + 可拖动的标记线。B2 把公共部分收敛
+到 :class:`ProfilePanel`，两个子类只声明差异：
+
+* :class:`ProfilePanel` —— 曲线绘制、图例、标记线、鼠标点选、工具条信号；
+* kinetics.py —— Lin/Log + Line/L+Pt/Points + t: 波长输入 + Cur；
+* spectrum.py —— Sync Scale + ps 输入 + Cur。
+
+坐标轴贴边按钮（Y Cur / Y All / X Cur / X All）遵循 v1 `_build_axis_buttons`：
+Y 组贴绘图区左上、X 组贴右下，浮在 viewport 上，不占图面。
+"""
+import numpy as np
+from PySide6 import QtCore, QtGui, QtWidgets
+import pyqtgraph as pg
+
+from .. import icons
+from ..i18n import t
+from ..plotting import (apply_plot_style, axis_band_at,
+                        invalidate_scene_rects, retained_color)
+from ..state import CURRENT_CURVE_KEY
+from .legend import (FLOATING_MARGIN, LEGEND_MIN_SIZE,
+                     LegendWidget, _LegendLabel)  # noqa: F401
+
+PANEL_MIN_SIZE = (420, 260)
+
+
+def range_tool_button(parent, name, cursor):
+    button = QtWidgets.QPushButton(parent)
+    button.setObjectName(name)
+    button.setCheckable(True)
+    button.setProperty("role", "range")
+    button.setFixedSize(30, 26)
+    button.setIconSize(QtCore.QSize(20, 18))
+    button.setCursor(cursor)
+    return button
+
+
+def box_selection_item(rect, accent):
+    item = QtWidgets.QGraphicsRectItem(rect)
+    color = QtGui.QColor(accent)
+    color.setAlpha(40)
+    item.setPen(pg.mkPen(accent, width=1.2, style=QtCore.Qt.DashLine))
+    item.setBrush(pg.mkBrush(color))
+    item.setZValue(20)
+    return item
+
+
+def _alpha_pen(color, width, alpha=1.0):
+    """带透明度的 QPen（保留曲线用 0.45 透明度，同 v1 alpha=0.45）。"""
+    qcolor = pg.mkColor(color)
+    qcolor.setAlphaF(float(alpha))
+    return pg.mkPen(qcolor, width=width)
+
+
+class PickPlotWidget(pg.PlotWidget):
+    """带点选/拖拽/悬停事件的 PlotWidget（B2 交互入口）。"""
+
+    pressed = QtCore.Signal(object)      # scene pos（QPointF）
+    dragged = QtCore.Signal(object)
+    released = QtCore.Signal(object)
+    clicked = QtCore.Signal(object)
+    hovered = QtCore.Signal(object)
+    pointer_left = QtCore.Signal()
+    double_clicked = QtCore.Signal(object)   # scene pos -> 双击坐标轴编辑范围
+
+    def __init__(self, parent=None, axis_items=None):
+        super().__init__(parent=parent, axisItems=axis_items)
+        self.setMouseTracking(True)
+        self._pressed = False
+        self._press_pos = None
+        self._moved = False
+
+    def _scene_pos(self, event):
+        return self.mapToScene(event.position().toPoint())
+
+    def mousePressEvent(self, event):
+        self._pressed = event.button() == QtCore.Qt.LeftButton
+        self._press_pos = event.position()
+        self._moved = False
+        super().mousePressEvent(event)
+        if self._pressed:
+            self.pressed.emit(self._scene_pos(event))
+
+    def mouseMoveEvent(self, event):
+        pos = self._scene_pos(event)
+        if self._pressed:
+            if self._press_pos is not None:
+                delta = event.position() - self._press_pos
+                if abs(delta.x()) + abs(delta.y()) > 2:
+                    self._moved = True
+            super().mouseMoveEvent(event)
+            self.dragged.emit(pos)
+        else:
+            super().mouseMoveEvent(event)
+            self.hovered.emit(pos)
+
+    def mouseReleaseEvent(self, event):
+        super().mouseReleaseEvent(event)
+        was_pressed = self._pressed
+        moved = self._moved
+        self._pressed = False
+        if was_pressed:
+            pos = self._scene_pos(event)
+            self.released.emit(pos)
+            if not moved:
+                self.clicked.emit(pos)
+
+    def leaveEvent(self, event):
+        super().leaveEvent(event)
+        self.pointer_left.emit()
+
+    def mouseDoubleClickEvent(self, event):
+        super().mouseDoubleClickEvent(event)
+        self.double_clicked.emit(self._scene_pos(event))
+
+
+class ProfilePanel(QtWidgets.QFrame):
+    """曲线面板公共实现；子类给出 objectName / 标题 / 工具条差异。"""
+
+    OBJECT_NAME = ""
+    PLOT_NAME = ""
+    TITLE_KEY = ""
+    WHICH = ""
+    HAS_SCALE = False
+    HAS_STYLE = False
+    HAS_SYNC_SCALE = False
+    ENTRY_WIDTH = 6
+    # v3.7.3：右上动力学图例改为独立小浮窗（不挡曲线）；BL 保持绘图区内浮层。
+    FLOATING_LEGEND = False
+
+    picked = QtCore.Signal(float)            # 数据横轴坐标（ps / nm）
+    interaction_finished = QtCore.Signal()    # 一次点击/拖拽结束（app 在此补全量重绘）
+    selection_entered = QtCore.Signal(float)  # 工具条输入框回车/双击
+    scale_changed = QtCore.Signal(str)        # "linear" / "log"
+    style_changed = QtCore.Signal(str)        # "line" / "line_marker" / "marker"
+    show_changed = QtCore.Signal(bool)
+    auto_y_current = QtCore.Signal()
+    auto_y_all = QtCore.Signal()
+    auto_x_current = QtCore.Signal()
+    auto_x_all = QtCore.Signal()
+    sync_scale = QtCore.Signal()
+    # B6 gap-ui：右键菜单 / 坐标轴双击 / 框选 / 图例交互
+    context_menu_requested = QtCore.Signal(object)   # global QPoint
+    axis_range_requested = QtCore.Signal(str)        # "x" / "y"
+    box_zoom_toggled = QtCore.Signal()
+    box_zoom_chosen = QtCore.Signal(float, float, float, float)  # xlo,xhi,ylo,yhi
+    legend_hidden_changed = QtCore.Signal(str, bool)
+    legend_selected_changed = QtCore.Signal(str, bool)
+    legend_export_requested = QtCore.Signal(str)
+
+    SCALE_OPTIONS = (("Lin", "linear"), ("Log", "log"))
+    STYLE_OPTIONS = (("Line", "line"), ("L+Pt", "line_marker"),
+                     ("Points", "marker"))
+
+    def __init__(self, parent=None, lang="EN"):
+        super().__init__(parent)
+        self._lang = lang
+        self._retained_items = []
+        self._data_items = []
+        self._current_curve = None
+        self._current_label_item = None
+        self._x_raw = np.array([], dtype=float)
+        self._values = np.array([], dtype=float)
+        self._which = self.WHICH
+        self._state = None
+        self._spec = None
+        self._background = None
+        self._last_drag = 0.0
+        self._dragging = False
+        self.scale_combo = None
+        self.style_combo = None
+        self.show_check = None
+        self.setObjectName(self.OBJECT_NAME)
+        self.setMinimumSize(*PANEL_MIN_SIZE)
+
+        layout = QtWidgets.QVBoxLayout(self)
+        # v3.3.1：保留 v3.3.0 的四卡统一卡内网格（U2）；U1/U3 已按用户要求回退——
+        # 图例回到绘图区右上角浮层（v3.2.4 行为），不再有元信息条/context 标签。
+        layout.setContentsMargins(14, 10, 14, 12)
+        layout.setSpacing(8)
+
+        # ---- 单行功能栏（v3.2.2）：范围按钮分组（左）+ 工具条控件（右）。
+        #      卡片不再有标题行；objectName <which>_range_group / <which>_badge
+        #      保持既有契约不变。
+        self.badge = QtWidgets.QFrame(self)
+        self.badge.setObjectName("%s_badge" % self._which)
+        self.badge.setFrameShape(QtWidgets.QFrame.NoFrame)
+        # v3.3.0（U2 保留）：卡内首行统一 32px（冒烟 #56 契约 ≤34）。
+        self.badge.setFixedHeight(32)
+        badge_layout = QtWidgets.QHBoxLayout(self.badge)
+        badge_layout.setContentsMargins(0, 0, 0, 0)
+        # 单行工具条在 1040px 最小窗口下也要放得下：间距 6，控件宽度收紧。
+        badge_layout.setSpacing(6)
+        self.range_group = QtWidgets.QFrame(self.badge)
+        self.range_group.setObjectName("%s_range_group" % self._which)
+        self.range_group.setFrameShape(QtWidgets.QFrame.NoFrame)
+        badge_layout.addWidget(self.range_group, 0, QtCore.Qt.AlignVCenter)
+        badge_layout.addStretch(1)
+        self._build_controls(badge_layout)
+        layout.addWidget(self.badge)
+
+        # ---- 绘图区 ----
+        self.plot = self._new_plot()
+        self.plot.setObjectName(self.PLOT_NAME)
+        self.plot.setMinimumHeight(120)
+        self.plot_item = self.plot.getPlotItem()
+        self.plot_item.setMenuEnabled(False)
+        self.plot_item.hideButtons()
+        self.view_box = self.plot_item.getViewBox()
+        self.view_box.setMouseEnabled(False, False)
+        self.view_box.setMenuEnabled(False)
+        layout.addWidget(self.plot, 1)
+
+        self._marker = pg.InfiniteLine(
+            angle=90, movable=False,
+            pen=pg.mkPen("#E11D48", width=1, style=QtCore.Qt.DashLine))
+        self._marker.setZValue(20)
+        self.plot_item.addItem(self._marker, ignoreBounds=True)
+        self._marker.setVisible(False)
+
+        self._placeholder = pg.TextItem(anchor=(0.5, 0.5), color="#64748B")
+        self.plot_item.addItem(self._placeholder, ignoreBounds=True)
+        self._placeholder.setZValue(30)
+        self._placeholder.setPos(0.5, 0.5)
+        self._set_placeholder_visible(True)
+
+        self.legend = self.plot_item.addLegend(offset=(-8, 8))
+        if hasattr(self.legend, "setLabelTextColor"):
+            self.legend.setLabelTextColor("#172033")
+        # B6 gap-ui：v1 的复选框图例由自绘 LegendWidget 承担；pyqtgraph 自带的
+        # LegendItem 仍保留（供既有冒烟读取 items），但隐藏不显示。
+        self.legend.setVisible(False)
+        self.legend_widget = LegendWidget(self.plot.viewport(),
+                                          manage_retained=self.FLOATING_LEGEND)
+        self.legend_widget.hidden_toggled.connect(self.legend_hidden_changed.emit)
+        self.legend_widget.selection_toggled.connect(
+            self.legend_selected_changed.emit)
+        self.legend_widget.export_requested.connect(
+            self.legend_export_requested.emit)
+        # 行内容/数量变化后重新定位（否则 overlay 可能保持初始 0 尺寸）
+        self.legend_widget.entries_changed.connect(self._place_legend)
+        self.legend_window = None
+        self._legend_window_placed = False
+        self._legend_window_closed = False
+        # v3.8.1：全局图例显示开关（Settings -> Show Legends）
+        self._legend_visible = True
+        if self.FLOATING_LEGEND:
+            self._build_floating_legend()
+        self.plot.double_clicked.connect(self._on_axis_double_click)
+        self.plot.setContextMenuPolicy(QtCore.Qt.CustomContextMenu)
+        self.plot.customContextMenuRequested.connect(self._emit_context_menu)
+        self._legend_entries = []
+        self._legend_place_pending = False
+        self._box_armed = False
+        self._box_start = None
+        self._box_rect = None
+
+        self._build_axis_buttons()
+        self.plot.pressed.connect(self._on_pressed)
+        self.plot.dragged.connect(self._on_dragged)
+        self.plot.released.connect(self._on_released)
+        self.plot.hovered.connect(self._on_hovered)
+        self.plot.pointer_left.connect(self._on_pointer_left)
+        self.retranslate(lang)
+
+    # ------------------------------------------------------------------ #
+    # 子类可覆写的工具条构建
+    # ------------------------------------------------------------------ #
+    def _new_plot(self):
+        """子类可返回带自定义 AxisItem 的 PickPlotWidget（如波长轴）。"""
+        return PickPlotWidget()
+
+    def _build_controls(self, layout):
+        """子类实现：向 badge 布局追加控件。"""
+        raise NotImplementedError
+
+    # ------------------------------------------------------------------ #
+    # 坐标轴贴边按钮
+    # ------------------------------------------------------------------ #
+    _RANGE_ICON_KINDS = {"y_cur": "y_current", "y_all": "y_all",
+                         "x_cur": "x_current", "x_all": "x_all",
+                         "box": "box"}
+
+    def _build_axis_buttons(self):
+        """v3.2：范围按钮放进卡头 range_group（图标按钮，不再浮在绘图区）。"""
+        # 外层保留契约 objectName <which>_range_group；内层 range_group 由
+        # theme.py 的 QSS（QFrame#range_group）负责 chip 观感。
+        self._range_group_outer = self.range_group
+        # 固定宽度：单行工具条里不允许布局把 5 个图标按钮压扁/裁切。
+        self.range_group.setSizePolicy(QtWidgets.QSizePolicy.Fixed,
+                                       QtWidgets.QSizePolicy.Fixed)
+        self._range_group_inner = QtWidgets.QFrame(self.range_group)
+        self._range_group_inner.setObjectName("range_group")
+        self._range_group_inner.setFrameShape(QtWidgets.QFrame.NoFrame)
+        outer_layout = QtWidgets.QVBoxLayout(self.range_group)
+        outer_layout.setContentsMargins(0, 0, 0, 0)
+        outer_layout.setSpacing(0)
+        outer_layout.addWidget(self._range_group_inner)
+        group_layout = QtWidgets.QHBoxLayout(self._range_group_inner)
+        group_layout.setContentsMargins(4, 2, 4, 2)
+        group_layout.setSpacing(1)
+        group_layout.setAlignment(QtCore.Qt.AlignVCenter)
+        self._range_group_layout = group_layout
+
+        names = (
+            ("y_cur", self.auto_y_current, "lock_btn",
+             "Y Cur — fit Y to the current curve (auto-track)"),
+            ("y_all", self.auto_y_all, "auto_btn",
+             "Y All — fit Y to all retained curves"),
+            ("x_cur", self.auto_x_current, "x_cur_btn",
+             "X Cur — fit X to the current dataset"),
+            ("x_all", self.auto_x_all, "x_all_btn",
+             "X All — fit X to all retained curves"),
+        )
+        self._tool_buttons = {}
+        for key, signal, object_suffix, tooltip in names:
+            button = range_tool_button(
+                self._range_group_inner, "%s_%s" % (self._which, object_suffix),
+                QtCore.Qt.PointingHandCursor)
+            button.setToolTip(tooltip)
+            button.clicked.connect(
+                lambda _checked=False, sig=signal: sig.emit())
+            group_layout.addWidget(button, 0, QtCore.Qt.AlignVCenter)
+            self._tool_buttons[key] = button
+
+        self._range_divider = QtWidgets.QFrame(self._range_group_inner)
+        self._range_divider.setObjectName("range_divider")
+        self._range_divider.setFrameShape(QtWidgets.QFrame.NoFrame)
+        self._range_divider.setFixedSize(1, 18)
+        group_layout.addWidget(self._range_divider, 0, QtCore.Qt.AlignVCenter)
+
+        box_button = range_tool_button(
+            self._range_group_inner, "%s_box_btn" % self._which,
+            QtCore.Qt.CrossCursor)
+        box_button.setToolTip("Box — drag a rectangle to zoom both axes")
+        box_button.clicked.connect(
+            lambda _checked=False: self.box_zoom_toggled.emit())
+        group_layout.addWidget(box_button, 0, QtCore.Qt.AlignVCenter)
+        self._tool_buttons["box"] = box_button
+        self._refresh_range_icons()
+
+    def _refresh_range_icons(self):
+        """Normal=MUTED / On=ACCENT 的线性图标（主题切换时重刷）。"""
+        spec = self._spec or {}
+        normal = spec.get("muted") or spec.get("text") or "#64748B"
+        active = spec.get("accent") or spec.get("tr") or "#2563EB"
+        for key, button in getattr(self, "_tool_buttons", {}).items():
+            kind = self._RANGE_ICON_KINDS.get(key, "box")
+            button.setIcon(icons.axis_range_icon(kind, normal, active))
+
+    def _place_axis_buttons(self):
+        """v3.2 起范围按钮在卡头里，只保留图例定位（浮层不再移动）。"""
+        self._place_legend()
+
+    def _build_floating_legend(self):
+        """把自绘图例搬进无边框浮窗（圆角卡片 + 投影，可拖动/关闭）。
+
+        v3.8.0：窗口改为 FramelessWindowHint + 半透明底，卡片自带 12px 阴影
+        边距；标题栏由卡片内的抓取点阵 + 关闭按钮替代。
+        """
+        window = QtWidgets.QFrame(
+            self,
+            QtCore.Qt.Tool | QtCore.Qt.FramelessWindowHint)
+        window.setObjectName("%s_legend_window" % self._which)
+        window.setWindowTitle(
+            "%s Legend" % ("Kinetics" if self._which == "tr" else "Spectrum"))
+        window.setAttribute(QtCore.Qt.WA_TranslucentBackground, True)
+        window.setAttribute(QtCore.Qt.WA_ShowWithoutActivating, True)
+        window.setFocusPolicy(QtCore.Qt.NoFocus)
+        layout = QtWidgets.QVBoxLayout(window)
+        layout.setContentsMargins(FLOATING_MARGIN, FLOATING_MARGIN,
+                                  FLOATING_MARGIN, FLOATING_MARGIN)
+        layout.setSpacing(0)
+        self.legend_widget.setParent(window)
+        self.legend_widget.set_floating(True)
+        self.legend_widget.set_title(
+            "KINETICS" if self._which == "tr" else "SPECTRUM")
+        layout.addWidget(self.legend_widget)
+        self.legend_widget.close_requested.connect(window.close)
+        window.installEventFilter(self)
+        self.legend_window = window
+
+    def hide_floating_legend(self):
+        if getattr(self, "legend_window", None) is not None:
+            self.legend_window.hide()
+
+    def show_floating_legend(self):
+        """右键菜单重新打开被用户关闭的独立图例窗。"""
+        if not getattr(self, "_legend_visible", True):
+            return
+        self._legend_window_closed = False
+        self._place_floating_legend()
+
+    def set_legend_visible(self, visible):
+        """全局显示/隐藏图例（Settings -> Show Legends，v3.8.1）。"""
+        self._legend_visible = bool(visible)
+        self._place_legend()
+
+    def eventFilter(self, watched, event):
+        if (getattr(self, "legend_window", None) is not None
+                and watched is self.legend_window
+                and event.type() == QtCore.QEvent.Close):
+            # 用户点了浮窗的关闭按钮：记住状态，后续重绘不再强行弹回来；
+            # 右键菜单 "Show Legend Window" 可重新打开。
+            self._legend_window_closed = True
+        return super().eventFilter(watched, event)
+
+    def _place_floating_legend(self):
+        """首次在绘图区外找空位，之后保留用户拖动的位置。"""
+        legend = self.legend_widget
+        window = self.legend_window
+        if not getattr(self, "_legend_visible", True):
+            window.hide()
+            return
+        # 只有当前曲线（没有保留曲线）时不弹独立图例：单行图例没信息量，
+        # 保留曲线一出现才显示小浮窗。
+        if legend.row_count() <= 1 or self._legend_window_closed:
+            window.hide()
+            return
+        if legend.layout() is not None:
+            legend.layout().activate()
+        hint = legend.sizeHint()
+        window.resize(max(int(hint.width()) + 2 * FLOATING_MARGIN, 60),
+                      max(int(hint.height()) + 2 * FLOATING_MARGIN, 40))
+        legend.show()
+        window.show()
+        window.raise_()
+        if self._legend_window_placed:
+            return
+        main = self.window()
+        screen = (QtGui.QGuiApplication.screenAt(
+            main.frameGeometry().center())
+            or QtGui.QGuiApplication.primaryScreen())
+        avail = (screen.availableGeometry() if screen is not None
+                 else QtCore.QRect(0, 0, 1920, 1080))
+        width, height = window.width(), window.height()
+        top = main.mapToGlobal(QtCore.QPoint(0, 40)).y() - FLOATING_MARGIN
+        top = max(avail.top(), min(top, avail.bottom() - height + 1))
+        right_x = (main.mapToGlobal(QtCore.QPoint(main.width(), 0)).x()
+                   + 8 - FLOATING_MARGIN)
+        left_x = (main.mapToGlobal(QtCore.QPoint(0, 0)).x()
+                  - width - 8 + FLOATING_MARGIN)
+        other_panel = getattr(main, "bl_panel" if self._which == "tr"
+                              else "tr_panel", None)
+        occupied = QtCore.QRect()
+        if other_panel is not None and other_panel._legend_window_placed:
+            occupied = other_panel.legend_window.frameGeometry()
+        positions = [QtCore.QPoint(x, top) for x in (right_x, left_x)]
+        if not occupied.isEmpty():
+            positions.extend(QtCore.QPoint(x, occupied.bottom() + 9)
+                             for x in (right_x, left_x))
+        fallback = QtCore.QPoint(
+            max(avail.left(), avail.right() - width - 8), top)
+        positions.append(fallback)
+        if not occupied.isEmpty():
+            positions.extend([
+                QtCore.QPoint(occupied.left() - width - 8, top),
+                QtCore.QPoint(occupied.right() + 9, top),
+                QtCore.QPoint(fallback.x(), occupied.bottom() + 9),
+            ])
+        for pos in positions:
+            rect = QtCore.QRect(pos, window.size())
+            if avail.contains(rect) and not occupied.intersects(rect):
+                break
+        else:
+            pos = fallback
+        window.move(pos)
+        self._legend_window_placed = True
+
+    def _place_legend(self, defer=True):
+        legend = getattr(self, "legend_widget", None)
+        if legend is None or legend.row_count() == 0:
+            if legend is not None:
+                legend.hide()
+            if getattr(self, "legend_window", None) is not None:
+                self.legend_window.hide()
+            return
+        if not getattr(self, "_legend_visible", True):
+            legend.hide()
+            if getattr(self, "legend_window", None) is not None:
+                self.legend_window.hide()
+            return
+        if getattr(self, "legend_window", None) is not None:
+            self._place_floating_legend()
+            return
+        legend.show()
+        if legend.layout() is not None:
+            legend.layout().activate()
+        hint = legend.sizeHint()
+        layout = legend.layout()
+        if layout is not None:
+            layout_hint = layout.sizeHint()
+            hint = QtCore.QSize(max(hint.width(), layout_hint.width()),
+                                max(hint.height(), layout_hint.height()))
+        legend.setMinimumSize(
+            max(int(hint.width()), LEGEND_MIN_SIZE[0]),
+            max(int(hint.height()), LEGEND_MIN_SIZE[1]))
+        legend.resize(max(int(hint.width()), 1), max(int(hint.height()), 1))
+        rect = self.view_box.sceneBoundingRect()
+        top_right = self.plot.mapFromScene(rect.topRight())
+        legend.move(max(0, int(top_right.x()) - legend.width() - 10),
+                    max(0, int(top_right.y()) + 8))
+        legend.raise_()
+        # 新建行的 sizeHint 要等一次事件循环才 polish；延后一帧再按真实
+        # sizeHint 定位（否则 overlay 会停在 22×14 的初始尺寸）。
+        if defer and not self._legend_place_pending:
+            self._legend_place_pending = True
+            QtCore.QTimer.singleShot(0, self._place_legend_deferred)
+
+    def _place_legend_deferred(self):
+        self._legend_place_pending = False
+        self._place_legend(defer=False)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._place_axis_buttons()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._place_axis_buttons()
+
+    # ------------------------------------------------------------------ #
+    # 视图状态 / 文案 / 配色
+    # ------------------------------------------------------------------ #
+    def set_view_state(self, state):
+        """把 ViewState / RetainedState 同步到工具条控件（不触发信号）。"""
+        view = state.view
+        if self.HAS_SCALE and self.scale_combo is not None:
+            self.scale_combo.blockSignals(True)
+            self.scale_combo.setCurrentIndex(
+                1 if view.tr_scale == "log" else 0)
+            self.scale_combo.blockSignals(False)
+        if self.HAS_STYLE and self.style_combo is not None:
+            labels = [label for label, value in self.STYLE_OPTIONS]
+            try:
+                index = [value for _label, value in self.STYLE_OPTIONS].index(
+                    view.tr_plot_style)
+            except ValueError:
+                index = 0
+            self.style_combo.blockSignals(True)
+            self.style_combo.setCurrentIndex(index)
+            self.style_combo.blockSignals(False)
+        show = view.show_current_tr if self._which == "tr" else view.show_current_bl
+        if self.show_check is not None:
+            self.show_check.blockSignals(True)
+            self.show_check.setChecked(bool(show))
+            self.show_check.blockSignals(False)
+
+    def set_tool_state(self, key, active):
+        """高亮/熄灭一个坐标轴贴边按钮（v1 _set_tool_state 的 Qt 版）。"""
+        button = self._tool_buttons.get(key)
+        if button is None:
+            return
+        button.setChecked(bool(active))
+
+    def apply_plot_colors(self, spec):
+        """主题切换：刷背景/轴线/图例/标记线颜色（D2）。"""
+        self._spec = spec
+        self._background = spec["axes_bg"]
+        apply_plot_style(self.plot, spec, boxed=bool(spec.get("boxed", True)))
+        if hasattr(self.legend, "setLabelTextColor"):
+            self.legend.setLabelTextColor(spec["text"])
+        self._marker.setPen(pg.mkPen(spec["marker"], width=1,
+                                    style=QtCore.Qt.DashLine))
+        self._placeholder.setColor(spec["muted"])
+        if getattr(self, "legend_widget", None) is not None:
+            self.legend_widget.set_spec(spec)
+        self._refresh_range_icons()
+
+    def retranslate(self, lang):
+        self._lang = lang
+        self._placeholder.setText(t(lang, "open_prompt"))
+
+    def set_placeholder(self, text=None):
+        """切到空状态：清曲线/图例/标记线/旧刻度，只留提示文本。
+
+        v1 _draw_placeholders 在无 dataset（Project->New、打开项目缺源失败）时
+        会把三张图都清空；Qt 侧此前只有热图切占位，TR/BL 仍残留旧曲线/图例。
+        """
+        if text is None:
+            text = t(self._lang, "open_prompt")
+        for item in self._data_items:
+            try:
+                self.plot_item.removeItem(item)
+            except Exception:       # noqa: BLE001 - 图元已随场景销毁
+                pass
+        self._data_items = []
+        self._retained_items = []
+        self._current_curve = None
+        self._current_label_item = None
+        self._x_raw = np.array([], dtype=float)
+        self._values = np.array([], dtype=float)
+        try:
+            self.legend.clear()
+        except Exception:           # noqa: BLE001 - 图例不可用不应阻断空状态
+            pass
+        self._marker.setVisible(False)
+        for side in ("bottom", "left"):
+            try:
+                self.plot_item.getAxis(side).setTicks([[]])
+            except Exception:       # noqa: BLE001
+                pass
+        try:
+            self.view_box.setRange(xRange=(0.0, 1.0), yRange=(0.0, 1.0),
+                                   padding=0.0)
+        except Exception:           # noqa: BLE001
+            pass
+        if getattr(self, "legend_widget", None) is not None:
+            self._legend_entries = []
+            self.legend_widget.clear()
+            self.legend_widget.hide()
+            self.hide_floating_legend()
+        self._placeholder.setText(text)
+        # 占位文字锚定在占位视图 (0..1) 的中心；否则默认 (0,0) 会落在左下角
+        # 并被裁剪（v3.2.0 空状态审阅发现）。
+        self._placeholder.setPos(0.5, 0.5)
+        self._set_placeholder_visible(True)
+
+    def _set_placeholder_visible(self, visible):
+        self._placeholder.setVisible(bool(visible))
+
+    # ------------------------------------------------------------------ #
+    # 绘制
+    # ------------------------------------------------------------------ #
+    def _map_x(self, values, state):
+        raise NotImplementedError
+
+    def _map_x_inverse(self, values, state):
+        raise NotImplementedError
+
+    def _x_axis_label(self, state):
+        raise NotImplementedError
+
+    def _hidden(self, state):
+        return state.retained.tr_hidden if self._which == "tr" else state.retained.bl_hidden
+
+    def _selected(self, state):
+        return state.retained.tr_selected if self._which == "tr" else state.retained.bl_selected
+
+    def _current_visible(self, state):
+        return (state.view.show_current_tr if self._which == "tr"
+                else state.view.show_current_bl)
+
+    @staticmethod
+    def _dataset_tip(dataset):
+        """数据集 → 图例悬浮提示（优先完整路径，退回文件名）。"""
+        if dataset is None:
+            return ""
+        path = getattr(dataset, "path", None)
+        if path:
+            return str(path)
+        return str(getattr(dataset, "name", "") or "")
+
+    def render(self, x_values, values, retained, state, colors, label,
+               xlim=None, ylim=None):
+        """全量重绘：保留曲线 + 当前曲线 + 标记线 + 范围/刻度。"""
+        self._state = state
+        self._spec = colors
+        self._lang = state.lang
+        self._x_raw = np.asarray(x_values, dtype=float)
+        self._values = np.asarray(values, dtype=float)
+
+        # 清掉上一次的数据图元（不碰坐标轴/图例/标记线）
+        for item in self._data_items:
+            try:
+                self.plot_item.removeItem(item)
+            except Exception:       # noqa: BLE001 - 图元已随场景销毁
+                pass
+        self._data_items = []
+        self._retained_items = []
+        self._current_curve = None
+        self._current_label_item = None
+        self.legend.clear()
+
+        x_plot = self._map_x(self._x_raw, state)
+        hidden = self._hidden(state)
+        selected = self._selected(state)
+
+        # 保留曲线（v1：alpha 0.45、选中加粗到 2.5、隐藏的不画；
+        # v1 _tr_plot_kwargs 的 Line/L+Pt/Points 样式同样作用于保留曲线）
+        retained_style = state.view.tr_plot_style if self._which == "tr" else "line"
+        for index, (rx, ry, rlabel) in enumerate(retained):
+            label_text = str(rlabel)
+            if label_text in hidden:
+                continue
+            rx = np.asarray(rx, dtype=float)
+            ry = np.asarray(ry, dtype=float)
+            rxp = self._map_x(rx, state)
+            is_selected = label_text in selected
+            width = 2.5 if is_selected else 1.0
+            # v3.3.6：选中的保留曲线改为不透明（宽度仍 2.5px），与当前曲线
+            # 一样清晰；未选中保留曲线保持 v1 的 1.0px / 45% 透明。
+            retained_pen = _alpha_pen(retained_color(index), width,
+                                      1.0 if is_selected else 0.45)
+            style_kwargs = {}
+            if retained_style in ("line_marker", "marker"):
+                mark_color = pg.mkColor(retained_color(index))
+                mark_color.setAlphaF(0.45)
+                style_kwargs = {
+                    "symbol": "o",
+                    "symbolSize": 3 if retained_style == "line_marker" else 4,
+                    "symbolPen": pg.mkPen(mark_color),
+                    "symbolBrush": pg.mkBrush(mark_color),
+                }
+                if retained_style == "marker":
+                    retained_pen = pg.mkPen(None)
+            item = self.plot_item.plot(
+                rxp, ry, pen=retained_pen, name=label_text, connect="finite",
+                **style_kwargs)
+            self._data_items.append(item)
+            self._retained_items.append(item)
+
+        # 当前曲线：隐藏/选中状态用固定的 CURRENT_CURVE_KEY 作身份，
+        # 与坐标文案解耦（否则与同坐标的保留曲线/其它数据集互相牵连）。
+        show_current = (self._current_visible(state)
+                        and CURRENT_CURVE_KEY not in hidden)
+        current_mask = self._current_mask(x_plot, self._values)
+        selected = self._selected(state)
+        current_selected = CURRENT_CURVE_KEY in selected
+        pen = pg.mkPen(colors["tr"] if self._which == "tr" else colors["bl"],
+                       width=2.5 if current_selected else 2)
+        current_pen = pen
+        plot_kwargs = {}
+        if self._which == "tr":
+            # v1 _tr_plot_kwargs：Line / L+Pt / Points 三种样式只作用于当前曲线
+            style = state.view.tr_plot_style
+            color = pen.color()
+            if style in ("line_marker", "marker"):
+                plot_kwargs = {
+                    "symbol": "o",
+                    "symbolSize": 4 if style == "line_marker" else 5,
+                    "symbolPen": pg.mkPen(color),
+                    "symbolBrush": pg.mkBrush(color),
+                }
+            if style == "marker":
+                # 只画点不连线（v1 linestyle="None"）；pen 只能传一次，
+                # 用 NoPen 而不是 plot_kwargs["pen"]=None（NB1 回归）
+                current_pen = pg.mkPen(None)
+        self._current_curve = self.plot_item.plot(
+            x_plot[current_mask], self._values[current_mask],
+            pen=current_pen, name=str(label), connect="finite", **plot_kwargs)
+        self._current_curve.setVisible(bool(show_current))
+        self._data_items.append(self._current_curve)
+        self._current_mask_last = current_mask
+        self._update_current_label_item(str(label))
+
+        self._placeholder.setVisible(False)
+        if hasattr(self.legend, "setLabelTextColor"):
+            self.legend.setLabelTextColor(colors["text"])
+        # B6 gap-ui：图例（保留曲线 + 当前曲线，含隐藏/选中态）
+        self._legend_entries = []
+        # v3.7.3：图例行 tooltip = 曲线来源的完整文件名（label 只放坐标）。
+        origins = (getattr(state.retained, "tr_origins", {})
+                   if self._which == "tr"
+                   else getattr(state.retained, "bl_origins", {}))
+        source_dataset = getattr(state.data, "dataset", None)
+        if self._which == "tr":
+            source_dataset = (getattr(state.data, "tr_dataset", None)
+                              or source_dataset)
+        current_tip = self._dataset_tip(source_dataset)
+        for index, (_rx, _ry, rlabel) in enumerate(retained):
+            label_text = str(rlabel)
+            self._legend_entries.append(
+                (label_text, label_text, retained_color(index),
+                 label_text in hidden, label_text in selected, False,
+                 str(origins.get(label_text) or label_text)))
+        self._legend_entries.append(
+            (CURRENT_CURVE_KEY, str(label),
+             colors["tr"] if self._which == "tr" else colors["bl"],
+             not bool(show_current), current_selected, True, current_tip))
+        self.legend_widget.set_spec(colors)
+        self.legend_widget.set_entries(self._legend_entries)
+        self._apply_ranges(xlim, ylim, state)
+        self._apply_axes(state)
+        # v3.3.0 保留的可读性修复：空态 set_placeholder 会清空 bottom/left 刻度，
+        # render 只经 apply_*_axis 恢复 bottom；这里恢复左轴（Y）自动刻度。
+        self._restore_left_ticks()
+        self._place_axis_buttons()
+
+    def _restore_left_ticks(self):
+        """恢复左轴（Y）自动刻度——有数据后必须显示数值刻度（v3.3.0）。"""
+        try:
+            self.plot_item.getAxis("left").setTicks(None)   # pyqtgraph None = 自动刻度
+        except Exception:       # noqa: BLE001 - 轴不可用不应阻断绘制
+            pass
+
+    def _current_mask(self, x_plot, values):
+        raise NotImplementedError
+
+    def _apply_ranges(self, xlim, ylim, state):
+        if xlim is not None:
+            lo, hi = self._map_range(xlim, state)
+            if lo is not None and hi is not None and hi > lo:
+                self.plot_item.setXRange(lo, hi, padding=0)
+        if ylim is not None:
+            lo, hi = float(ylim[0]), float(ylim[1])
+            if np.isfinite(lo) and np.isfinite(hi) and hi > lo:
+                self.plot_item.setYRange(lo, hi, padding=0)
+
+    def _map_range(self, xlim, state):
+        raise NotImplementedError
+
+    def _apply_axes(self, state):
+        raise NotImplementedError
+
+    def _update_current_label_item(self, label):
+        """记录当前曲线在图例里的文本，便于增量更新。"""
+        try:
+            for sample, text in reversed(self.legend.items):
+                item = getattr(sample, "item", sample)
+                if item is self._current_curve:
+                    self._current_label_item = text
+                    return
+        except Exception:       # noqa: BLE001 - 图例实现差异时不影响绘制
+            pass
+
+    # ------------------------------------------------------------------ #
+    # 增量更新（点选/拖拽时只动当前曲线与标记线）
+    # ------------------------------------------------------------------ #
+    def update_current(self, x_values, values, label):
+        """选中坐标变化后更新当前曲线（v1 update_profiles 的增量路径）。
+
+        v3.3.5：曲线形状变化时 pyqtgraph 的旧 boundingRect 不一定被 Qt 标脏
+        （GraphicsItem.prepareGeometryChange 为 no-op），拖动中（12 Hz 刷新）
+        会留下旧曲线残影；这里在 setData 前后显式重绘旧/新曲线矩形。
+        """
+        if self._current_curve is None:
+            return
+        old_rect = None
+        try:
+            if self._current_curve.isVisible():
+                old_rect = QtCore.QRectF(self._current_curve.sceneBoundingRect())
+        except Exception:       # noqa: BLE001 - 场景未就绪
+            old_rect = None
+        x_plot = self._map_x(np.asarray(x_values, dtype=float), self._state)
+        values = np.asarray(values, dtype=float)
+        mask = self._current_mask(x_plot, values)
+        self._current_curve.setData(x_plot[mask], values[mask])
+        new_rect = None
+        try:
+            if self._current_curve.isVisible():
+                new_rect = QtCore.QRectF(self._current_curve.sceneBoundingRect())
+        except Exception:       # noqa: BLE001 - 场景未就绪
+            new_rect = None
+        invalidate_scene_rects(self.plot, [old_rect, new_rect])
+        if label is not None:
+            try:
+                self._current_curve.opts["name"] = str(label)
+            except Exception:   # noqa: BLE001 - 老版本 pyqtgraph 无 name 选项
+                pass
+            if self._current_label_item is not None:
+                self._current_label_item.setText(str(label))
+            # 图例中的当前曲线文字跟随十字线读数
+            if getattr(self, "legend_widget", None) is not None and self._legend_entries:
+                entries = list(self._legend_entries)
+                last = entries[-1]
+                # 只更新当前曲线那一行的显示文案，身份键（last[0]）不变
+                entries[-1] = (last[0], str(label)) + tuple(last[2:])
+                self._legend_entries = entries
+                self.legend_widget.set_entries(entries)
+                self._place_legend()
+
+    def update_marker(self, index):
+        """把标记线移到第 index 个采样点（越界/非正 log 时隐藏）。"""
+        # v3.3.3：移动/隐藏前抓取旧位置，显式重绘（见 plotting.invalidate_scene_rects；
+        # 拖动热图十字线时 TR/BL 自动 Y 范围同帧刷新会丢旧脏矩形，留下虚线残影）。
+        old_rects = []
+        try:
+            if self._marker.isVisible():
+                old_rects.append(QtCore.QRectF(self._marker.sceneBoundingRect()))
+        except Exception:       # noqa: BLE001 - 场景未就绪时跳过
+            old_rects = []
+        if index is None or self._x_raw.size == 0 or not (0 <= int(index) < self._x_raw.size):
+            self._marker.setVisible(False)
+            invalidate_scene_rects(self.plot, old_rects)
+            return
+        index = int(index)
+        pos = float(self._map_x(self._x_raw[index:index + 1], self._state)[0])
+        if not np.isfinite(pos):
+            self._marker.setVisible(False)
+            invalidate_scene_rects(self.plot, old_rects)
+            return
+        self._marker.setPos(pos)
+        self._marker.setVisible(True)
+        invalidate_scene_rects(self.plot, old_rects)
+
+    def update_ylim(self, ylim):
+        if ylim is None:
+            return
+        lo, hi = float(ylim[0]), float(ylim[1])
+        if np.isfinite(lo) and np.isfinite(hi) and hi > lo:
+            self.plot_item.setYRange(lo, hi, padding=0)
+
+    # ------------------------------------------------------------------ #
+    # 鼠标交互
+    # ------------------------------------------------------------------ #
+    def _scene_to_data_x(self, scene_pos):
+        rect = self.view_box.sceneBoundingRect()
+        if not rect.contains(scene_pos):
+            return None
+        view_pos = self.view_box.mapSceneToView(scene_pos)
+        value = float(view_pos.x())
+        if not np.isfinite(value):
+            return None
+        return float(self._map_x_inverse(np.asarray([value]), self._state)[0])
+
+    def _on_pressed(self, scene_pos):
+        if self._box_armed and self._begin_box(scene_pos):
+            return
+        value = self._scene_to_data_x(scene_pos)
+        if value is not None and np.isfinite(value):
+            self.picked.emit(value)
+
+    def _on_dragged(self, scene_pos):
+        if self._box_armed and self._box_start is not None:
+            self._update_box(scene_pos)
+            return
+        import time
+        now = time.monotonic()
+        if now - self._last_drag < 0.02:
+            return
+        self._last_drag = now
+        self._dragging = True
+        self._on_pressed(scene_pos)
+
+    def _on_released(self, scene_pos):
+        if self._box_armed and self._box_start is not None:
+            self._finish_box(scene_pos)
+            return
+        if self._dragging:
+            # 松手位置也生效（拖拽中 20 ms 节流可能丢掉最后一帧），随后补全量重绘
+            value = self._scene_to_data_x(scene_pos)
+            if value is not None and np.isfinite(value):
+                self.picked.emit(float(value))
+            self._dragging = False
+            self.interaction_finished.emit()
+
+    def is_dragging(self):
+        return bool(self._dragging)
+
+    def _on_hovered(self, scene_pos):
+        if self.view_box.sceneBoundingRect().contains(scene_pos):
+            self.plot.setCursor(QtCore.Qt.CrossCursor)
+        else:
+            self.plot.setCursor(QtCore.Qt.ArrowCursor)
+
+    def _on_pointer_left(self):
+        self.plot.setCursor(QtCore.Qt.ArrowCursor)
+
+    # ------------------------------------------------------------------ #
+    # B6 gap-ui：坐标轴双击编辑 / 右键菜单 / 框选缩放
+    # ------------------------------------------------------------------ #
+    def _on_axis_double_click(self, scene_pos):
+        """双击 X/Y 轴区域 -> 请求编辑该轴范围（v1 _handle_axis_click）。
+
+        v3.3.4：改用 plotting.axis_band_at 的轴带命中；pyqtgraph AxisItem 的
+        sceneBoundingRect 覆盖整个视图，旧写法会把数据区的双击也当成轴。
+        """
+        name = axis_band_at(self.plot_item, self.view_box, scene_pos)
+        if name is not None:
+            self.axis_range_requested.emit(name)
+
+    def _emit_context_menu(self, pos):
+        self.context_menu_requested.emit(self.plot.mapToGlobal(pos))
+
+    def set_box_zoom(self, armed):
+        """Box 开关：开启后左键拖出矩形框选 X/Y 一起缩放（再点退出）。"""
+        self._box_armed = bool(armed)
+        button = self._tool_buttons.get("box")
+        if button is not None:
+            button.setChecked(self._box_armed)
+        self.plot.setCursor(QtCore.Qt.CrossCursor if self._box_armed
+                            else QtCore.Qt.ArrowCursor)
+        if not self._box_armed:
+            self._clear_box()
+
+    def is_box_zoom(self):
+        return bool(self._box_armed)
+
+    def _accent_color(self):
+        spec = self._spec or {}
+        return spec.get("accent") or spec.get("tr") or "#2563EB"
+
+    def _begin_box(self, scene_pos):
+        if not self._box_armed:
+            return False
+        pos = self.view_box.mapSceneToView(scene_pos)
+        self._box_start = (float(pos.x()), float(pos.y()))
+        item = box_selection_item(
+            QtCore.QRectF(pos, QtCore.QSizeF(0.0, 0.0)), self._accent_color())
+        self.plot_item.addItem(item)
+        self._box_rect = item
+        return True
+
+    def _update_box(self, scene_pos):
+        if self._box_start is None or self._box_rect is None:
+            return
+        pos = self.view_box.mapSceneToView(scene_pos)
+        x0, y0 = self._box_start
+        self._box_rect.setRect(QtCore.QRectF(min(x0, float(pos.x())),
+                                             min(y0, float(pos.y())),
+                                             abs(float(pos.x()) - x0),
+                                             abs(float(pos.y()) - y0)))
+
+    def _finish_box(self, scene_pos):
+        if self._box_start is None:
+            return
+        pos = self.view_box.mapSceneToView(scene_pos)
+        x0, y0 = self._box_start
+        x1, y1 = float(pos.x()), float(pos.y())
+        start = self._box_start
+        self._clear_box()
+        x_range = self.view_box.viewRange()[0]
+        y_range = self.view_box.viewRange()[1]
+        span_x = abs(x_range[1] - x_range[0])
+        span_y = abs(y_range[1] - y_range[0])
+        if (abs(x1 - x0) <= span_x * 1e-4
+                or abs(y1 - y0) <= span_y * 1e-4):
+            return
+        state = self._state
+        x_data = np.asarray(self._map_x_inverse(
+            np.asarray([x0, x1], dtype=float), state), dtype=float)
+        xlo, xhi = sorted(float(v) for v in x_data)
+        ylo, yhi = sorted((y0, y1))
+        self.box_zoom_chosen.emit(xlo, xhi, ylo, yhi)
+
+    def _clear_box(self):
+        self._box_start = None
+        item, self._box_rect = self._box_rect, None
+        if item is not None:
+            try:
+                self.plot_item.removeItem(item)
+            except Exception:       # noqa: BLE001 - 场景已销毁
+                pass
+
+    # ------------------------------------------------------------------ #
+    # 供冒烟断言读取的只读视图
+    # ------------------------------------------------------------------ #
+    def current_curve_data(self):
+        """当前曲线已绘制的 (x_plot, y) 数组（NaN 过滤后）。"""
+        if self._current_curve is None:
+            return (np.array([]), np.array([]))
+        data = self._current_curve.getData()
+        return (np.asarray(data[0], dtype=float), np.asarray(data[1], dtype=float))
+
+    def retained_labels(self):
+        """当前绘制出的保留曲线标签（按出现顺序）。"""
+        labels = []
+        for item in self._retained_items:
+            try:
+                labels.append(item.opts.get("name"))
+            except Exception:   # noqa: BLE001
+                labels.append(None)
+        return labels
+
+    def visible_curve_labels(self):
+        labels = []
+        for item in self._retained_items + ([self._current_curve] if self._current_curve else []):
+            if item is not None and item.isVisible():
+                try:
+                    labels.append(item.opts.get("name"))
+                except Exception:   # noqa: BLE001
+                    labels.append(None)
+        return labels
+
+    def current_ylim(self):
+        """当前 Y 轴可见范围（Sync Scale / 断言用）。"""
+        y_range = self.view_box.viewRange()[1]
+        return (float(y_range[0]), float(y_range[1]))
+
+    def current_xlim(self):
+        x_range = self.view_box.viewRange()[0]
+        return (float(x_range[0]), float(x_range[1]))
+
+    def marker_position(self):
+        return float(self._marker.value())
+
+    def marker_visible(self):
+        if not self._marker.isVisible():
+            return False
+        return bool(np.isfinite(float(self._marker.value())))
+
+    def curve_pen_color(self):
+        if self._current_curve is None:
+            return None
+        pen = self._current_curve.opts.get("pen")
+        if isinstance(pen, (tuple, list)):
+            pen = pen[0] if pen else None
+        if pen is None:
+            return None
+        if isinstance(pen, QtGui.QPen):
+            return pen.color().name()
+        color = pg.mkColor(pen)
+        return color.name()
+
+    def plot_background(self):
+        return self._background
+
+    def x_axis_ticks(self):
+        """当前 X 轴刻度 (位置, 文本) 列表；自动刻度返回 None。"""
+        ticks = self.plot_item.getAxis("bottom")._tickLevels
+        if not ticks:
+            return None
+        return ticks
+
+    def axis_label(self, side):
+        axis = self.plot_item.getAxis(side)
+        if axis is None or axis.label is None:
+            return ""
+        return axis.labelText
