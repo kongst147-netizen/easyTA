@@ -1,0 +1,718 @@
+# -*- coding: utf-8 -*-
+"""Fit shared lifetimes to a frozen wavelength-by-time TA matrix."""
+from copy import deepcopy
+import csv
+import threading
+from types import SimpleNamespace
+from uuid import uuid4
+
+import numpy as np
+import pyqtgraph as pg
+from PySide6 import QtCore, QtWidgets
+
+from .. import icons
+from ..panels.heat import HeatPanel
+from ..plotting import apply_plot_style, plot_theme_spec, set_axis_label
+from ..state import AppState
+from .kinetics_fit import _DIAGNOSTICS_ZH, _number
+
+
+_GLOBAL_DIAGNOSTICS_ZH = {
+    "A wavelength has too few distinct time points for this model.": "某个波长的有效时间点太少，无法拟合此模型。",
+    "Too few usable samples for the free parameters.": "有效采样点太少，无法估计自由参数。",
+    "Some selected wavelengths have no usable samples.": "部分所选波长没有有效采样点。",
+    "Local Jacobian with the per-wavelength linear parameters projected out": "共享寿命的标准误由消去各波长线性参数后的局部雅可比矩阵估计。",
+}
+
+
+class _FitSignals(QtCore.QObject):
+    progress = QtCore.Signal(int, int, int, int)
+    finished = QtCore.Signal(object, object)
+
+
+def _fit_job(signals, cancel, inputs, options):
+    results, errors = [], []
+    try:
+        from ...core.global_kinetics import fit_global_kinetics
+        from ...core.kinetics import FitCancelled
+
+        for index, settings in enumerate(options, 1):
+            if cancel.is_set():
+                break
+            signals.progress.emit(index, len(options), 0, 0)
+            try:
+                result = fit_global_kinetics(
+                    inputs["times"], inputs["wavelengths"], inputs["values"],
+                    settings, is_cancelled=cancel.is_set,
+                    progress=lambda done, total: signals.progress.emit(
+                        index, len(options), done, total))
+                results.append(result)
+            except FitCancelled:
+                cancel.set()
+                break
+            except (ValueError, ArithmeticError, np.linalg.LinAlgError) as exc:
+                errors.append((settings["components"], str(exc)))
+    except Exception as exc:
+        errors.append((0, str(exc)))
+    finally:
+        signals.finished.emit(None if cancel.is_set() else results, errors)
+
+
+class GlobalKineticsFitDialog(QtWidgets.QDialog):
+    """Modeless global lifetime fitting and saved-result review."""
+
+    records_added = QtCore.Signal(object)
+    record_deleted = QtCore.Signal(str)
+
+    def __init__(self, parent, source, *, lang="EN", theme=None, records=()):
+        super().__init__(parent)
+        self.setObjectName("dialog_global_kinetics_fit")
+        self.setAttribute(QtCore.Qt.WidgetAttribute.WA_DeleteOnClose)
+        self.setWindowTitle(self._title(lang))
+        self.resize(1250, 840)
+        self.setMinimumSize(850, 670)
+        self._lang = lang
+        self._source = None if source is None else {
+            **deepcopy({k: value for k, value in source.items()
+                       if k not in ("times", "wavelengths", "values")}),
+            **{k: np.array(source[k], dtype=float, copy=True)
+               for k in ("times", "wavelengths", "values")},
+        }
+        self._records = []
+        self._record = None
+        self._result_data = None
+        self._heat_order = np.empty(0, dtype=int)
+        self._cancel = None
+        self._job_input = None
+        self._closed = False
+        self._errors = []
+        self._heat_state = AppState(lang=lang)
+        self._heat_state.view.unit_scale = 1.0
+        self._heat_state.view.heatmap_time_scale = "linear"
+        self._heat_state.view.show_crosshair = True
+
+        self._signals = _FitSignals()
+        self._signals.progress.connect(self._progress, QtCore.Qt.ConnectionType.QueuedConnection)
+        self._signals.finished.connect(self._completed, QtCore.Qt.ConnectionType.QueuedConnection)
+        self._preview_timer = QtCore.QTimer(self, interval=100, singleShot=True)
+        self._preview_timer.timeout.connect(self._show_input)
+
+        layout = QtWidgets.QVBoxLayout(self)
+        splitter = QtWidgets.QSplitter(self)
+        layout.addWidget(splitter, 1)
+        splitter.addWidget(self._build_controls())
+        splitter.addWidget(self._build_results())
+        splitter.setSizes([390, 840])
+        splitter.setStretchFactor(1, 1)
+
+        footer = QtWidgets.QHBoxLayout()
+        self.status = self._label()
+        footer.addWidget(self.status, 1)
+        self.run_button = self._button(self._t("Fit", "拟合"), self._start_fit)
+        self.run_button.setObjectName("global_kinetics_fit_run")
+        self.run_button.setProperty("primary", True)
+        self.compare_button = self._button(self._t("Compare 1–3", "比较 1–3 指数"),
+                                           lambda: self._start_fit(compare=True))
+        self.stop_button = self._button(self._t("Stop", "停止"), self.cancel_fit)
+        self.export_button = self._button(self._t("Export DADS…", "导出 DADS…"), self._export)
+        for button in (self.run_button, self.compare_button, self.stop_button, self.export_button,
+                       self._button(self._t("Close", "关闭"), self.reject)):
+            footer.addWidget(button)
+        layout.addLayout(footer)
+
+        self._set_source_defaults()
+        self.set_theme(theme)
+        self.set_records(records)
+
+    @staticmethod
+    def _title(lang):
+        return "全局动力学拟合" if lang == "ZH" else "Global Kinetics Fit"
+
+    def _t(self, en, zh):
+        return zh if self._lang == "ZH" else en
+
+    def _label(self, text=""):
+        label = QtWidgets.QLabel(text, self)
+        label.setTextFormat(QtCore.Qt.TextFormat.PlainText)
+        label.setWordWrap(True)
+        return label
+
+    def _button(self, caption, callback):
+        button = QtWidgets.QPushButton(caption, self)
+        button.setAutoDefault(False)
+        button.clicked.connect(lambda: callback())
+        return button
+
+    def _range_row(self, form, label):
+        row = QtWidgets.QHBoxLayout()
+        edits = tuple(QtWidgets.QLineEdit(self) for _ in range(2))
+        for edit, suffix in zip(edits, (self._t("From", "起点"), self._t("To", "终点"))):
+            edit.setProperty("role", "numeric")
+            edit.setAccessibleName(f"{label} · {suffix}")
+            edit.textEdited.connect(self._input_changed)
+            row.addWidget(edit, 1)
+        form.addRow(label, row)
+        return edits
+
+    def _build_controls(self):
+        scroll = QtWidgets.QScrollArea(self)
+        scroll.setWidgetResizable(True)
+        scroll.setMinimumWidth(296)
+        panel = QtWidgets.QWidget(scroll)
+        scroll.setWidget(panel)
+        layout = QtWidgets.QVBoxLayout(panel)
+
+        self.input_box = QtWidgets.QGroupBox(self._t("Fit input", "拟合输入"), panel)
+        form = QtWidgets.QFormLayout(self.input_box)
+        form.setRowWrapPolicy(QtWidgets.QFormLayout.RowWrapPolicy.WrapLongRows)
+        self.source_label = self._label()
+        form.addRow(self.source_label)
+        self.time_edits = self._range_row(form, self._t("Time (ps)", "时间 (ps)"))
+        self.wavelength_edits = self._range_row(form, self._t("Wavelength (nm)", "波长 (nm)"))
+        self.exclude_time = QtWidgets.QLineEdit(self.input_box, placeholderText="1:2, 10:12")
+        self.exclude_wavelength = QtWidgets.QLineEdit(self.input_box, placeholderText="510:530")
+        for edit in (self.exclude_time, self.exclude_wavelength):
+            edit.setToolTip(self._t("Enter comma-separated start:end intervals.",
+                                    "用起点:终点表示区间，多个区间用逗号分隔。"))
+            edit.textEdited.connect(self._input_changed)
+        form.addRow(self._t("Exclude (ps)", "排除 (ps)"), self.exclude_time)
+        form.addRow(self._t("Exclude (nm)", "排除 (nm)"), self.exclude_wavelength)
+        self.point_info = self._label()
+        form.addRow(self.point_info)
+        layout.addWidget(self.input_box)
+
+        self.model_box = QtWidgets.QGroupBox(self._t("Model", "模型"), panel)
+        form = QtWidgets.QFormLayout(self.model_box)
+        form.setRowWrapPolicy(QtWidgets.QFormLayout.RowWrapPolicy.WrapLongRows)
+        self.model = QtWidgets.QComboBox(self.model_box)
+        for count in (1, 2, 3):
+            self.model.addItem(self._t("%d exponential", "%d 指数") % count, count)
+        form.addRow(self._t("Components", "分量"), self.model)
+        self.background = QtWidgets.QCheckBox(self._t("Fit a constant per wavelength", "各波长拟合常数背景"))
+        self.irf = QtWidgets.QCheckBox(self._t("Gaussian IRF", "高斯 IRF"))
+        self.irf.toggled.connect(self._input_changed)
+        form.addRow(self.background)
+        form.addRow(self.irf)
+        self.t0 = QtWidgets.QLineEdit("0", self.model_box)
+        self.fwhm = QtWidgets.QLineEdit(self.model_box)
+        for edit in (self.t0, self.fwhm):
+            edit.setProperty("role", "numeric")
+        self.t0.textEdited.connect(self._input_changed)
+        self.fwhm.setEnabled(False)
+        self.irf.toggled.connect(self.fwhm.setEnabled)
+        form.addRow(self._t("Fixed t₀ (ps)", "固定 t₀ (ps)"), self.t0)
+        form.addRow(self._t("Fixed FWHM (ps)", "固定 FWHM (ps)"), self.fwhm)
+        layout.addWidget(self.model_box)
+
+        fits = QtWidgets.QGroupBox(self._t("Global fits", "全局拟合记录"), panel)
+        fits_layout = QtWidgets.QHBoxLayout(fits)
+        self.record_combo = QtWidgets.QComboBox(fits)
+        self.record_combo.setSizeAdjustPolicy(QtWidgets.QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.record_combo.setMinimumContentsLength(12)
+        self.record_combo.currentIndexChanged.connect(self._show_record)
+        fits_layout.addWidget(self.record_combo, 1)
+        self.delete_button = self._button("", self._remove_selected)
+        self.delete_button.setProperty("role", "icon")
+        self.delete_button.setFixedSize(28, 28)
+        self.delete_button.setToolTip(self._t("Delete selected fit", "删除选中的拟合"))
+        self.delete_button.setAccessibleName(self.delete_button.toolTip())
+        fits_layout.addWidget(self.delete_button)
+        layout.addWidget(fits)
+        self.diagnostics = QtWidgets.QPlainTextEdit(panel, readOnly=True)
+        self.diagnostics.setPlaceholderText(self._t("Fit diagnostics", "拟合诊断"))
+        self.diagnostics.setMinimumHeight(108)
+        layout.addWidget(self.diagnostics, 1)
+        return scroll
+
+    def _build_results(self):
+        panel = QtWidgets.QWidget(self)
+        layout = QtWidgets.QVBoxLayout(panel)
+        self.result_title = self._label()
+        layout.addWidget(self.result_title)
+        self.lifetimes = QtWidgets.QTableWidget(0, 4, panel)
+        self.lifetimes.setHorizontalHeaderLabels(
+            [self._t("Lifetime", "寿命"), self._t("Value (ps)", "数值 (ps)"),
+             self._t("Std. error (ps)", "标准误 (ps)"), self._t("Status", "状态")])
+        self.lifetimes.horizontalHeader().setSectionResizeMode(QtWidgets.QHeaderView.ResizeMode.Stretch)
+        self.lifetimes.verticalHeader().hide()
+        self.lifetimes.setEditTriggers(QtWidgets.QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.lifetimes.setMaximumHeight(115)
+        layout.addWidget(self.lifetimes)
+
+        upper = QtWidgets.QSplitter(panel)
+        self.heat = HeatPanel(upper, self._lang, show_overlays=False)
+        self.heat.setObjectName("global_kinetics_heat")
+        self.heat.picked.connect(self._pick_wavelength)
+        upper.addWidget(self.heat)
+        self.dads_plot = pg.PlotWidget(upper, title="DADS")
+        self.dads_legend = self.dads_plot.addLegend(offset=(10, 10))
+        upper.addWidget(self.dads_plot)
+        upper.setSizes([520, 380])
+        layout.addWidget(upper, 3)
+
+        self.trace_plot = pg.PlotWidget(panel)
+        self.trace_legend = self.trace_plot.addLegend(offset=(10, 10))
+        self.observed_curve = self.trace_plot.plot(name=self._t("Observed", "实测"))
+        self.fit_curve = self.trace_plot.plot(name=self._t("Fit", "拟合"))
+        self.used_curve = self.trace_plot.plot(symbol="o", symbolSize=4, pen=None,
+                                               name=self._t("Fitted points", "参与拟合点"))
+        layout.addWidget(self.trace_plot, 2)
+        self.residual_plot = pg.PlotWidget(panel)
+        self.residual_plot.setXLink(self.trace_plot)
+        self.residual_curve = self.residual_plot.plot(symbol="o", symbolSize=4, pen=None)
+        self.zero_line = self.residual_plot.addLine(y=0)
+        layout.addWidget(self.residual_plot, 1)
+        return panel
+
+    def set_theme(self, theme):
+        self._theme = theme if isinstance(theme, dict) else plot_theme_spec(theme or "light")
+        spec = self._theme
+        self.delete_button.setIcon(icons.delete_icon(spec["muted"], spec["accent"]))
+        self.heat.apply_plot_colors(spec)
+        for graph in (self.dads_plot, self.trace_plot, self.residual_plot):
+            apply_plot_style(graph, spec)
+        self.dads_plot.setTitle("DADS", color=spec["text"])
+        title = self.trace_plot.getPlotItem().titleLabel.text
+        if title:
+            self.trace_plot.setTitle(title, color=spec["text"])
+        self.observed_curve.setPen(pg.mkPen(spec["muted"], width=1))
+        self.fit_curve.setPen(pg.mkPen(spec["accent"], width=2))
+        self.used_curve.setSymbolBrush(spec["muted"])
+        self.used_curve.setSymbolPen(None)
+        self.residual_curve.setSymbolBrush(spec["tr"])
+        self.residual_curve.setSymbolPen(None)
+        self.zero_line.setPen(pg.mkPen(spec["axis"], style=QtCore.Qt.PenStyle.DashLine))
+        for legend in (self.dads_legend, self.trace_legend):
+            legend.setBrush(pg.mkBrush(spec["legend_bg"]))
+            legend.setPen(pg.mkPen(spec["legend_edge"]))
+            legend.setLabelTextColor(spec["text"])
+            for _, label in legend.items:
+                label.setText(label.text)
+        axes = ((self.dads_plot, "bottom", self._t("Wavelength (nm)", "波长 (nm)")),
+                (self.residual_plot, "bottom", self._t("Time (ps)", "时间 (ps)")))
+        for graph, side, label in axes:
+            set_axis_label(graph.getPlotItem(), side, label, spec)
+        self.residual_plot.getViewBox().enableAutoRange(axis="y")
+        self._apply_unit_labels()
+        self._render_dads()
+
+    def _set_source_defaults(self):
+        if self._source is None:
+            self.source_label.setText(self._t("No active TA matrix", "没有当前 TA 矩阵"))
+            return
+        source = self._source["source"]
+        label = self._t("Common time axis · Equal point weights", "公共时间轴 · 采样点等权")
+        interpolation = {
+            "linear": self._t("Linear Chirp interpolation", "Chirp 线性插值"),
+            "cubic": self._t("Cubic Chirp interpolation", "Chirp 三次插值"),
+            "mixed": self._t("Mixed Chirp interpolation", "Chirp 混合插值"),
+        }.get(source.get("chirp_interpolation"))
+        lines = [f"{source.get('label', '')} · {self._unit(source)}", label]
+        if interpolation:
+            lines.append(interpolation)
+        self.source_label.setText("\n".join(lines))
+        for key, axis, edits in (("range_ps", "times", self.time_edits),
+                                 ("range_nm", "wavelengths", self.wavelength_edits)):
+            values = self._source[axis]
+            values = values[np.isfinite(values)]
+            if not values.size:
+                continue
+            fallback = (float(values.min()), float(values.max()))
+            chosen = self._source.get(key)
+            if chosen is None:
+                chosen = fallback
+            lo, hi = max(min(chosen), fallback[0]), min(max(chosen), fallback[1])
+            if lo <= hi:
+                if key == "range_ps" and hi >= 0:
+                    lo = max(lo, 0.0)
+                edits[0].setText(repr(float(lo)))
+                edits[1].setText(repr(float(hi)))
+
+    def _unit(self, source):
+        return str(source.get("signal_unit") or "ΔA")
+
+    def _finite(self, text, field):
+        try:
+            value = float(text)
+        except ValueError:
+            value = np.nan
+        if not np.isfinite(value):
+            raise ValueError(self._t("%s requires a finite number.", "%s需输入有限数值。") % field)
+        return value
+
+    def _interval(self, texts, field):
+        values = [self._finite(text, field) for text in texts]
+        if len(values) != 2 or values[0] > values[1]:
+            raise ValueError(self._t("%s requires an ordered start and end.", "%s需按顺序输入起止值。") % field)
+        return values
+
+    def _selection(self):
+        settings = {}
+        fields = (("range_ps", "exclude_ps", self.time_edits, self.exclude_time,
+                   self._t("Time range", "时间范围"), self._t("Time exclusions", "时间排除区间")),
+                  ("range_nm", "exclude_nm", self.wavelength_edits, self.exclude_wavelength,
+                   self._t("Wavelength range", "波长范围"), self._t("Wavelength exclusions", "波长排除区间")))
+        for range_key, exclude_key, edits, exclusions, range_label, exclude_label in fields:
+            settings[range_key] = self._interval([edit.text() for edit in edits], range_label)
+            text = exclusions.text().strip().replace("，", ",").replace("：", ":")
+            settings[exclude_key] = ([self._interval(pair.split(":"), exclude_label)
+                                     for pair in text.split(",")] if text else [])
+        return settings
+
+    def _input_arrays(self, settings):
+        times, wavelengths, matrix = (self._source[key] for key in ("times", "wavelengths", "values"))
+        t_lo, t_hi = settings["range_ps"]
+        w_lo, w_hi = settings["range_nm"]
+        t_sel = (times >= t_lo) & (times <= t_hi)
+        w_sel = (wavelengths >= w_lo) & (wavelengths <= w_hi)
+        if not t_sel.any() or not w_sel.any():
+            raise ValueError(self._t("The selected ranges contain no matrix samples.", "所选范围内没有矩阵采样点。"))
+        return {"times": times[t_sel], "wavelengths": wavelengths[w_sel],
+                "values": matrix[np.ix_(w_sel, t_sel)]}
+
+    def _input_changed(self):
+        if self._source is None:
+            return
+        if self.record_combo.currentData() is not None:
+            self.record_combo.setCurrentIndex(0)
+        else:
+            self._preview_timer.start()
+
+    def _show_input(self):
+        if self._record is not None or self._source is None:
+            return
+        source = self._source["source"]
+        self.result_title.setText(self._t("Fit input · %s", "拟合输入 · %s") % source.get("label", ""))
+        try:
+            settings = self._selection()
+            data = self._input_arrays(settings)
+            mask = self._preview_mask(data, settings)
+            self._show_heat(data["times"], data["wavelengths"],
+                            np.where(mask, data["values"], np.nan), self._unit(source))
+        except ValueError as exc:
+            self.point_info.setText(str(exc))
+            self.heat.set_placeholder(str(exc))
+
+    def _preview_mask(self, data, settings):
+        times, wavelengths = data["times"], data["wavelengths"]
+        mask = np.isfinite(data["values"])
+        for lo, hi in settings["exclude_ps"]:
+            mask[:, (times >= lo) & (times <= hi)] = False
+        for lo, hi in settings["exclude_nm"]:
+            mask[(wavelengths >= lo) & (wavelengths <= hi), :] = False
+        if not self.irf.isChecked():
+            t0 = self._finite(self.t0.text(), "t₀")
+            if mask[:, times < t0].any():
+                raise ValueError(self._t("Set the time range at or after t₀, or enable Gaussian IRF.",
+                                         "请从 t₀ 或其后设定时间范围，或启用高斯 IRF。"))
+        self.point_info.setText(self._t("%d wavelengths · %d usable points", "%d 个波长 · %d 个有效点")
+                                % (mask.any(axis=1).sum(), mask.sum()))
+        return mask
+
+    def _show_heat(self, times, wavelengths, matrix, unit):
+        wl_order = np.argsort(wavelengths, kind="stable")
+        t_order = np.argsort(times, kind="stable")
+        self._heat_order = wl_order
+        data = SimpleNamespace(times=times[t_order], wavelengths=wavelengths[wl_order],
+                               data=matrix[np.ix_(wl_order, t_order)])
+        finite = matrix[np.isfinite(matrix)]
+        extent = float(np.max(np.abs(finite))) if finite.size else 0.0
+        extent = extent or 1.0
+        state = self._heat_state
+        state.data.wl_idx = state.data.t_idx = None
+        state.ranges.vmin, state.ranges.vmax = -extent, extent
+        self.heat.render(data, state, self._theme)
+        set_axis_label(self.heat.colorbar, "left", unit, self._theme)
+
+    def _apply_unit_labels(self):
+        record = self._record
+        source = record["source"] if record is not None else (self._source or {}).get("source")
+        if source is None:
+            return
+        unit = self._unit(source)
+        set_axis_label(self.heat.colorbar, "left", unit, self._theme)
+        if record is not None:
+            for graph, label in ((self.dads_plot, unit), (self.trace_plot, unit),
+                                 (self.residual_plot, self._t("Residual", "残差") + f" ({unit})")):
+                set_axis_label(graph.getPlotItem(), "left", label, self._theme)
+
+    def _start_fit(self, compare=False):
+        if self._source is None or self._cancel is not None:
+            return
+        try:
+            settings = self._selection()
+            data = self._input_arrays(settings)
+            self._preview_mask(data, settings)
+            t0 = self._finite(self.t0.text(), "t₀")
+            settings.update(background=self.background.isChecked(), irf=self.irf.isChecked(),
+                            params={"t0": {"initial": t0, "fixed": True}})
+            if settings["irf"]:
+                width = self._finite(self.fwhm.text(), "FWHM")
+                if width <= 0:
+                    raise ValueError(self._t("FWHM must be positive.", "FWHM 必须为正数。"))
+                settings["params"]["fwhm"] = {"initial": width, "fixed": True}
+        except ValueError as exc:
+            self.point_info.setText(str(exc))
+            self.status.setText(str(exc))
+            return
+        counts = (1, 2, 3) if compare else (self.model.currentData(),)
+        options = [{**settings, "components": count} for count in counts]
+        self._job_input = (data, uuid4().hex if compare else None, self.model.currentData())
+        self._cancel = threading.Event()
+        self._errors = []
+        self._render_diagnostics()
+        self.status.setText(self._t("Fitting…", "正在拟合…"))
+        self._update_buttons()
+        threading.Thread(target=_fit_job, args=(self._signals, self._cancel, data, options),
+                         name="GlobalKineticsFit", daemon=True).start()
+
+    @QtCore.Slot(int, int, int, int)
+    def _progress(self, index, models, done, total):
+        if self._closed or self._cancel is None or self._cancel.is_set():
+            return
+        message = self._t("Fitting model %d/%d", "正在拟合模型 %d/%d") % (index, models)
+        if total:
+            message += self._t(" · Start %d/%d", " · 起点 %d/%d") % (done, total)
+        self.status.setText(message)
+
+    @QtCore.Slot(object, object)
+    def _completed(self, results, errors):
+        if self._closed:
+            return
+        cancelled = self._cancel.is_set() or results is None
+        self._cancel = None
+        data, comparison_id, preferred_count = self._job_input
+        self._job_input = None
+        self._update_buttons()
+        if cancelled:
+            self.status.setText(self._t("Fit stopped.", "拟合已停止。"))
+            return
+        self._errors = errors
+        if not results:
+            self.status.setText(self._diagnostic(errors[0][1]) if errors else self._t("Fit failed.", "拟合失败。"))
+            self._render_diagnostics()
+            return
+        records = [{
+            "version": 1, "id": uuid4().hex, "source": deepcopy(self._source["source"]),
+            "input": data, "settings": result.pop("settings"), "result": result,
+            **({"comparison_id": comparison_id} if comparison_id else {}),
+        } for result in results]
+        selected = next((record for record in records if record["settings"]["components"] == preferred_count),
+                        records[0])
+        self._record = selected
+        self.set_records(records + self._records)
+        self.records_added.emit(records)
+        self.status.setText(self._t("Fit complete.", "拟合完成。") if selected["result"]["converged"]
+                            else self._t("Review convergence diagnostics.", "请核对收敛诊断。"))
+
+    def cancel_fit(self):
+        if self._cancel is not None:
+            self._cancel.set()
+            self.status.setText(self._t("Stopping…", "正在停止…"))
+            self._update_buttons()
+
+    def done(self, code):
+        self._closed = True
+        self.cancel_fit()
+        super().done(code)
+
+    def closeEvent(self, event):
+        self._closed = True
+        self.cancel_fit()
+        super().closeEvent(event)
+
+    def set_records(self, records):
+        selected = self._record["id"] if self._record is not None else self.record_combo.currentData()
+        show_input = self.record_combo.count() and selected is None and self._source is not None
+        self._records = list(records)
+        with QtCore.QSignalBlocker(self.record_combo):
+            self.record_combo.clear()
+            self.record_combo.addItem(self._t("Fit input", "拟合输入") if self._source is not None
+                                      else self._t("Select a saved fit", "选择已保存的拟合"), None)
+            for record in self._records:
+                name = record["source"].get("label", "")
+                count = record["settings"]["components"]
+                self.record_combo.addItem(self._t("%s · %d exp", "%s · %d 指数") % (name, count), record["id"])
+            index = self.record_combo.findData(selected) if selected is not None else -1
+            if index < 0:
+                index = int(bool(self._records) and not show_input)
+            self.record_combo.setCurrentIndex(index)
+        self._show_record()
+
+    def _show_record(self):
+        record_id = self.record_combo.currentData()
+        self._record = next((record for record in self._records if record["id"] == record_id), None)
+        self._result_data = None
+        self.lifetimes.setRowCount(0)
+        for widget in (self.lifetimes, self.dads_plot, self.trace_plot, self.residual_plot):
+            widget.setVisible(self._record is not None)
+        self.observed_curve.setData([], [])
+        self.fit_curve.setData([], [])
+        self.used_curve.setData([], [])
+        self.residual_curve.setData([], [])
+        self.trace_plot.setTitle("")
+        if self._record is None:
+            if self._source is not None:
+                self._show_input()
+            else:
+                message = self._t("No saved global fits", "没有已保存的全局拟合")
+                self.result_title.setText(message)
+                self.heat.set_placeholder(message)
+        else:
+            record = self._record
+            result = record["result"]
+            axes = {key: np.asarray(record["input"][key], dtype=float)
+                    for key in ("times", "wavelengths", "values")}
+            predicted = np.asarray(result["predicted"], dtype=float)
+            mask = np.asarray(result["mask"], dtype=bool)
+            residuals = np.where(mask, np.asarray(result["residuals"], dtype=float), np.nan)
+            self._result_data = {**axes, "predicted": predicted, "residuals": residuals, "mask": mask}
+            self.result_title.setText(self._t("Residual map · %s", "残差图 · %s")
+                                      % record["source"].get("label", ""))
+            unit = self._unit(record["source"])
+            self._show_heat(axes["times"], axes["wavelengths"], residuals, unit)
+            self._set_lifetimes(result["parameters"])
+            self._apply_unit_labels()
+            fitted = np.flatnonzero(mask.any(axis=1))
+            if fitted.size:
+                heat_index = int(np.flatnonzero(self._heat_order == fitted[fitted.size // 2])[0])
+                self._pick_wavelength(heat_index, len(axes["times"]) // 2)
+        self._render_dads()
+        self._render_diagnostics()
+        self._update_buttons()
+
+    def _set_lifetimes(self, parameters):
+        lifetimes = [p for p in parameters if p["name"].startswith("tau")]
+        self.lifetimes.setRowCount(len(lifetimes))
+        for index, parameter in enumerate(lifetimes):
+            flag = ""
+            if parameter.get("fixed"):
+                flag = self._t("Fixed", "固定")
+            elif parameter.get("at_bound"):
+                flag = self._t("At bound", "贴边")
+            values = ("τ" + parameter["name"][3:], _number(parameter["value"]),
+                      _number(parameter.get("stderr")), flag)
+            for column, value in enumerate(values):
+                self.lifetimes.setItem(index, column, QtWidgets.QTableWidgetItem(value))
+        height = self.lifetimes.horizontalHeader().height() + 2 * self.lifetimes.frameWidth()
+        self.lifetimes.setFixedHeight(height + sum(self.lifetimes.rowHeight(i) for i in range(len(lifetimes))))
+
+    def _render_dads(self):
+        self.dads_plot.clear()
+        self.dads_legend.clear()
+        if self._record is None:
+            return
+        wavelength = np.asarray(self._record["input"]["wavelengths"], dtype=float)
+        order = np.argsort(wavelength, kind="stable")
+        result = self._record["result"]
+        lifetimes = [p["value"] for p in result["parameters"] if p["name"].startswith("tau")]
+        for index, (spectrum, tau) in enumerate(zip(result["dads"], lifetimes), 1):
+            color = self._theme["palette"][index - 1]
+            self.dads_plot.plot(wavelength[order], np.asarray(spectrum, dtype=float)[order],
+                                pen=pg.mkPen(color, width=2), symbol="o", symbolSize=3,
+                                symbolBrush=color, symbolPen=None,
+                                name=f"τ{index} = {_number(tau)} ps", connect="finite")
+        self.dads_plot.getViewBox().autoRange()
+
+    def _pick_wavelength(self, wl_index, time_index):
+        if self._result_data is None:
+            return
+        data = self._result_data
+        row = self._heat_order[wl_index]
+        self.heat.update_crosshair(wl_index, time_index)
+        order = np.argsort(data["times"], kind="stable")
+        times = data["times"][order]
+        for curve, name in ((self.observed_curve, "values"), (self.fit_curve, "predicted"),
+                            (self.residual_curve, "residuals")):
+            curve.setData(times, data[name][row, order], connect="finite")
+        mask = data["mask"][row, order]
+        self.used_curve.setData(times[mask], data["values"][row, order][mask])
+        self.trace_plot.getViewBox().autoRange()
+        label = self._t("%d fitted points", "%d 个拟合点") % mask.sum()
+        self.trace_plot.setTitle(f"λ = {_number(data['wavelengths'][row])} nm · {label}",
+                                 color=self._theme["text"])
+
+    def _diagnostic(self, message):
+        message = str(message)
+        return self._t(message, _GLOBAL_DIAGNOSTICS_ZH.get(message,
+                       _DIAGNOSTICS_ZH.get(message, message)))
+
+    def _render_diagnostics(self):
+        lines = []
+        if self._record is not None:
+            record = self._record
+            settings, result = record["settings"], record["result"]
+            t_lo, t_hi = settings["range_ps"]
+            w_lo, w_hi = settings["range_nm"]
+            lines.extend([f"{_number(w_lo)}–{_number(w_hi)} nm · {_number(t_lo)}–{_number(t_hi)} ps",
+                          self._t("%d fitted points · %d free parameters", "%d 个拟合点 · %d 个自由参数")
+                          % (result["n_points"], result["n_free"]),
+                          f"RMSE {_number(result.get('rmse'))} {self._unit(record['source'])}"])
+            shared = [p for p in result["parameters"] if p["name"] in ("t0", "fwhm")]
+            if shared:
+                lines.append(" · ".join(f"{'t₀' if p['name'] == 't0' else 'FWHM'} = {_number(p['value'])} ps"
+                                        for p in shared))
+            for key, unit in (("exclude_nm", "nm"), ("exclude_ps", "ps")):
+                if settings.get(key):
+                    spans = ", ".join(f"{_number(lo)}–{_number(hi)}" for lo, hi in settings[key])
+                    lines.append(self._t("Excluded %s %s", "排除 %s %s") % (spans, unit))
+            if not result["converged"]:
+                lines.append(self._t("Optimizer did not converge.", "优化未收敛。"))
+            lines.extend(self._diagnostic(warning) for warning in result.get("warnings", ()))
+            if result.get("uncertainty_method"):
+                lines.append(self._diagnostic(result["uncertainty_method"]))
+            batch = record.get("comparison_id")
+            peers = ([p for p in self._records if p.get("comparison_id") == batch]
+                     if batch else [record])
+            for peer in sorted(peers, key=lambda item: item["settings"]["components"]):
+                score = peer["result"]
+                lines.append(self._t("%d exp · AIC %s · BIC %s", "%d 指数 · AIC %s · BIC %s") %
+                             (peer["settings"]["components"], _number(score.get("aic")), _number(score.get("bic"))))
+        lines.extend(self._t("%d exp · %s", "%d 指数 · %s") % (count, self._diagnostic(message))
+                     if count else self._diagnostic(message) for count, message in self._errors)
+        self.diagnostics.setPlainText("\n".join(lines))
+
+    def _update_buttons(self):
+        active = self._cancel is not None
+        ready = self._source is not None and not active
+        self.input_box.setEnabled(ready)
+        self.model_box.setEnabled(ready)
+        self.run_button.setEnabled(ready)
+        self.compare_button.setEnabled(ready)
+        self.stop_button.setEnabled(active and not self._cancel.is_set())
+        self.delete_button.setEnabled(self._record is not None and not active)
+        self.export_button.setEnabled(self._record is not None)
+
+    def _remove_selected(self):
+        if self._record is not None:
+            record_id = self._record["id"]
+            self.set_records(record for record in self._records if record["id"] != record_id)
+            self.record_deleted.emit(record_id)
+
+    def _export(self):
+        if self._record is None:
+            return
+        path, _ = QtWidgets.QFileDialog.getSaveFileName(
+            self, self._t("Export DADS", "导出 DADS"), "global-fit-dads.csv", "CSV (*.csv)")
+        if not path:
+            return
+        if not path.lower().endswith(".csv"):
+            path += ".csv"
+        result = self._record["result"]
+        unit = self._unit(self._record["source"])
+        spectra = list(result["dads"])
+        lifetimes = [p["value"] for p in result["parameters"] if p["name"].startswith("tau")]
+        headers = [f"DADS{index} (tau={tau:.15g} ps, {unit})" for index, tau in enumerate(lifetimes, 1)]
+        if result.get("background_spectrum") is not None:
+            headers.append(f"Background ({unit})")
+            spectra.append(result["background_spectrum"])
+        try:
+            with open(path, "w", encoding="utf-8-sig", newline="") as handle:
+                writer = csv.writer(handle)
+                writer.writerow(["Wavelength (nm)", *headers])
+                for row in zip(self._record["input"]["wavelengths"], *spectra):
+                    writer.writerow([value if value is not None and np.isfinite(value) else "" for value in row])
+        except OSError as exc:
+            self.status.setText(self._t("Could not export DADS. %s", "无法导出 DADS。%s") % exc)
+        else:
+            self.status.setText(self._t("DADS exported.", "已导出 DADS。"))

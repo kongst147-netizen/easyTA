@@ -548,6 +548,7 @@ class LegendWidget(QtWidgets.QFrame):
     selection_toggled = QtCore.Signal(str, bool)
     export_requested = QtCore.Signal(str)
     retained_context_requested = QtCore.Signal(str, QtCore.QPoint)
+    current_context_requested = QtCore.Signal(str, QtCore.QPoint)
     entries_changed = QtCore.Signal()
     close_requested = QtCore.Signal()
 
@@ -560,6 +561,7 @@ class LegendWidget(QtWidgets.QFrame):
         self.setMinimumSize(*LEGEND_MIN_SIZE)
         self._rows = {}
         self._manage_retained = manage_retained
+        self.manage_current = False
         self._spec = None
         self._colors = _colors_from_spec({})
         self._floating = False
@@ -681,11 +683,14 @@ class LegendWidget(QtWidgets.QFrame):
             row.hidden_requested.connect(self.hidden_toggled.emit)
             row.selection_requested.connect(self.selection_toggled.emit)
             row.export_requested.connect(self.export_requested.emit)
-            if self._manage_retained and not entry[5]:
+            if (entry[5] and self.manage_current
+                    or not entry[5] and self._manage_retained):
+                context = (self.current_context_requested if entry[5]
+                           else self.retained_context_requested)
                 row.setContextMenuPolicy(QtCore.Qt.CustomContextMenu)
                 row.customContextMenuRequested.connect(
-                    lambda pos, row=row, key=str(entry[0]):
-                    self.retained_context_requested.emit(key, row.mapToGlobal(pos)))
+                    lambda pos, row=row, key=str(entry[0]), context=context:
+                    context.emit(key, row.mapToGlobal(pos)))
             self._rows_layout.addWidget(row)
             # 图例已可见时 Qt 不会自动 show 刚加进布局的子控件；隐藏行会被
             # 布局当空项忽略 -> sizeHint 退化，浮层缩成空卡片。

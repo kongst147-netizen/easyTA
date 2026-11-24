@@ -1,8 +1,8 @@
 # -*- mode: python ; coding: utf-8 -*-
 """TA Analyzer v3 final folder build (PyInstaller onedir, B6).
 
-B6 删除 Tk 层后本 spec 只服务 PySide6 Qt 应用（默认入口 Qt；--tk 已移除），
-目标包体积 ≤120 MB：
+B6 删除 Tk 层后本 spec 只服务 PySide6 Qt 应用（默认入口 Qt；--tk 已移除）。
+原包体积目标 ≤120 MB，动力学拟合版本增加 SciPy 及其运行库：
 
 * **Qt 裁剪**：排除未使用的 Qt Python 扩展（Qml/Quick/Designer/WebEngine/
   3D/Multimedia/Charts 等）——PyInstaller 的 Qt hook 只为实际收集的 Qt 模块
@@ -29,11 +29,14 @@ B6 删除 Tk 层后本 spec 只服务 PySide6 Qt 应用（默认入口 Qt；--tk
 """
 import glob
 import os
+from importlib.metadata import distribution
 from pathlib import Path
 
 project_root = Path(SPECPATH).parent
 src = project_root / "src"
 icon = src / "ta_analyzer" / "assets" / "ta_icon.ico"
+scipy_dist = distribution("scipy")
+scipy_license = scipy_dist.locate_file(f"scipy-{scipy_dist.version}.dist-info/LICENSE.txt")
 
 # A 轨既有：清理 site-packages 里 mypyc 生成的多余 .pyd。
 stray_extensions = []
@@ -101,7 +104,8 @@ a = Analysis(
     [str(project_root / "packaging" / "entry.py")],
     pathex=[str(src)],
     binaries=[],
-    datas=[(str(icon), "assets")],
+    # Preserve the license notices shipped with the SciPy wheel and its DLLs.
+    datas=[(str(icon), "assets"), (str(scipy_license), "licenses/scipy")],
     hiddenimports=hiddenimports,
     hookspath=[],
     # B4 导出渲染器 / B3 对话框预览都用 Agg（Tk 层已删，无 TkAgg 需求）。

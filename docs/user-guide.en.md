@@ -56,3 +56,18 @@ Fit and apply a chirp correction to the reference file, then open **Pipeline →
 
 - Choose **Analysis → Average Wavelength Kinetics...** to average a wavelength range into one kinetics trace. Choose **Analysis → Average Time Spectrum...** to average a delay range into one spectrum.
 - To subtract two open datasets with scaling, click **Difference...** in the lower right and choose A and B. Set **Scale A** and **Scale B**, then click **Update Difference** to preview `Scale A × A − Scale B × B`. The calculation uses A's grid. Click **Add Difference to Project** to add the result to the dataset list.
+
+### Fit a kinetics trace
+
+1. Click **Fit** in the upper-right kinetics toolbar, or right-click the trace in the legend and choose **Fit This Curve…**. The window supports current, retained, and wavelength-averaged traces. Check the source and signal unit before fitting.
+2. Enter the start and end delays or drag the range boundaries on the plot. For a pure exponential fit, select the decay after excitation. With the sample CSV, try **2–100 ps** at **550 nm**. Use **Add exclusion** to omit intervals affected by artifacts.
+3. In **Parameters**, select one to three exponentials and enable a constant background if needed. Click an initial value or bound to edit it. By default, t₀ is fixed at the start of the fit range. Clear a manually entered t₀ to follow the start again. To fit the rising edge, enable Gaussian IRF convolution and enter the calibrated FWHM in ps. To fit t₀ as a free parameter, enable IRF or fix at least one nonzero amplitude. Use **Preview parameters** before running **Fit** or **Compare 1–3**.
+4. Select a model in the lower-left curve fits list to see its curve, residuals, and formula with fitted values. When the amplitudes in a multi-exponential fit all have the same sign, the parameter table shows each amplitude's share of the total. Consider AIC, BIC, residual structure, and parameter stability when comparing models. Select a fit and click the trash icon to delete it. You can undo the deletion from the main window.
+5. Use **Overlay** to show or hide the fitted curve on the main plot and **Export CSV** to export point-by-point values. Fits are added to the current project automatically. Use **File → Save Pipeline...** to write them to the `.tas` file. After reopening the project, select a saved fit in the curve fits list.
+
+### Fit shared lifetimes across wavelengths
+
+1. Right-click the heatmap and choose **Global Fit…**, or open it from the **Analysis** menu. The fit uses the common time grid and signal unit of the heatmap's dataset. Check the source and time and wavelength ranges. Exclude delay intervals or wavelength bands affected by artifacts as needed.
+2. Choose one to three shared lifetimes. Enable a constant background if each wavelength needs its own offset. Set the fixed `t₀` to the calibrated time zero. For the rising edge, enable Gaussian IRF convolution and enter the calibrated FWHM in ps. For a decay-tail fit, select a range at or after `t₀`.
+3. Click **Fit** for the selected model or **Compare 1–3** to compare models on the same selection. Inspect the lifetimes, standard errors, and decay-associated difference spectra (DADS). Click a wavelength on the residual heatmap to inspect its measured trace, fit, and residuals. Interpolation onto the common grid can correlate neighboring points. Consider the scores alongside residual structure and parameter diagnostics.
+4. Export the DADS as CSV if needed. The fits are added to the current project. Use **File → Save Pipeline...** to save them in the `.tas` file and **Global Fit…** to review them after reopening the project.

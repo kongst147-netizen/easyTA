@@ -9,11 +9,13 @@ tr_x_cur_btn / tr_x_all_btn（v1 _build_axis_buttons 语义）。
 PlotDataItem 日志模式等价，但由面板统一控制刻度文本，见 plotting.apply_time_axis）。
 """
 import numpy as np
+import pyqtgraph as pg
 from PySide6 import QtCore, QtGui, QtWidgets
 
 from ..i18n import t
 from ..plotting import (apply_time_axis, plot_to_data_y, set_axis_label,
                         signal_label, transform_time_axes)
+from ..strings import ui_text
 from .profile import ProfilePanel, PickPlotWidget  # noqa: F401 - 导出给烟测/复用
 
 
@@ -31,9 +33,12 @@ class KineticsPanel(ProfilePanel):
     SCALE_OPTIONS = (("Lin", "linear"), ("Log", "log"))
     STYLE_OPTIONS = (("Line", "line"), ("L+Pt", "line_marker"),
                      ("Points", "marker"))
+    fit_requested = QtCore.Signal()
 
     def __init__(self, parent=None, lang="EN"):
         super().__init__(parent, lang)
+        self.legend_widget.manage_current = True
+        self._fit_items = []
         self._source_name = ""
         self._source_wavelength = ""
         self.source_label = QtWidgets.QLabel(self)
@@ -113,6 +118,13 @@ class KineticsPanel(ProfilePanel):
         self.show_check.setChecked(True)
         self.show_check.toggled.connect(self.show_changed.emit)
         layout.addWidget(self.show_check)
+
+        self.fit_button = QtWidgets.QToolButton(self.badge)
+        self.fit_button.setObjectName("tr_fit_button")
+        self.fit_button.setFixedHeight(28)
+        self.fit_button.setEnabled(False)
+        self.fit_button.clicked.connect(self.fit_requested.emit)
+        layout.addWidget(self.fit_button)
 
     # ---- 工具条 → 信号 ----
     def _emit_scale(self, index):
@@ -194,8 +206,25 @@ class KineticsPanel(ProfilePanel):
         apply_time_axis(plot_item, float(x_range[0]), float(x_range[1]),
                         state.view.tr_scale, self._spec, side="bottom")
 
+    def render_fit_overlays(self, overlays, state, colors):
+        """Draw saved predictions without adding them to the data legend."""
+        for item in self._fit_items:
+            self.plot_item.removeItem(item)
+        self._fit_items.clear()
+        for times, predicted, label in overlays:
+            order = np.argsort(times, kind="stable")
+            item = pg.PlotDataItem(self._map_x(times[order], state),
+                                   predicted[order], connect="finite",
+                                   pen=pg.mkPen(colors["marker"], width=2,
+                                                style=QtCore.Qt.DashLine))
+            item.setToolTip(label)
+            self.plot_item.addItem(item, ignoreBounds=True)
+            self._fit_items.append(item)
+
     def retranslate(self, lang):
         super().retranslate(lang)
+        self.fit_button.setText(ui_text(lang, "kinetics_fit_button"))
+        self.fit_button.setToolTip(ui_text(lang, "kinetics_fit"))
         if hasattr(self, "source_label"):
             self._refresh_source_label()
         self.plot_item.setLabel("bottom", t(lang, "time"))

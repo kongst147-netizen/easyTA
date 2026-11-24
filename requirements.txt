@@ -8,6 +8,7 @@ pyqtgraph==0.13.7
 # 打包 spec 本来就排除 OpenGL；源码模式启动因此少 import 约 2-4 s）。
 # 数值与三图渲染 / 导出（matplotlib Agg）
 numpy==2.0.2
+scipy==1.17.1
 matplotlib==3.9.4
 # Windows 集成与 Origin 导出（originpro 依赖 OriginExt）
 pywin32==312

@@ -140,6 +140,9 @@ class QtApp(QtWidgets.QMainWindow):
         self._heatmap_scale_actions = {}
         self._action_wiring = {}              # objectName -> 已连接 handler（冒烟/审计用）
         self._pipeline_dialog = None          # B3：Processing Pipeline 面板（懒构造）
+        self._kinetics_fit_dialog = None
+        self._global_kinetics_fit_dialog = None
+        self._global_kinetics_fit_dataset = None
         self._chirp_wl_bounds = None          # B3 对话框：拟合用的波长范围
         self._chirp_fit_info = None           # B3 对话框：最近一次 chirp 拟合状态
         self._chirp_main_view_snapshot = None
@@ -389,6 +392,14 @@ class QtApp(QtWidgets.QMainWindow):
         self._add_action(menu, "analysis", "average_spectrum",
                          "Average Time Spectrum...",
                          handler=lambda _checked=False: self.average_spectrum())
+        self._kinetics_fit_action = self._add_action(
+            menu, "analysis", "kinetics_fit", ui_text(self.lang, "kinetics_fit"),
+            handler=self.open_kinetics_fit_dialog)
+        self._kinetics_fit_action.setEnabled(False)
+        self._global_kinetics_fit_action = self._add_action(
+            menu, "analysis", "global_kinetics_fit", ui_text(self.lang, "global_kinetics_fit"),
+            handler=self.open_global_kinetics_fit_dialog)
+        self._global_kinetics_fit_action.setEnabled(False)
         menu.addSeparator()
         self._add_action(menu, "analysis", "chirp_correction",
                          "Chirp Correction (T0)...",
@@ -550,6 +561,8 @@ class QtApp(QtWidgets.QMainWindow):
 
     def closeEvent(self, event):
         """关闭主窗口时一并收起右上角的独立图例浮窗（避免残留顶层窗口）。"""
+        self._close_kinetics_fit_dialog()
+        self._close_global_kinetics_fit_dialog()
         for panel in (getattr(self, "tr_panel", None),
                       getattr(self, "bl_panel", None)):
             hide = getattr(panel, "hide_floating_legend", None)
@@ -670,6 +683,7 @@ class QtApp(QtWidgets.QMainWindow):
         self.tr_panel.picked.connect(self._on_tr_picked)
         self.tr_panel.scale_changed.connect(self._on_tr_scale_changed)
         self.tr_panel.style_changed.connect(self._on_tr_style_changed)
+        self.tr_panel.fit_requested.connect(self.open_kinetics_fit_dialog)
         self.tr_panel.show_changed.connect(self._on_show_tr_changed)
         self.tr_panel.selection_entered.connect(self._select_wavelength)
         self.tr_panel.auto_y_current.connect(self._toggle_tr_lock)
@@ -695,6 +709,8 @@ class QtApp(QtWidgets.QMainWindow):
                 self._legend_export_label("tr", key)))
         self.tr_panel.legend_widget.retained_context_requested.connect(
             lambda label, pos: self._show_retained_curve_menu("tr", label, pos))
+        self.tr_panel.legend_widget.current_context_requested.connect(
+            lambda key, pos: self._show_current_kinetics_menu(key, pos))
 
         self.bl_panel.picked.connect(self._select_wavelength)
         self.bl_panel.show_changed.connect(self._on_show_bl_changed)
@@ -756,6 +772,10 @@ class QtApp(QtWidgets.QMainWindow):
         self.bl_panel.apply_plot_colors(colors)
         self.controls_panel.apply_colors(colors)
         self._sync_theme_actions()
+        if self._kinetics_fit_dialog is not None:
+            self._kinetics_fit_dialog.set_theme(colors)
+        if self._global_kinetics_fit_dialog is not None:
+            self._global_kinetics_fit_dialog.set_theme(colors)
         self.redraw_all()
         if self.isVisible():
             self._apply_native_title_bar()
@@ -793,6 +813,10 @@ class QtApp(QtWidgets.QMainWindow):
         self.tr_panel.apply_plot_colors(colors)
         self.bl_panel.apply_plot_colors(colors)
         self.controls_panel.apply_colors(colors)
+        if self._kinetics_fit_dialog is not None:
+            self._kinetics_fit_dialog.set_theme(colors)
+        if self._global_kinetics_fit_dialog is not None:
+            self._global_kinetics_fit_dialog.set_theme(colors)
         self.redraw_all()
 
     def _on_language_action(self, code, _checked=False):
@@ -845,6 +869,8 @@ class QtApp(QtWidgets.QMainWindow):
         self.heat_panel.retranslate(self.lang)
         self.tr_panel.retranslate(self.lang)
         self.bl_panel.retranslate(self.lang)
+        self._kinetics_fit_action.setText(ui_text(self.lang, "kinetics_fit"))
+        self._global_kinetics_fit_action.setText(ui_text(self.lang, "global_kinetics_fit"))
         self.controls_panel.set_language(self.lang)
         self._sync_language_actions()
         self._update_status()
@@ -1797,10 +1823,14 @@ class QtApp(QtWidgets.QMainWindow):
             self.heat_panel.set_placeholder()
             self.tr_panel.set_placeholder()
             self.tr_panel.set_current_source(None)
+            self.tr_panel.render_fit_overlays((), self.state, self._plot_spec())
             self.bl_panel.set_placeholder()
             self.tr_panel._marker.setVisible(False)
             self.bl_panel._marker.setVisible(False)
             self.bl_panel.set_sync_scale_enabled(not self._norm_active("bl"))
+            self._sync_kinetics_fit_actions()
+            self._sync_kinetics_fit_history()
+            self._sync_global_kinetics_fit()
             self._update_status()
             return
         self.redraw_heatmap()
@@ -1921,6 +1951,8 @@ class QtApp(QtWidgets.QMainWindow):
         self.tr_panel.update_marker(
             self.data.tr_t_idx if self.data.tr_dataset is not None
             else self.data.t_idx)
+        self._render_kinetics_fit_overlays(spec)
+        self._sync_kinetics_fit_history()
         self._sync_toolbars()
 
     def redraw_bl(self):
@@ -1955,6 +1987,8 @@ class QtApp(QtWidgets.QMainWindow):
         self.bl_panel.set_tool_state("x_all", self.ranges.lock_all_x_bl)
         self.bl_panel.set_sync_scale_enabled(not self._norm_active("bl"))
         self.controls_panel.set_cmap(self.view.cmap_name)
+        self._sync_kinetics_fit_actions()
+        self._global_kinetics_fit_action.setEnabled(self._global_kinetics_fit_enabled())
         self._sync_unit_actions()
         self._sync_wl_actions()
         self._sync_heatmap_actions()
@@ -2068,6 +2102,7 @@ class QtApp(QtWidgets.QMainWindow):
             return
         self._last_drag_curve_time = 0.0
         self._refresh_current_curves()
+        self._sync_kinetics_fit_history()
 
     def _refresh_current_curves(self):
         """按当前 wl_idx/t_idx 重算两条曲线与自动 Y 范围（v1 update_profiles 全量）。
@@ -2084,6 +2119,7 @@ class QtApp(QtWidgets.QMainWindow):
                                         tr_times, tr_label)
         self.tr_panel.update_current(tr_times, tr_values, tr_label)
         self.tr_panel.set_current_source(self._tr_view_dataset(), tr_label)
+        self._render_kinetics_fit_overlays(self._plot_spec())
         wavelengths = np.asarray(self.data.dataset.wavelengths, dtype=float)
         bl_label = self._current_bl_label()
         bl_values = self._apply_bl_norm(
@@ -2104,6 +2140,7 @@ class QtApp(QtWidgets.QMainWindow):
         """一次拖拽结束：补全曲线数据与自动范围（拖拽期间被跳过/限频）。"""
         self._last_drag_curve_time = 0.0
         self._refresh_current_curves()
+        self._sync_kinetics_fit_history()
 
     def _sync_sel_entries(self):
         if self.data.dataset is None:
@@ -2546,6 +2583,450 @@ class QtApp(QtWidgets.QMainWindow):
             **coordinate,
         }
 
+    def _visible_kinetics_fit_curves(self):
+        """Yield the actual plot samples and the provenance of each visible curve."""
+        dataset = self._tr_view_dataset()
+        if dataset is None:
+            return
+        index = self._tr_wl_index()
+        if (index is not None and self.view.show_current_tr
+                and not self._current_curve_hidden("tr")):
+            label = self._current_tr_label()
+            recipe = self._current_curve_recipe("tr")
+            if not self._individual_times_available_for(dataset):
+                recipe["mode"] = "common"
+            times, values = pipeline_helpers.curve_slice(
+                dataset, "tr", index, recipe["mode"])
+            yield CURRENT_CURVE_KEY, label, times, values, recipe
+        for times, values, label in self.retained.curves:
+            if label not in self.retained.tr_hidden:
+                recipe = self.retained.recipes["tr"].get(label) or {}
+                yield label, label, times, values, recipe
+
+    def _fit_processing_steps(self, node):
+        ancestors = {node} if node else set()
+        processing = []
+        for step in reversed(self.pipeline):
+            if step.get("id") in ancestors and step.get("op") not in VIEW_OPS:
+                processing.append(step)
+                ancestors.update(step.get("inputs") or ())
+        return list(reversed(processing))
+
+    def _kinetics_fit_candidates(self, curve_key):
+        curves = list(self._visible_kinetics_fit_curves())
+        if curve_key is not None:
+            preferred = [curve for curve in curves if curve[0] == curve_key]
+        else:
+            selected = self.retained.tr_selected
+            preferred = [curve for curve in curves if curve[0] in selected or
+                         (curve[0] == CURRENT_CURVE_KEY and curve[1] in selected)]
+        preferred_keys = {curve[0] for curve in preferred}
+        curves = preferred + [curve for curve in curves if curve[0] not in preferred_keys]
+        plot_range = self.tr_panel.plot_item.viewRange()[0]
+        visible_lo, visible_hi = plot_to_data_y(plot_range, self.view.tr_scale)
+        nodes = {getattr(dataset, "node_id", None): dataset for dataset in self.data.files}
+        candidates = []
+        for key, label, times, values, recipe in curves:
+            times = np.asarray(times, dtype=float)
+            finite = times[np.isfinite(times)]
+            if not finite.size:
+                continue
+            lo = max(float(visible_lo), float(finite.min()))
+            hi = min(float(visible_hi), float(finite.max()))
+            factor = self._curve_norm_factor(
+                "tr", None if key == CURRENT_CURVE_KEY else label)
+            scale = float(self.view.unit_scale)
+            values = np.asarray(values, dtype=float) * scale
+            if factor is not None:
+                values = values * factor
+            node = recipe.get("target")
+            dataset = nodes.get(node)
+            kind = "current" if key == CURRENT_CURVE_KEY else "retained"
+            if "range" in recipe:
+                kind = "average"
+            source = {
+                "label": label, "legend_key": key, "kind": kind, "node": node,
+                "dataset": getattr(dataset, "name", ""),
+                "origin": self.retained.tr_origins.get(label)
+                if kind != "current" else self._dataset_source_tip(dataset),
+                "extraction": recipe, "chirp_mode": (
+                    "common" if kind == "average" else recipe.get("mode")),
+                "time_unit": "ps", "unit_scale": scale,
+                "signal_unit": "a.u." if factor is not None else signal_label(scale),
+                "normalized": factor is not None,
+                "normalization_factor": 1.0 if factor is None else factor,
+                "normalization_reference_ps": self.kinetics_norm.get("coordinate")
+                if factor is not None else None,
+                "processing": self._fit_processing_steps(node),
+            }
+            candidates.append({
+                "label": label, "source": json_safe(source),
+                "times": np.where(np.isfinite(times), times, np.nan),
+                "values": np.where(np.isfinite(values), values, np.nan),
+                "range_ps": (lo, hi),
+            })
+        return candidates
+
+    def _kinetics_fit_overlay(self, record, curves):
+        source = record["source"]
+        key = source.get("legend_key")
+        if key not in curves:
+            return None
+        label, times, values, recipe = curves[key]
+        if source.get("node") != recipe.get("target"):
+            return None
+        extraction = source.get("extraction") or {}
+        for field in ("index", "range", "mode", "factor"):
+            if extraction.get(field) != recipe.get(field):
+                return None
+        times = np.asarray(times, dtype=float)
+        values = np.asarray(values, dtype=float)
+        scale = self.view.unit_scale * self._curve_norm_scale(
+            "tr", None, None, None if key == CURRENT_CURVE_KEY else label)
+        try:
+            saved_scale = (float(source["unit_scale"])
+                           * float(source["normalization_factor"]))
+            saved_times = np.asarray(record["input"]["times"], dtype=float)
+            saved_values = np.asarray(record["input"]["values"], dtype=float)
+            result = record["result"]
+            predicted = np.asarray(result["predicted"], dtype=float)
+            mask = np.asarray(result["mask"], dtype=bool)
+        except (KeyError, TypeError, ValueError):
+            return None
+        if (not np.isfinite(saved_scale) or not saved_scale
+                or not (times.shape == values.shape == saved_times.shape
+                        == saved_values.shape == predicted.shape == mask.shape)
+                or not np.array_equal(np.where(np.isfinite(times), times, np.nan),
+                                     saved_times, equal_nan=True)
+                or not np.allclose(
+                    np.where(np.isfinite(values), values, np.nan),
+                    saved_values / saved_scale, rtol=1e-12, atol=0, equal_nan=True)):
+            return None
+        return times, np.where(mask, predicted * (scale / saved_scale), np.nan), label
+
+    def _render_kinetics_fit_overlays(self, colors):
+        active = [record for record in self.state.kinetics_fits if record.get("overlay")]
+        curves = ({key: rest for key, *rest in self._visible_kinetics_fit_curves()}
+                  if active else {})
+        overlays = [item for record in active
+                    if (item := self._kinetics_fit_overlay(record, curves)) is not None]
+        self.tr_panel.render_fit_overlays(overlays, self.state, colors)
+
+    def _kinetics_fit_history(self):
+        if not self.state.kinetics_fits:
+            return []
+        curves = {key: rest for key, *rest in self._visible_kinetics_fit_curves()}
+        return [{**record, "source": {**record["source"], "overlay_available":
+                 self._kinetics_fit_overlay(record, curves) is not None}}
+                for record in self.state.kinetics_fits]
+
+    def _sync_kinetics_fit_history(self):
+        if self._kinetics_fit_dialog is not None:
+            self._kinetics_fit_dialog.set_records(self._kinetics_fit_history())
+
+    def _kinetics_fit_enabled(self):
+        return (bool(self.state.kinetics_fits)
+                or (self.data.dataset is not None and (
+                    (self.view.show_current_tr and not self._current_curve_hidden("tr"))
+                    or any(label not in self.retained.tr_hidden
+                           for _, _, label in self.retained.curves))))
+
+    def _sync_kinetics_fit_actions(self):
+        enabled = self._kinetics_fit_enabled()
+        self.tr_panel.fit_button.setEnabled(enabled)
+        self._kinetics_fit_action.setEnabled(enabled)
+
+    def open_kinetics_fit_dialog(self, _checked=False, *, curve_key=None):
+        dialog = self._kinetics_fit_dialog
+        if dialog is None:
+            candidates = self._kinetics_fit_candidates(curve_key)
+            records = self._kinetics_fit_history()
+            if not candidates and not records:
+                return None
+            from .dialogs.kinetics_fit import KineticsFitDialog
+
+            dialog = KineticsFitDialog(
+                self, candidates, lang=self.lang, theme=self._plot_spec(), records=records)
+            self._kinetics_fit_dialog = dialog
+            dialog.setAttribute(QtCore.Qt.WA_DeleteOnClose)
+            dialog.finished.connect(lambda _result: self._forget_kinetics_fit_dialog(dialog))
+            dialog.records_added.connect(self._add_kinetics_fits)
+            dialog.remove_requested.connect(self._remove_kinetics_fit)
+            dialog.overlay_requested.connect(
+                self._toggle_kinetics_fit_overlay)
+        elif curve_key is not None:
+            candidates = self._kinetics_fit_candidates(curve_key)
+            if candidates and candidates[0]["source"]["legend_key"] == curve_key:
+                dialog.select_candidate(candidates[0])
+        dialog.show()
+        dialog.raise_()
+        dialog.activateWindow()
+        return dialog
+
+    def _forget_kinetics_fit_dialog(self, dialog):
+        if self._kinetics_fit_dialog is dialog:
+            self._kinetics_fit_dialog = None
+
+    def _close_kinetics_fit_dialog(self):
+        dialog = self._kinetics_fit_dialog
+        if dialog is not None:
+            self._forget_kinetics_fit_dialog(dialog)
+            dialog.cancel_fit()
+            dialog.close()
+
+    def _add_kinetics_fits(self, records):
+        saved = json_safe(records)
+        for record in saved:
+            record["source"].pop("overlay_available", None)
+        self._push_undo(ui_text(self.lang, "fit_save"))
+        self.state.kinetics_fits = saved + self.state.kinetics_fits
+        self._sync_kinetics_fit_actions()
+        self._sync_kinetics_fit_history()
+
+    def _remove_kinetics_fit(self, key):
+        previous = self.state.kinetics_fits
+        remaining = [record for record in previous if record["id"] != key]
+        if len(remaining) == len(previous):
+            return
+        self._push_undo(ui_text(self.lang, "fit_remove"))
+        self.state.kinetics_fits = remaining
+        self._render_kinetics_fit_overlays(self._plot_spec())
+        self._sync_kinetics_fit_actions()
+        self._sync_kinetics_fit_history()
+
+    def _toggle_kinetics_fit_overlay(self, record):
+        records = self.state.kinetics_fits
+        existing = next((item for item in records if item["id"] == record["id"]), None)
+        if existing is None:
+            return
+        if not existing.get("overlay"):
+            curves = {key: rest for key, *rest in self._visible_kinetics_fit_curves()}
+            if self._kinetics_fit_overlay(existing, curves) is None:
+                self.show_toast(ui_text(self.lang, "fit_overlay_unavailable"))
+                return
+        self._push_undo(ui_text(self.lang, "fit_overlay"))
+        updated = {**existing, "overlay": not existing.get("overlay")}
+        self.state.kinetics_fits = [updated if item is existing else item for item in records]
+        self._render_kinetics_fit_overlays(self._plot_spec())
+        self._sync_kinetics_fit_history()
+
+    @staticmethod
+    def _read_kinetics_fit_records(records):
+        """Accept versioned project entries whose saved curves share one sample axis."""
+        if not isinstance(records, list):
+            return []
+        accepted = {}
+        for record in records:
+            if (not isinstance(record, dict) or record.get("version") != 1
+                    or not isinstance(record.get("id"), str) or not record["id"]
+                    or not all(isinstance(record.get(key), dict)
+                               for key in ("source", "input", "settings", "result"))):
+                continue
+            source, settings = record["source"], record["settings"]
+            if (not isinstance(settings.get("components"), int)
+                    or settings["components"] not in (1, 2, 3)
+                    or not isinstance(source.get("legend_key"), str)
+                    or not isinstance(source.get("extraction"), dict)
+                    or not isinstance(source.get("node"), (str, type(None)))):
+                continue
+            raw, result = record["input"], record["result"]
+            try:
+                times = np.asarray(raw["times"], dtype=float)
+                aligned = [raw["values"], result["predicted"], result["residuals"],
+                           result["mask"], *result["components"]]
+                parameters = result["parameters"]
+                if (times.ndim != 1 or not times.size
+                        or any(np.asarray(array, dtype=float).shape != times.shape
+                               for array in aligned)
+                        or not all(isinstance(p, dict) and "name" in p and "value" in p
+                                   for p in parameters)):
+                    continue
+            except (KeyError, TypeError, ValueError):
+                continue
+            accepted.setdefault(record["id"], record)
+        return list(accepted.values())
+
+    def _global_kinetics_fit_enabled(self):
+        return self.data.dataset is not None or bool(self.state.global_kinetics_fits)
+
+    def _global_kinetics_fit_source(self):
+        dataset = self.data.dataset
+        if dataset is None:
+            return None
+        node = self._ensure_node_id(dataset)
+        name = str(dataset.name)
+        processing = self._fit_processing_steps(node)
+        interpolations = {
+            "cubic" if (step.get("params") or {}).get("output_mode") == "high_order"
+            else "linear" for step in processing if step.get("op") == "chirp_correct"
+        }
+        times = np.asarray(dataset.times, dtype=float)
+        wavelengths = np.asarray(dataset.wavelengths, dtype=float)
+
+        def visible_samples(axis, limits):
+            lo, hi = sorted(limits)
+            visible = axis[((axis >= lo) | np.isclose(axis, lo, rtol=1e-12, atol=0.0))
+                           & ((axis <= hi) | np.isclose(axis, hi, rtol=1e-12, atol=0.0))]
+            return (float(visible.min()), float(visible.max())) if visible.size else None
+
+        return {
+            "times": times, "wavelengths": wavelengths,
+            "values": np.asarray(dataset.data, dtype=float),
+            "range_ps": visible_samples(times, self.heat_panel.visible_time_limits()),
+            "range_nm": visible_samples(wavelengths, self.heat_panel.view_box.viewRange()[0]),
+            "source": json_safe({
+                "label": name, "dataset": name, "node": node,
+                "origin": self._dataset_source_tip(dataset), "processing": processing,
+                "chirp_mode": "common",
+                "chirp_interpolation": (next(iter(interpolations)) if len(interpolations) == 1
+                                        else "mixed" if interpolations else None),
+                "heatmap_mode": "individual" if self.heat_panel.uses_individual_grid() else "common",
+                "time_unit": "ps", "wavelength_unit": "nm",
+                "signal_unit": signal_label(1.0), "unit_scale": 1.0, "normalized": False,
+            }),
+        }
+
+    def open_global_kinetics_fit_dialog(self, _checked=False):
+        if not self._global_kinetics_fit_enabled():
+            return None
+        dataset = self.data.dataset
+        if self._global_kinetics_fit_dataset is not dataset:
+            self._close_global_kinetics_fit_dialog()
+        dialog = self._global_kinetics_fit_dialog
+        if dialog is None:
+            from .dialogs.global_kinetics_fit import GlobalKineticsFitDialog
+
+            dialog = GlobalKineticsFitDialog(
+                self, self._global_kinetics_fit_source(), lang=self.lang,
+                theme=self._plot_spec(), records=self.state.global_kinetics_fits)
+            self._global_kinetics_fit_dialog = dialog
+            self._global_kinetics_fit_dataset = dataset
+            dialog.finished.connect(lambda _result: self._forget_global_kinetics_fit_dialog(dialog))
+            dialog.records_added.connect(self._add_global_kinetics_fits)
+            dialog.record_deleted.connect(self._remove_global_kinetics_fit)
+        dialog.show()
+        dialog.raise_()
+        dialog.activateWindow()
+        return dialog
+
+    def _forget_global_kinetics_fit_dialog(self, dialog):
+        if self._global_kinetics_fit_dialog is dialog:
+            self._global_kinetics_fit_dialog = None
+            self._global_kinetics_fit_dataset = None
+
+    def _close_global_kinetics_fit_dialog(self):
+        dialog = self._global_kinetics_fit_dialog
+        if dialog is not None:
+            self._forget_global_kinetics_fit_dialog(dialog)
+            dialog.close()
+
+    def _sync_global_kinetics_fit(self):
+        self._global_kinetics_fit_action.setEnabled(self._global_kinetics_fit_enabled())
+        if self._global_kinetics_fit_dialog is not None:
+            self._global_kinetics_fit_dialog.set_records(self.state.global_kinetics_fits)
+
+    def _add_global_kinetics_fits(self, records):
+        saved = self._read_global_kinetics_fit_records(records)
+        if saved:
+            self._push_undo(ui_text(self.lang, "global_fit_save"))
+            saved_ids = {record["id"] for record in saved}
+            self.state.global_kinetics_fits = saved + [
+                record for record in self.state.global_kinetics_fits if record["id"] not in saved_ids]
+            self._sync_global_kinetics_fit()
+
+    def _remove_global_kinetics_fit(self, key):
+        previous = self.state.global_kinetics_fits
+        remaining = [record for record in previous if record["id"] != key]
+        if len(remaining) != len(previous):
+            self._push_undo(ui_text(self.lang, "global_fit_remove"))
+            self.state.global_kinetics_fits = remaining
+            self._sync_global_kinetics_fit()
+
+    @staticmethod
+    def _read_global_kinetics_fit_records(records):
+        """Accept supported fits whose saved axes, matrices and spectra align."""
+        if not isinstance(records, list):
+            return []
+        accepted = {}
+        for record in records:
+            if (not isinstance(record, dict) or record.get("version") != 1
+                    or not isinstance(record.get("id"), str) or not record["id"]
+                    or not all(isinstance(record.get(key), dict)
+                               for key in ("source", "input", "settings", "result"))):
+                continue
+            source, raw, settings, result = (record[k] for k in ("source", "input", "settings", "result"))
+            count = settings.get("components")
+            warnings = result.get("warnings", [])
+            if (type(count) is not int or count not in (1, 2, 3)
+                    or not isinstance(source.get("node"), (str, type(None)))
+                    or not isinstance(record.get("comparison_id"), (str, type(None)))
+                    or not isinstance(result.get("converged"), bool)
+                    or not all(isinstance(result.get(key), int) and result[key] >= 0
+                               for key in ("n_points", "n_free"))
+                    or not isinstance(warnings, (list, tuple))
+                    or not all(isinstance(warning, str) for warning in warnings)):
+                continue
+            try:
+                times, wavelengths = (np.asarray(raw[key], dtype=float)
+                                      for key in ("times", "wavelengths"))
+                if any(axis.ndim != 1 or not axis.size or not np.isfinite(axis).all()
+                       for axis in (times, wavelengths)):
+                    continue
+                shape = (wavelengths.size, times.size)
+                values, predicted, residuals = (np.asarray(matrix, dtype=float) for matrix in
+                                                (raw["values"], result["predicted"], result["residuals"]))
+                if any(matrix.shape != shape for matrix in (values, predicted, residuals)):
+                    continue
+                mask = np.asarray(result["mask"])
+                if mask.shape != shape or mask.dtype.kind != "b":
+                    continue
+                dads = np.asarray(result["dads"], dtype=float)
+                if dads.shape != (count, wavelengths.size):
+                    continue
+                offset = result.get("background_spectrum")
+                offset = None if offset is None else np.asarray(offset, dtype=float)
+                if offset is not None and offset.shape != wavelengths.shape:
+                    continue
+                weights = settings.get("weights")
+                weights = None if weights is None else np.asarray(weights, dtype=float)
+                if weights is not None and weights.shape != shape:
+                    continue
+                parameters = result["parameters"]
+                if not all(isinstance(p, dict) and isinstance(p.get("name"), str) for p in parameters):
+                    continue
+                parameters = [{**p, "value": float(p["value"]),
+                               "stderr": None if p.get("stderr") is None else float(p["stderr"])}
+                              for p in parameters]
+                if (not all(np.isfinite(p["value"]) for p in parameters)
+                        or sum(p["name"].startswith("tau") for p in parameters) != count):
+                    continue
+                ranges = {key: list(map(float, settings[key])) for key in ("range_ps", "range_nm")}
+                exclusions = {key: [list(map(float, pair)) for pair in settings.get(key, ())]
+                              for key in ("exclude_ps", "exclude_nm")}
+                spans = [*ranges.values(), *exclusions["exclude_ps"], *exclusions["exclude_nm"]]
+                if any(len(pair) != 2 or not np.isfinite(pair).all() for pair in spans):
+                    continue
+                scores = {key: None if result.get(key) is None else float(result[key])
+                          for key in ("rmse", "aic", "bic")}
+            except (KeyError, TypeError, ValueError, OverflowError):
+                continue
+            if record["id"] not in accepted:
+                matrix_results = {"predicted": predicted, "residuals": residuals,
+                                  "mask": mask, "dads": dads, "background_spectrum": offset}
+                # Keep fit-sized data as arrays until writing the project. The comparison
+                # records can share their frozen input arrays in memory.
+                accepted[record["id"]] = {
+                    "version": 1, "id": record["id"], "source": json_safe(source),
+                    "input": {"times": times, "wavelengths": wavelengths, "values": values},
+                    "settings": {**json_safe({k: v for k, v in settings.items() if k != "weights"}),
+                                 **ranges, **exclusions, "weights": weights},
+                    "result": {**json_safe({k: v for k, v in result.items() if k not in matrix_results}),
+                               **json_safe(scores), "parameters": json_safe(parameters),
+                               **matrix_results},
+                    **({"comparison_id": record["comparison_id"]} if record.get("comparison_id") else {}),
+                }
+        return list(accepted.values())
+
     def _curve_recipe_with_factor(self, recipe):
         which = recipe["profile"]
         if which == "bl":
@@ -2933,6 +3414,8 @@ class QtApp(QtWidgets.QMainWindow):
             "bl_selected": set(self.retained.bl_selected),
             "bl_hidden": set(self.retained.bl_hidden),
             "kinetics_norm": normalization_mod.copy_state(self.kinetics_norm),
+            "kinetics_fits": list(self.state.kinetics_fits),
+            "global_kinetics_fits": list(self.state.global_kinetics_fits),
             "spectrum_norm": normalization_mod.copy_state(self.spectrum_norm),
             "chirp_kinetics_mode": self.chirp_kinetics_mode,
             "view": {
@@ -2991,6 +3474,8 @@ class QtApp(QtWidgets.QMainWindow):
             self.retained.bl_hidden = set(snapshot.get("bl_hidden") or ())
             self.kinetics_norm = normalization_mod.copy_state(
                 snapshot.get("kinetics_norm"))
+            self.state.kinetics_fits = list(snapshot.get("kinetics_fits") or ())
+            self.state.global_kinetics_fits = list(snapshot.get("global_kinetics_fits") or ())
             self.spectrum_norm = normalization_mod.copy_state(
                 snapshot.get("spectrum_norm"))
             view = snapshot.get("view") or {}
@@ -3044,6 +3529,7 @@ class QtApp(QtWidgets.QMainWindow):
             if self.data.dataset is not None:
                 self._sync_sel_entries()
             self.redraw_all()
+            self._sync_global_kinetics_fit()
             self._refresh_pipeline_panel()
             self._update_status()
         finally:
@@ -4758,9 +5244,13 @@ class QtApp(QtWidgets.QMainWindow):
         v3.9.0：归一化是一次性动作——没参与归一化的曲线（未选中/之后才
         retain）保持原始幅度，不再自动补算，避免"只选了一条却全被归一化"。
         """
+        factor = self._curve_norm_factor(which, label)
+        return 1.0 if factor is None else factor
+
+    def _curve_norm_factor(self, which, label):
         state = self._norm_state(which)
         if not normalization_mod.is_active(state):
-            return 1.0
+            return None
         unit_scale = self.view.unit_scale
         keys = []
         if which == "tr":
@@ -4776,7 +5266,7 @@ class QtApp(QtWidgets.QMainWindow):
             scale = normalization_mod.factor_for(state, key, unit_scale)
             if scale is not None:
                 return float(scale)
-        return 1.0
+        return None
 
     def _apply_tr_norm(self, y, t=None, label=None):
         """给一条动力学曲线乘上冻结的归一化比例（v1 _apply_tr_norm）。"""
@@ -5134,6 +5624,9 @@ class QtApp(QtWidgets.QMainWindow):
         menu = QtWidgets.QMenu(self)
         menu.setObjectName("plot_menu_" + str(which))
         if which == "kinetics":
+            fit_action = menu.addAction(ui_text(self.lang, "kinetics_fit"),
+                                        self.open_kinetics_fit_dialog)
+            fit_action.setEnabled(self._kinetics_fit_enabled())
             menu.addAction("Retain Current Kinetics  (Ctrl+X)",
                            self.retain_kinetics)
             menu.addSeparator()
@@ -5164,6 +5657,9 @@ class QtApp(QtWidgets.QMainWindow):
             menu.addAction("Show Legend Window",
                            lambda: self.show_legend_window("bl"))
         elif which == "heatmap":
+            fit_action = menu.addAction(ui_text(self.lang, "global_kinetics_fit"),
+                                        self.open_global_kinetics_fit_dialog)
+            fit_action.setEnabled(self._global_kinetics_fit_enabled())
             reset_zoom = menu.addAction(ui_text(self.lang, "heat_reset_zoom"),
                                         self.heat_panel.reset_zoom)
             reset_zoom.setEnabled(self.heat_panel.can_reset_zoom())
@@ -5395,16 +5891,31 @@ class QtApp(QtWidgets.QMainWindow):
              "target": getattr(self.data.dataset, "node_id", None)},
             coalesce=False)
 
+    def _show_current_kinetics_menu(self, key, global_pos):
+        menu = QtWidgets.QMenu(self)
+        menu.setObjectName("current_kinetics_menu")
+        fit = menu.addAction(ui_text(self.lang, "fit_this_curve"))
+        fit.setEnabled(self.view.show_current_tr and not self._current_curve_hidden("tr"))
+        if menu.exec_(global_pos) is fit:
+            self.open_kinetics_fit_dialog(curve_key=key)
+        menu.deleteLater()
+
     def _show_retained_curve_menu(self, which, label, global_pos):
         kinetics = which == "tr"
         profile = "kinetics" if kinetics else "spectrum"
         menu = QtWidgets.QMenu(self)
         menu.setObjectName("retained_%s_menu" % profile)
+        fit_action = None
+        if kinetics:
+            fit_action = menu.addAction(ui_text(self.lang, "fit_this_curve"))
+            fit_action.setEnabled(label not in self.retained.tr_hidden)
         copy_action = menu.addAction("Copy This Curve")
         remove_action = menu.addAction("Remove This Curve")
         chosen = menu.exec_(global_pos)
         menu.deleteLater()
-        if chosen is copy_action:
+        if kinetics and chosen is fit_action:
+            self.open_kinetics_fit_dialog(curve_key=label)
+        elif chosen is copy_action:
             copy = (self._copy_retained_kinetics if kinetics
                     else self._copy_retained_spectrum)
             if copy(label):
@@ -6161,7 +6672,7 @@ class QtApp(QtWidgets.QMainWindow):
             self.setWindowTitle(self._window_title_default())
 
     def _project_payload(self, target_path=None):
-        """Build a portable JSON-compatible snapshot of the current project."""
+        """Build a portable snapshot for the project JSON writer."""
         target = (target_path or self.project_path
                   or os.path.join(os.getcwd(), "project.tas"))
         base_dir = os.path.dirname(os.path.abspath(target))
@@ -6232,6 +6743,8 @@ class QtApp(QtWidgets.QMainWindow):
             "pipeline": self.pipeline,
             "journal": journal_core.entries_from_payload(self.state.journal),
             "batches": self.state.pipeline.batches,
+            "kinetics_fits": self.state.kinetics_fits,
+            "global_kinetics_fits": self.state.global_kinetics_fits,
             "batch_options": batch_core.normalize_options(
                 self.state.pipeline.batch_options),
             "retained_kinetics": curve_data(
@@ -6355,7 +6868,7 @@ class QtApp(QtWidgets.QMainWindow):
     def _write_project(self, path):
         with open(path, "w", encoding="utf-8") as handle:
             json.dump(self._project_payload(path), handle, ensure_ascii=False,
-                      indent=2, allow_nan=False)
+                      indent=2, allow_nan=False, default=json_safe)
         self.project_path = os.path.abspath(path)
         self._set_window_title_for_project(self.project_path)
         self._journal("project", "save_project",
@@ -6369,12 +6882,16 @@ class QtApp(QtWidgets.QMainWindow):
 
     def new_project(self, confirm=True):
         """Clear current files/record and start from scratch（v1 new_project）。"""
-        if (self.data.files and confirm
+        if ((self.data.files or self.state.kinetics_fits or self.state.global_kinetics_fits) and confirm
                 and QtWidgets.QMessageBox.question(
                     self, "New Project",
                     "Clear the current files and start a new project?")
                 != QtWidgets.QMessageBox.Yes):
             return None
+        self._close_kinetics_fit_dialog()
+        self._close_global_kinetics_fit_dialog()
+        self.state.kinetics_fits = []
+        self.state.global_kinetics_fits = []
         self.data.files = []
         self.data.dataset = None
         self.data.wl_idx = None
@@ -6471,6 +6988,8 @@ class QtApp(QtWidgets.QMainWindow):
 
     def _open_project_payload(self, payload, path, show_notes=True):
         """Restore files/pipeline/views/retained/settings from a payload."""
+        self._close_kinetics_fit_dialog()
+        self._close_global_kinetics_fit_dialog()
         base_dir = os.path.dirname(os.path.abspath(path))
         self._reset_pipeline_state()
         self._reset_undo_history()
@@ -6480,6 +6999,13 @@ class QtApp(QtWidgets.QMainWindow):
                        if isinstance(entry, dict)]
         self._seed_node_ids([step.get("id") for step in pipeline])
         self._seed_node_ids([entry.get("id") for entry in source_meta])
+        self.state.kinetics_fits = self._read_kinetics_fit_records(
+            payload.get("kinetics_fits"))
+        self.state.global_kinetics_fits = self._read_global_kinetics_fit_records(
+            payload.get("global_kinetics_fits"))
+        self._seed_node_ids(record["source"].get("node") for records in
+                            (self.state.kinetics_fits, self.state.global_kinetics_fits)
+                            for record in records)
 
         loaded, missing, changed = [], [], []
         if source_meta:

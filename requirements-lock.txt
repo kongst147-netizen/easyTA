@@ -21,6 +21,7 @@ PySide6_Essentials==6.10.3
 python-dateutil==4.0.0
 pywin32==312
 pywin32-ctypes==0.2.3
+scipy==1.17.1
 setuptools==84.2.1
 shiboken6==6.10.3
 tzdata==2026.6

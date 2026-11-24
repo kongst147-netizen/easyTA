@@ -132,6 +132,8 @@ class AppState:
     pipeline: PipelineState = field(default_factory=PipelineState)
     # v3.7.0：操作日志（append-only；项目 .tas 保存/恢复；不参与撤销）。
     journal: list = field(default_factory=list)
+    kinetics_fits: list = field(default_factory=list)
+    global_kinetics_fits: list = field(default_factory=list)
 
     @property
     def file_count(self):

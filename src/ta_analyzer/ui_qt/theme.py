@@ -505,23 +505,25 @@ QToolButton:disabled {
     color: $MUTED_2;
     background: $INSET_BG;
 }
-QPushButton[primary="true"] {
+QPushButton[primary="true"], QToolButton#tr_fit_button {
     background: $ACCENT;
     color: $PRIMARY_FG;
     border: 1px solid $ACCENT;
     font-weight: 600;
+}
+QPushButton[primary="true"] {
     /* 主按钮 32px：min-height 20 + padding(5+5) + 1px 边 = 32。 */
     padding: 5px 14px;
     min-height: 20px;
 }
-QPushButton[primary="true"]:hover {
+QPushButton[primary="true"]:hover, QToolButton#tr_fit_button:hover {
     background: $ACCENT_HOVER;
     border-color: $ACCENT_HOVER;
 }
-QPushButton[primary="true"]:pressed {
+QPushButton[primary="true"]:pressed, QToolButton#tr_fit_button:pressed {
     background: $ACCENT_HOVER;
 }
-QPushButton[primary="true"]:disabled {
+QPushButton[primary="true"]:disabled, QToolButton#tr_fit_button:disabled {
     background: $MUTED_2;
     border-color: $MUTED_2;
     color: $CARD_BG;
@@ -807,6 +809,47 @@ QDialog QGroupBox::title {
 QDialog QPushButton {
     min-height: 20px;
     padding: 6px 14px;
+}
+QWidget#kinetics_fit_settings {
+    background: $DIALOG_BG;
+}
+QTabWidget#kinetics_fit_tabs::pane {
+    background: $DIALOG_BG;
+    border: 1px solid $CARD_BORDER;
+    border-radius: 8px;
+}
+QTabWidget#kinetics_fit_tabs QTabBar::tab {
+    background: $FIELD_BG;
+    border: 1px solid $CARD_BORDER;
+    border-radius: 6px;
+    padding: 5px 12px;
+    margin-right: 4px;
+}
+QTabWidget#kinetics_fit_tabs QTabBar::tab:selected {
+    background: $CHIP_ACTIVE_BG;
+}
+QPlainTextEdit#kinetics_fit_diagnostics {
+    background: $CARD_BG;
+    border: 1px solid $CARD_BORDER;
+    border-radius: 8px;
+}
+QLabel#kinetics_fit_formula {
+    background: $INSET_BG;
+    border: 1px solid $CARD_BORDER;
+    border-radius: 8px;
+    padding: 5px 8px;
+}
+QTableWidget#kinetics_fit_parameters::indicator {
+    width: 13px;
+    height: 13px;
+    border: 1px solid $CHIP_BORDER;
+    border-radius: 3px;
+    background: $FIELD_BG;
+}
+QTableWidget#kinetics_fit_parameters::indicator:checked {
+    background: $ACCENT;
+    border-color: $ACCENT;
+    image: url("$CHECK_URL");
 }
 QProgressBar {
     background: $INSET_BG;
