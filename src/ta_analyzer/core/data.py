@@ -6,6 +6,7 @@
 分隔符自动识别（逗号 / 制表符 / 分号，含"整行挤在一列"与"引号单元格"导出），
 逗号文件的解析结果与 v1 保持字节级一致。
 """
+import io
 import os
 import re
 import struct
@@ -161,6 +162,10 @@ def parse_ufs(path):
 # 数据塞进一个带引号单元格的导出。这里按 逗号 -> 制表符 -> 分号 依次尝试，用
 # 第一个能解析出合法矩阵的分隔符；逗号文件的结果与 v1 parse_csv 保持一致。
 CSV_DELIMITERS = (b",", b"\t", b";")
+_FAST_NUMERIC_BYTES = b"0123456789+-.eEnNaAiIfFtTyY \n"
+_FAST_ALLOWED_BYTES = {
+    delim: _FAST_NUMERIC_BYTES + delim for delim in CSV_DELIMITERS
+}
 
 
 def _unquote(field):
@@ -206,6 +211,78 @@ def _parse_matrix(raw_lines, delimiter):
     return matrix
 
 
+def _sniff_delimiter(raw_lines):
+    """从前 4 条非空行快速嗅探无引号标准数字矩阵的分隔符。"""
+    sample = []
+    for ln in raw_lines:
+        line = ln.strip()
+        if line:
+            sample.append(line)
+            if len(sample) >= 4:
+                break
+    if len(sample) < 2:
+        return None
+    if any(b'"' in line or b"_" in line for line in sample):
+        return None
+
+    for delimiter in CSV_DELIMITERS:
+        ncols = sample[0].count(delimiter) + 1
+        if ncols < 2 or sample[1].count(delimiter) + 1 != ncols:
+            continue
+        try:
+            for row in sample[:2]:
+                for part in row.split(delimiter):
+                    float(part.strip())
+        except ValueError:
+            continue
+        return delimiter
+    return None
+
+
+def _parse_matrix_fast(raw_lines, delimiter):
+    """对无引号标准数字块走 numpy.loadtxt C 级快路径；不满足则返回 None。"""
+    valid_lines = []
+    expected_seps = None
+    for ln in raw_lines:
+        line = ln.strip()
+        if not line:
+            continue
+        seps = line.count(delimiter)
+        if expected_seps is None:
+            if seps < 1:
+                return None
+            expected_seps = seps
+        elif seps != expected_seps:
+            break  # 到达尾部注释区
+        if b'"' in line or b"_" in line:
+            return None
+        valid_lines.append(line)
+
+    if len(valid_lines) < 2:
+        return None
+
+    ncols = expected_seps + 1
+    blob = b"\n".join(valid_lines)
+    if blob.translate(None, _FAST_ALLOWED_BYTES[delimiter]):
+        return None
+    sep = delimiter.decode("ascii")
+    try:
+        matrix = np.loadtxt(
+            io.BytesIO(blob),
+            delimiter=sep,
+            dtype=float,
+            comments=None,
+            quotechar=None,
+            ndmin=2,
+        )
+    except (ValueError, UnicodeDecodeError):
+        return None
+
+    if matrix.shape != (len(valid_lines), ncols):
+        return None
+    return matrix
+
+
 def _unquote_rows(raw_lines):
     """把"每行一个引号单元格"的导出还原成普通行（无引号行原样保留）。"""
     return [_unquote(ln.strip()) for ln in raw_lines]
@@ -236,15 +313,22 @@ def parse_csv(path):
         raw = raw[3:]                    # Excel 导出的 UTF-8 BOM
     raw_lines = raw.splitlines()
 
-    candidates = [raw_lines]
-    unquoted_rows = _unquote_rows(raw_lines)
-    if unquoted_rows != raw_lines:
-        candidates.append(unquoted_rows)
-    single_cell = _unquote_single_cell(raw)
-    if single_cell is not None and single_cell != raw_lines:
-        candidates.append(single_cell)
+    delim = _sniff_delimiter(raw_lines)
+    if delim is not None:
+        matrix = _parse_matrix_fast(raw_lines, delim)
+        if matrix is not None:
+            return matrix[0, 1:], matrix[1:, 0], matrix[1:, 1:]
 
-    for lines in candidates:
+    def _candidate_lines():
+        yield raw_lines
+        unquoted_rows = _unquote_rows(raw_lines)
+        if unquoted_rows != raw_lines:
+            yield unquoted_rows
+        single_cell = _unquote_single_cell(raw)
+        if single_cell is not None and single_cell != raw_lines:
+            yield single_cell
+
+    for lines in _candidate_lines():
         for delimiter in CSV_DELIMITERS:
             matrix = _parse_matrix(lines, delimiter)
             if matrix is not None:

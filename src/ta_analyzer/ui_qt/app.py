@@ -7017,7 +7017,8 @@ class QtApp(QtWidgets.QMainWindow):
                     missing.append(csv_path)
                     continue
                 dataset.node_id = entry.get("id") or self._new_node_id("s")
-                dataset.source_record = source_file_record(csv_path)
+                dataset.source_record = source_file_record(
+                    csv_path, use_cache=False)
                 self._node_ids.add(dataset.node_id)
                 loaded.append(dataset)
                 recorded_hash = entry.get("sha256")
