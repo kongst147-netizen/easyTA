@@ -180,6 +180,12 @@ def restore_workspace(app, snapshot):
         app._restoring_undo = False
 
 
+def _refresh_title(app):
+    updater = getattr(app, "_update_window_title", None)
+    if callable(updater):
+        updater()
+
+
 def push_undo(app, label):
     """Push a workspace snapshot before an undoable state change."""
     if getattr(app, "_restoring_undo", False):
@@ -189,6 +195,7 @@ def push_undo(app, label):
         app._undo_stack.pop(0)
     app._redo_stack = []
     app._sync_undo_actions()
+    _refresh_title(app)
 
 
 def undo_workspace(app, _checked=False):
@@ -203,6 +210,7 @@ def undo_workspace(app, _checked=False):
         app._redo_stack.pop(0)
     app._restore_workspace(snapshot)
     app._sync_undo_actions()
+    _refresh_title(app)
     label = snapshot.get("label") or ""
     app._journal("undo", "undo", "Undo: %s" % (label or "operation"),
                  {"label": label})
@@ -222,6 +230,7 @@ def redo_workspace(app, _checked=False):
         app._undo_stack.pop(0)
     app._restore_workspace(snapshot)
     app._sync_undo_actions()
+    _refresh_title(app)
     label = snapshot.get("label") or ""
     app._journal("undo", "redo", "Redo: %s" % (label or "operation"),
                  {"label": label})

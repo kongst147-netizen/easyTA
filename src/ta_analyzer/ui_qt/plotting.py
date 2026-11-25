@@ -141,6 +141,88 @@ def safe_axis_limits(candidate, fallback=(-1.0, 1.0)):
     return (lo, hi)
 
 
+def zoom_interval(lo, hi, anchor, steps, gamma=1.18, bounds=None, min_span=None):
+    """Zoom 1D interval [lo, hi] around ``anchor`` by wheel ``steps``.
+
+    Scale factor s = gamma ** (-steps); anchor fraction alpha is preserved
+    until clamped to ``min_span`` or ``bounds``.
+    """
+    lo = float(lo)
+    hi = float(hi)
+    if lo > hi:
+        lo, hi = hi, lo
+    span = hi - lo
+    if not (math.isfinite(lo) and math.isfinite(hi)) or span <= 0.0:
+        return (lo, hi)
+    steps = float(steps)
+    gamma = float(gamma)
+    if not (math.isfinite(steps) and math.isfinite(gamma)) or gamma <= 1.0 or steps == 0.0:
+        return (lo, hi)
+
+    if anchor is None or not math.isfinite(float(anchor)):
+        u_c = 0.5 * (lo + hi)
+    else:
+        u_c = min(max(float(anchor), lo), hi)
+    alpha = (u_c - lo) / span
+    scale = gamma ** (-steps)
+    new_span = span * scale
+
+    b_pair = None
+    if bounds is not None:
+        try:
+            b_lo, b_hi = sorted((float(bounds[0]), float(bounds[1])))
+            if math.isfinite(b_lo) and math.isfinite(b_hi) and b_hi > b_lo:
+                b_pair = (b_lo, b_hi)
+        except (TypeError, ValueError, IndexError):
+            b_pair = None
+
+    if min_span is not None:
+        try:
+            ms = float(min_span)
+        except (TypeError, ValueError):
+            ms = 0.0
+        if math.isfinite(ms) and ms > 0.0:
+            if b_pair is not None:
+                ms = min(ms, b_pair[1] - b_pair[0])
+            if new_span < ms:
+                new_span = ms
+
+    new_lo = u_c - alpha * new_span
+    new_hi = u_c + (1.0 - alpha) * new_span
+
+    if b_pair is not None:
+        b_lo, b_hi = b_pair
+        b_span = b_hi - b_lo
+        if new_span >= b_span:
+            return (b_lo, b_hi)
+        if new_lo < b_lo:
+            shift = b_lo - new_lo
+            new_lo += shift
+            new_hi += shift
+        if new_hi > b_hi:
+            shift = b_hi - new_hi
+            new_lo += shift
+            new_hi += shift
+        new_lo = max(b_lo, new_lo)
+        new_hi = min(b_hi, new_hi)
+    return (float(new_lo), float(new_hi))
+
+
+def wheel_zoom_axes(axis_band, inside_plot, shift=False, ctrl=False):
+    """Return (zoom_x, zoom_y) for wheel event position and modifiers."""
+    if axis_band == "x":
+        return (True, False)
+    if axis_band == "y":
+        return (False, True)
+    if not inside_plot:
+        return (False, False)
+    if shift and not ctrl:
+        return (True, False)
+    if ctrl and not shift:
+        return (False, True)
+    return (True, True)
+
+
 # --------------------------------------------------------------------------- #
 # 热图数据与网格（v1 ui/panels/heat.py 数值口径）
 # --------------------------------------------------------------------------- #

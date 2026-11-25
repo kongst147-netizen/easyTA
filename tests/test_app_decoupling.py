@@ -272,7 +272,7 @@ class AppDecouplingContractTests(unittest.TestCase):
             if isinstance(node, ast.ImportFrom) and node.level == 1 and node.module is None:
                 for alias in node.names:
                     static_imports.add(alias.name)
-        for mod_name in ("export_actions", "project_io", "smoke_hooks", "undo"):
+        for mod_name in ("export_actions", "menus_shortcuts", "project_io", "smoke_hooks", "undo"):
             self.assertIn(mod_name, static_imports)
 
         qt_app = top_defs["QtApp"]
@@ -346,6 +346,22 @@ class AppDecouplingContractTests(unittest.TestCase):
             "save_heatmap_image": (["self", "path"], [], False),
             "export_plots_to_new_ppt": (["self", "path"], [], False),
             "export_plots_to_existing_ppt": (["self", "path"], [], False),
+            # menus_shortcuts (5)
+            "_new_menu": (["self", "key", "visible"], [], False),
+            "_add_action": (
+                ["self", "menu", "menu_key", "slug", "label", "handler",
+                 "checkable", "group", "checked", "shortcut"],
+                [],
+                False,
+            ),
+            "_add_cascade": (["self", "menu", "menu_key", "slug", "label"], [], False),
+            "_add_radio_options": (
+                ["self", "submenu", "menu_key", "slug_prefix", "options",
+                 "checked_index", "handlers"],
+                [],
+                False,
+            ),
+            "_build_menu": (["self"], [], False),
             # project_io (12)
             "_window_title_default": (["self"], [], False),
             "_set_window_title_for_project": (["self", "path"], [], False),
@@ -379,7 +395,7 @@ class AppDecouplingContractTests(unittest.TestCase):
         self.assertEqual(unresolved, [], f"Undefined globals in app.py: {unresolved}")
 
     def test_dag_and_lazy_qt_boundaries(self):
-        for name in ("smoke_hooks.py", "undo.py", "export_actions.py", "project_io.py"):
+        for name in ("smoke_hooks.py", "undo.py", "export_actions.py", "project_io.py", "menus_shortcuts.py"):
             mod_path = os.path.join(UI_QT_DIR, name)
             with self.subTest(module=name):
                 source, tree = _parse_ast(mod_path)
@@ -1027,6 +1043,7 @@ class OffscreenQtAppIntegrationTests(unittest.TestCase):
 
     def tearDown(self):
         try:
+            self.window.new_project(confirm=False)
             self.window.close()
             self.window.deleteLater()
             self.qt_app.processEvents()

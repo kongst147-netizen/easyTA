@@ -43,13 +43,12 @@ from ..core.kernel import (CHIRP_HIGH_ORDER_DEFAULTS, PIPELINE_OP_LABELS,
                            sample_curve_at)
 from ..core.ops import run_pipeline_op
 from ..core.pipeline import apply_pipeline_steps, dataset_from_op_result
+from ..io import prefs as prefs_mod
 from ..io.sources import source_file_record
-from . import export_actions
+from . import export_actions, menus_shortcuts, project_io, smoke_hooks, undo
 from . import normalization as normalization_mod
 from . import origin_export
 from . import pipeline as pipeline_helpers
-from . import project_io
-from . import smoke_hooks
 from . import undo as undo_mod
 from .i18n import L
 from .panels.controls import ControlsPanel
@@ -161,6 +160,11 @@ class QtApp(QtWidgets.QMainWindow):
         self._undo_stack = []
         self._redo_stack = []
         self._restoring_undo = False
+        self._key_scanning = False
+        self._pre_press_selection = None
+        self._clean_fingerprint = None
+        self._last_colorbar_menu = None
+        self._recent_menu = None
         self.tr_box_zoom = False
         self.bl_box_zoom = False
         self._export_smoke_result = None
@@ -185,11 +189,13 @@ class QtApp(QtWidgets.QMainWindow):
         self._build_statusbar()
         self._apply_initial_geometry()
         self._connect_panels()
+        menus_shortcuts.install_shortcuts(self)
         self.set_theme(self.theme_mode, persist=False)
         self._retranslate()
         self.redraw_all()
         if load_paths:
             self.load_paths(list(load_paths), show_errors=False)
+        self._mark_workspace_clean()
         self._sync_plot_style_actions()
         smoke_hooks.attach(self)
 
@@ -239,327 +245,35 @@ class QtApp(QtWidgets.QMainWindow):
         self.setCentralWidget(central)
 
     def _new_menu(self, key, visible=True):
-        """建菜单；visible=False 时只建 QMenu/actions 不进菜单栏。
-
-        v3.3.7：按用户要求菜单栏去掉 Project；但保留 menu_project 与
-        action_project_* 供项目功能/门禁程序化调用（菜单栏不显示）。
-        """
-        if visible:
-            menu = self.menuBar().addMenu(self.MENU_TITLES[key])
-        else:
-            menu = QtWidgets.QMenu(self)
-            menu.setTitle(self.MENU_TITLES[key])
-        menu.setObjectName("menu_" + key)
-        self._menus[key] = menu
-        return menu
+        return menus_shortcuts.new_menu(self, key, visible=visible)
 
     def _add_action(self, menu, menu_key, slug, label, handler=None,
                     checkable=False, group=None, checked=False, shortcut=None):
-        """Add one QAction with the action_<menu>_<slug> objectName contract."""
-        action = QtGui.QAction(label, self)
-        action.setObjectName("action_%s_%s" % (menu_key, slug))
-        if shortcut:
-            action.setShortcut(QtGui.QKeySequence(shortcut))
-            action.setShortcutContext(QtCore.Qt.WindowShortcut)
-        if checkable:
-            action.setCheckable(True)
-            if group is not None:
-                group.addAction(action)
-            action.setChecked(checked)
-        if handler is None:
-            handler = partial(self._not_implemented, label)
-        action.triggered.connect(handler)
-        menu.addAction(action)
-        self._actions[action.objectName()] = action
-        self._action_wiring[action.objectName()] = handler
-        return action
+        return menus_shortcuts.add_action(
+            self, menu, menu_key, slug, label, handler=handler,
+            checkable=checkable, group=group, checked=checked,
+            shortcut=shortcut)
 
     def _add_cascade(self, menu, menu_key, slug, label):
-        submenu = QtWidgets.QMenu(label, menu)
-        submenu.setObjectName("submenu_%s_%s" % (menu_key, slug))
-        cascade = menu.addMenu(submenu)
-        cascade.setObjectName("action_%s_%s" % (menu_key, slug))
-        self._actions[cascade.objectName()] = cascade
-        return submenu
+        return menus_shortcuts.add_cascade(self, menu, menu_key, slug, label)
 
     def _add_radio_options(self, submenu, menu_key, slug_prefix, options,
                            checked_index=0, handlers=None):
-        """Add a checkable action group; options is [(label, slug), ...]."""
-        group = QtGui.QActionGroup(self)
-        group.setExclusive(True)
-        actions = []
-        for index, (label, slug) in enumerate(options):
-            handler = handlers[index] if handlers is not None else None
-            action = self._add_action(
-                submenu, menu_key, slug_prefix + "_" + slug, label,
-                handler=handler, checkable=True, group=group,
-                checked=(index == checked_index))
-            actions.append(action)
-        return actions
+        return menus_shortcuts.add_radio_options(
+            self, submenu, menu_key, slug_prefix, options,
+            checked_index=checked_index, handlers=handlers)
 
     def _build_menu(self):
-        """Build the six menus; labels and separators follow v1 _build_menu."""
-        menubar = self.menuBar()
-        menubar.setObjectName("menubar")
-        menubar.setNativeMenuBar(False)
+        return menus_shortcuts.build_menu(self)
 
-        # ---- File ----
-        menu = self._new_menu("file")
-        self._add_action(menu, "file", "open", "Open file... (Ctrl+O)",
-                         handler=self.open_files, shortcut="Ctrl+O")
-        menu.addSeparator()
-        self._add_action(menu, "file", "open_pipeline", "Open Pipeline...",
-                         handler=lambda _checked=False: self.open_project())
-        self._add_action(menu, "file", "save_pipeline", "Save Pipeline...",
-                         handler=lambda _checked=False: self.save_project_as())
-        menu.addSeparator()
-        self._add_action(menu, "file", "export_spectrum",
-                         "Export Current Spectrum to CSV",
-                         handler=lambda _checked=False: self.export_spectrum())
-        self._add_action(menu, "file", "export_kinetics",
-                         "Export Current Kinetics to CSV",
-                         handler=lambda _checked=False: self.export_kinetics())
-        menu.addSeparator()
-        self._add_action(menu, "file", "save_heatmap", "Save Heatmap Image...",
-                         handler=lambda _checked=False: self.save_heatmap_image())
-        menu.addSeparator()
-        self._add_action(menu, "file", "export_plots_new_ppt",
-                         "Export Plots to New PPT...",
-                         handler=lambda _checked=False: self.export_plots_to_new_ppt())
-        self._add_action(menu, "file", "export_plots_existing_ppt",
-                         "Append Plots to Existing PPT...",
-                         handler=lambda _checked=False: self.export_plots_to_existing_ppt())
-        menu.addSeparator()
-        self._add_action(menu, "file", "export_full_dataset",
-                         "Export Full Dataset to CSV",
-                         handler=lambda _checked=False: self.export_full_dataset())
-        menu.addSeparator()
-        self._add_action(menu, "file", "exit", "Exit",
-                         handler=lambda _checked=False: self.close())
-
-        # ---- Project：4 个命令、无分隔符。v3.3.7：菜单栏不显示 Project
-        #      （用户要求）；actions 仍保留供项目功能/门禁直接调用。----
-        menu = self._new_menu("project", visible=False)
-        self._add_action(menu, "project", "new", "New Project",
-                         handler=lambda _checked=False: self.new_project())
-        self._add_action(menu, "project", "open", "Open Project...",
-                         handler=lambda _checked=False: self.open_project())
-        self._add_action(menu, "project", "save", "Save Project",
-                         handler=lambda _checked=False: self.save_project())
-        self._add_action(menu, "project", "save_as", "Save Project As...",
-                         handler=lambda _checked=False: self.save_project_as())
-
-        # ---- Pipeline ----
-        menu = self._new_menu("pipeline")
-        self._undo_action = self._add_action(
-            menu, "pipeline", "undo", "Undo (Ctrl+Z)",
-            handler=self.undo_workspace, shortcut="Ctrl+Z")
-        self._redo_action = self._add_action(
-            menu, "pipeline", "redo", "Redo (Ctrl+Y)",
-            handler=self.redo_workspace, shortcut="Ctrl+Y")
-        self._undo_action.setEnabled(False)
-        self._redo_action.setEnabled(False)
-        menu.addSeparator()
-        self._add_action(menu, "pipeline", "show_panel", "Operation History...",
-                         handler=lambda _checked=False: self.show_pipeline_panel("history"))
-        self._add_action(menu, "pipeline", "apply_chirp", "Batch Apply Chirp...",
-                         handler=lambda _checked=False: self.show_pipeline_panel("chirp"))
-        self._add_action(menu, "pipeline", "clear", "Clear Pipeline",
-                         handler=lambda _checked=False: self.clear_pipeline())
-        advanced = menu.addMenu("Advanced")
-        self._add_action(advanced, "pipeline", "replay", "Rebuild Results",
-                         handler=lambda _checked=False: self.replay_pipeline(keep_view=True))
-        self._add_action(advanced, "pipeline", "apply_to_new_files",
-                         "Apply Pipeline to New Files...",
-                         handler=lambda _checked=False: self.batch_apply_pipeline())
-
-        # ---- Analysis：12 个命令（含 2 个级联）+ 3 个分隔符 ----
-        menu = self._new_menu("analysis")
-        self._add_action(menu, "analysis", "average_multiple",
-                         "Average Multiple CSV Data...",
-                         handler=lambda _checked=False: self.average_multiple_datasets())
-        self._add_action(menu, "analysis", "sum_multiple",
-                         "Sum Multiple CSV Data...",
-                         handler=lambda _checked=False: self.sum_multiple_datasets())
-        self._add_action(menu, "analysis", "subtract_multiple",
-                         "Subtract Multiple CSV Data (first - rest)...",
-                         handler=lambda _checked=False: self.subtract_multiple_datasets())
-        menu.addSeparator()
-        self._add_action(menu, "analysis", "average_kinetics",
-                         "Average Wavelength Kinetics...",
-                         handler=lambda _checked=False: self.average_kinetics())
-        self._add_action(menu, "analysis", "average_spectrum",
-                         "Average Time Spectrum...",
-                         handler=lambda _checked=False: self.average_spectrum())
-        self._kinetics_fit_action = self._add_action(
-            menu, "analysis", "kinetics_fit", ui_text(self.lang, "kinetics_fit"),
-            handler=self.open_kinetics_fit_dialog)
-        self._kinetics_fit_action.setEnabled(False)
-        self._global_kinetics_fit_action = self._add_action(
-            menu, "analysis", "global_kinetics_fit", ui_text(self.lang, "global_kinetics_fit"),
-            handler=self.open_global_kinetics_fit_dialog)
-        self._global_kinetics_fit_action.setEnabled(False)
-        menu.addSeparator()
-        self._add_action(menu, "analysis", "chirp_correction",
-                         "Chirp Correction (T0)...",
-                         handler=lambda _checked=False: self.open_chirp_dialog())
-        heatmap_mode = self._add_cascade(menu, "analysis", "heatmap_mode",
-                                         "Heatmap Mode")
-        self._heatmap_mode_actions = self._add_radio_options(
-            heatmap_mode, "analysis", "heatmap_mode", [
-                ("Common time axis (interpolated)", "common"),
-                ("Per-wavelength time axis (no interpolation)", "per_wavelength"),
-            ], handlers=[
-                partial(self._on_heatmap_mode_action, "common"),
-                partial(self._on_heatmap_mode_action, "per_wavelength"),
-            ])
-        heat_scale = self._add_cascade(menu, "analysis",
-                                       "heatmap_time_axis_scale",
-                                       "Heatmap Time Axis Scale")
-        self._heatmap_scale_actions = self._add_radio_options(
-            heat_scale, "analysis", "heatmap_time_axis_scale", [
-                ("Logarithmic (default)", "logarithmic"),
-                ("Linear", "linear"),
-            ], handlers=[
-                partial(self._on_heatmap_scale_action, "log"),
-                partial(self._on_heatmap_scale_action, "linear"),
-            ])
-        self._add_action(menu, "analysis", "manual_chirp_fit",
-                         "Manual Chirp Fit (T0)...",
-                         handler=lambda _checked=False: self.open_manual_fit_dialog())
-        menu.addSeparator()
-        self._add_action(menu, "analysis", "background_correction",
-                         "Background Correction...",
-                         handler=lambda _checked=False: self.open_background_dialog())
-        self._add_action(menu, "analysis", "time_zero_correction",
-                         "Time Zero Correction...",
-                         handler=lambda _checked=False: self.open_t0_dialog())
-        self._add_action(menu, "analysis", "smooth_data",
-                         "Smooth Data (Wavelength / Time)...",
-                         handler=lambda _checked=False: self.open_smooth_dialog())
-
-        # ---- Retain：9 个命令 + 4 个分隔符 ----
-        menu = self._new_menu("retain")
-        self._add_action(menu, "retain", "retain_kinetics",
-                         "Retain Current Kinetics (Ctrl+X)",
-                         handler=self.retain_kinetics, shortcut="Ctrl+X")
-        self._add_action(menu, "retain", "retain_spectrum",
-                         "Retain Current Spectrum (Ctrl+S)",
-                         handler=self.retain_spectrum, shortcut="Ctrl+S")
-        menu.addSeparator()
-        self._add_action(menu, "retain", "remove_current_kinetics",
-                         "Remove Current Kinetics from Plot",
-                         handler=self.remove_current_kinetics)
-        self._add_action(menu, "retain", "remove_current_spectrum",
-                         "Remove Current Spectrum from Plot",
-                         handler=self.remove_current_spectrum)
-        menu.addSeparator()
-        self._add_action(menu, "retain", "remove_last_kinetics",
-                         "Remove Last Retained Kinetics",
-                         handler=self.remove_last_retained_kinetics)
-        self._add_action(menu, "retain", "remove_last_spectrum",
-                         "Remove Last Retained Spectrum",
-                         handler=self.remove_last_retained_spectrum)
-        menu.addSeparator()
-        self._add_action(menu, "retain", "clear_kinetics",
-                         "Clear Retained Kinetics",
-                         handler=self.clear_retained_kinetics)
-        self._add_action(menu, "retain", "clear_spectra",
-                         "Clear Retained Spectra",
-                         handler=self.clear_retained_spectra)
-        menu.addSeparator()
-        self._add_action(menu, "retain", "show_all",
-                         "Show All Curves Again",
-                         handler=self.show_all_curves)
-
-        # ---- Settings：5 个级联 + 2 个命令 + 1 个分隔符 ----
-        menu = self._new_menu("settings")
-        submenu = self._add_cascade(menu, "settings", "signal_unit",
-                                    "Signal Unit")
-        self._unit_actions = self._add_radio_options(
-            submenu, "settings", "signal_unit", [
-                ("OD", "od"),
-                ("mOD", "mod"),
-            ], checked_index=1, handlers=[
-                partial(self._on_unit_action, "OD"),
-                partial(self._on_unit_action, "mOD"),
-            ])
-        submenu = self._add_cascade(menu, "settings", "wavelength_unit",
-                                    "Wavelength Unit")
-        self._wl_actions = self._add_radio_options(
-            submenu, "settings", "wavelength_unit", [
-                ("Wavelength (nm)", "nm"),
-                ("Energy (eV)", "ev"),
-            ], handlers=[
-                partial(self._on_wl_mode_action, "nm"),
-                partial(self._on_wl_mode_action, "eV"),
-            ])
-        submenu = self._add_cascade(menu, "settings", "plot_style",
-                                    "Plot Style")
-        style_options = [
-            ("Original Modern", "original_modern", "Original Modern"),
-            ("Nature Classic", "nature_classic", "Nature Classic"),
-            ("Nature Bright", "nature_bright", "Nature Bright"),
-            ("Nature Muted", "nature_muted", "Nature Muted"),
-        ]
-        self._plot_style_actions = {}
-        self._plot_style_group = QtGui.QActionGroup(self)
-        self._plot_style_group.setExclusive(True)
-        for label, slug, style_name in style_options:
-            action = self._add_action(
-                submenu, "settings", "plot_style_" + slug, label,
-                handler=partial(self._on_plot_style_action, style_name),
-                checkable=True, group=self._plot_style_group)
-            self._plot_style_actions[style_name] = action
-        submenu = self._add_cascade(menu, "settings", "theme", "Theme")
-        theme_group = QtGui.QActionGroup(self)
-        theme_group.setExclusive(True)
-        self._theme_actions = {}
-        for mode, label in (("light", "Light"), ("dark", "Dark")):
-            action = self._add_action(
-                submenu, "settings", "theme_" + mode, label,
-                handler=partial(self._on_theme_action, mode),
-                checkable=True, group=theme_group)
-            self._theme_actions[mode] = action
-        submenu = self._add_cascade(menu, "settings", "language", "Language")
-        language_group = QtGui.QActionGroup(self)
-        language_group.setExclusive(True)
-        self._language_actions = {}
-        for code, label in (("EN", "English"), ("ZH", "中文")):
-            action = self._add_action(
-                submenu, "settings", "language_" + code.lower(), label,
-                handler=partial(self._on_language_action, code),
-                checkable=True, group=language_group)
-            self._language_actions[code] = action
-        # v3.8.1：显示/隐藏两张图的图例（可勾选，默认显示）
-        self._legend_action = self._add_action(
-            menu, "settings", "show_legend", "Show Legends",
-            handler=self._on_legend_visibility_action,
-            checkable=True, checked=True)
-        self._legend_action.setToolTip(
-            "Show / hide the legend cards on the kinetics and spectrum plots")
-        menu.setToolTipsVisible(True)
-        menu.addSeparator()
-        self._add_action(menu, "settings", "clear_spectra",
-                         "Clear Retained Spectra",
-                         handler=self.clear_retained_spectra)
-        self._add_action(menu, "settings", "clear_kinetics",
-                         "Clear Retained Kinetics",
-                         handler=self.clear_retained_kinetics)
-
-        # 菜单栏右端：语言切换按钮，文字是"将要切换到的语言"（同 v1）
-        self.lang_button = QtWidgets.QToolButton(self)
-        self.lang_button.setObjectName("lang_button")
-        self.lang_button.setAutoRaise(True)
-        self.lang_button.setCursor(QtCore.Qt.PointingHandCursor)
-        self.lang_button.setAccessibleName("Language switch")
-        self.lang_button.setToolTip("Switch language / 切换语言 (current: EN)")
-        self.lang_button.clicked.connect(
-            lambda _checked=False: self._toggle_language())
-        menubar.setCornerWidget(self.lang_button, QtCore.Qt.TopRightCorner)
+    def _rebuild_recent_menu(self):
+        return menus_shortcuts.rebuild_recent_menu(self)
 
     def closeEvent(self, event):
-        """关闭主窗口时一并收起右上角的独立图例浮窗（避免残留顶层窗口）。"""
+        """关闭主窗口前检查未保存修改，并收起独立图例浮窗。"""
+        if not self._confirm_discard_or_save():
+            event.ignore()
+            return
         self._close_kinetics_fit_dialog()
         self._close_global_kinetics_fit_dialog()
         for panel in (getattr(self, "tr_panel", None),
@@ -673,13 +387,25 @@ class QtApp(QtWidgets.QMainWindow):
     # ------------------------------------------------------------------ #
     def _connect_panels(self):
         self.heat_panel.picked.connect(self._on_heat_picked)
+        self.heat_panel.before_pick.connect(
+            lambda seq: self._capture_pre_press_selection("heat", seq))
+        self.heat_panel.double_click_reset.connect(
+            self._on_heat_double_click_reset)
         self.heat_panel.scale_changed.connect(self._on_heatmap_scale_action)
         self.heat_panel.color_range_requested.connect(self._edit_color_range)
         self.heat_panel.context_menu_requested.connect(
             lambda pos: self._show_plot_context_menu("heatmap", pos))
+        self.heat_panel.colorbar_context_menu_requested.connect(
+            self._show_colorbar_context_menu)
         self.heat_panel.axis_range_requested.connect(self._edit_heat_axis)
 
         self.tr_panel.picked.connect(self._on_tr_picked)
+        self.tr_panel.before_pick.connect(
+            lambda seq: self._capture_pre_press_selection("tr", seq))
+        self.tr_panel.reset_zoom_requested.connect(
+            lambda: self._on_profile_double_click_reset("tr"))
+        self.tr_panel.wheel_zoom_requested.connect(
+            lambda xlim, ylim: self._apply_wheel_zoom("tr", xlim, ylim))
         self.tr_panel.scale_changed.connect(self._on_tr_scale_changed)
         self.tr_panel.style_changed.connect(self._on_tr_style_changed)
         self.tr_panel.fit_requested.connect(self.open_kinetics_fit_dialog)
@@ -698,6 +424,8 @@ class QtApp(QtWidgets.QMainWindow):
         self.tr_panel.box_zoom_chosen.connect(
             lambda xlo, xhi, ylo, yhi: self._apply_box_zoom(
                 "tr", xlo, xhi, ylo, yhi))
+        self.tr_panel.box_zoom_finished.connect(
+            lambda: self._on_box_zoom_finished("tr"))
         self.tr_panel.legend_hidden_changed.connect(
             lambda label, hidden: self._on_legend_hidden("tr", label, hidden))
         self.tr_panel.legend_selected_changed.connect(
@@ -712,6 +440,12 @@ class QtApp(QtWidgets.QMainWindow):
             lambda key, pos: self._show_current_kinetics_menu(key, pos))
 
         self.bl_panel.picked.connect(self._select_wavelength)
+        self.bl_panel.before_pick.connect(
+            lambda seq: self._capture_pre_press_selection("bl", seq))
+        self.bl_panel.reset_zoom_requested.connect(
+            lambda: self._on_profile_double_click_reset("bl"))
+        self.bl_panel.wheel_zoom_requested.connect(
+            lambda xlim, ylim: self._apply_wheel_zoom("bl", xlim, ylim))
         self.bl_panel.show_changed.connect(self._on_show_bl_changed)
         self.bl_panel.selection_entered.connect(self._select_time)
         self.bl_panel.auto_y_current.connect(self._toggle_bl_lock)
@@ -728,6 +462,8 @@ class QtApp(QtWidgets.QMainWindow):
         self.bl_panel.box_zoom_chosen.connect(
             lambda xlo, xhi, ylo, yhi: self._apply_box_zoom(
                 "bl", xlo, xhi, ylo, yhi))
+        self.bl_panel.box_zoom_finished.connect(
+            lambda: self._on_box_zoom_finished("bl"))
         self.bl_panel.legend_hidden_changed.connect(
             lambda label, hidden: self._on_legend_hidden("bl", label, hidden))
         self.bl_panel.legend_selected_changed.connect(
@@ -776,6 +512,7 @@ class QtApp(QtWidgets.QMainWindow):
         if self._global_kinetics_fit_dialog is not None:
             self._global_kinetics_fit_dialog.set_theme(colors)
         self.redraw_all()
+        self._update_window_title()
         if self.isVisible():
             self._apply_native_title_bar()
 
@@ -817,6 +554,7 @@ class QtApp(QtWidgets.QMainWindow):
         if self._global_kinetics_fit_dialog is not None:
             self._global_kinetics_fit_dialog.set_theme(colors)
         self.redraw_all()
+        self._update_window_title()
 
     def _on_language_action(self, code, _checked=False):
         self.set_language(code)
@@ -863,13 +601,11 @@ class QtApp(QtWidgets.QMainWindow):
 
     def _retranslate(self):
         """Refresh all language-dependent texts (title/status/count/headers)."""
-        table = L.get(self.lang) or L["EN"]
-        self.setWindowTitle(table["title"])
+        self._update_window_title()
         self.heat_panel.retranslate(self.lang)
         self.tr_panel.retranslate(self.lang)
         self.bl_panel.retranslate(self.lang)
-        self._kinetics_fit_action.setText(ui_text(self.lang, "kinetics_fit"))
-        self._global_kinetics_fit_action.setText(ui_text(self.lang, "global_kinetics_fit"))
+        menus_shortcuts.retranslate_menus(self)
         self.controls_panel.set_language(self.lang)
         self._sync_language_actions()
         self._update_status()
@@ -920,6 +656,9 @@ class QtApp(QtWidgets.QMainWindow):
             self._sync_file_list()
         # v3.7.0：载入动作写入操作日志（含失败文件数量）。
         if loaded:
+            for item_path in loaded:
+                prefs_mod.add_recent_path(prefs_mod.RECENT_FILES_KEY, item_path)
+            self._rebuild_recent_menu()
             self._journal("input", "open_files",
                           "Opened %d data file(s)" % len(loaded),
                           {"count": len(loaded), "errors": len(errors)},
@@ -930,6 +669,7 @@ class QtApp(QtWidgets.QMainWindow):
             self._journal("input", "open_files", "Open failed",
                           {"errors": len(errors)}, status="failed",
                           detail="; ".join(name for name, _exc in errors[:3]))
+        self._update_window_title()
         return errors
 
     def _dataset_groups(self):
@@ -1464,6 +1204,7 @@ class QtApp(QtWidgets.QMainWindow):
         options = batch_core.normalize_options(recipe.get("options"))
         rows = batch_core.normalize_rows(recipe.get("rows") or [])
         self.state.pipeline.batch_options = options
+        self._update_window_title()
         self._journal("recipe", "apply_recipe", "Applied batch recipe",
                       {"name": recipe.get("name") or "",
                        "rows": len(rows), "steps": len(pipeline),
@@ -1580,6 +1321,7 @@ class QtApp(QtWidgets.QMainWindow):
         self._journal("pipeline", "remove_datasets", "Removed %d dataset(s)" %
                       len(datasets), targets=[self._dataset_target(item)
                                               for item in datasets])
+        self._update_window_title()
         return datasets
 
     def delete_selected_dataset(self, confirm=True):
@@ -1730,6 +1472,7 @@ class QtApp(QtWidgets.QMainWindow):
         self._sync_sel_entries()
         self._update_status()
         self._refresh_pipeline_history()
+        self._update_window_title()
 
     # ------------------------------------------------------------------ #
     # 当前曲线取值（v1 _current_* 口径）
@@ -1991,6 +1734,7 @@ class QtApp(QtWidgets.QMainWindow):
         self._sync_unit_actions()
         self._sync_wl_actions()
         self._sync_heatmap_actions()
+        self._update_window_title()
 
     # ------------------------------------------------------------------ #
     # 选择 / 十字线联动
@@ -2070,10 +1814,11 @@ class QtApp(QtWidgets.QMainWindow):
         self._update_selection_views()
 
     def _is_dragging(self):
-        """当前是否处于鼠标拖拽中（面板的标记线/十字线手势）。"""
+        """当前是否处于鼠标拖拽或键盘连发扫谱中（面板的标记线/十字线手势）。"""
         return (self.heat_panel.is_dragging()
                 or self.tr_panel.is_dragging()
-                or self.bl_panel.is_dragging())
+                or self.bl_panel.is_dragging()
+                or bool(getattr(self, "_key_scanning", False)))
 
     def _update_selection_views(self):
         """十字线/标记线/当前曲线/状态栏的增量更新（v1 update_profiles 增量路径）。
@@ -2093,6 +1838,8 @@ class QtApp(QtWidgets.QMainWindow):
         self.bl_panel.update_marker(self.data.wl_idx)
         self._sync_sel_entries()
         self._update_status()
+        if self.project_path:
+            self._update_window_title()
         if self._is_dragging():
             now = time.monotonic()
             if now - self._last_drag_curve_time >= 1.0 / 12.0:
@@ -2205,6 +1952,7 @@ class QtApp(QtWidgets.QMainWindow):
         self.heat_panel.set_cmap(self.view.cmap_name)
         if self.data.dataset is not None:
             self.redraw_heatmap()
+        self._update_window_title()
 
     def _on_unit_action(self, unit_label, _checked=False):
         new_scale = UNIT_MOD if unit_label == "mOD" else UNIT_OD
@@ -2226,6 +1974,7 @@ class QtApp(QtWidgets.QMainWindow):
                               ranges.bl_ylim[1] * ratio)
         self._sync_unit_actions()
         self.redraw_all()
+        self._update_window_title()
 
     def _sync_unit_actions(self):
         for action, unit in zip(self._unit_actions, ("OD", "mOD")):
@@ -2243,26 +1992,31 @@ class QtApp(QtWidgets.QMainWindow):
         if self.data.dataset is not None:
             self.redraw_heatmap()
             self.redraw_bl()
+        self._update_window_title()
 
     def _on_tr_scale_changed(self, scale):
         self.view.tr_scale = "log" if scale == "log" else "linear"
         if self.data.dataset is not None:
             self.redraw_tr()
+        self._update_window_title()
 
     def _on_tr_style_changed(self, style):
         self.view.tr_plot_style = str(style)
         if self.data.dataset is not None:
             self.redraw_tr()
+        self._update_window_title()
 
     def _on_show_tr_changed(self, visible):
         self.view.show_current_tr = bool(visible)
         if self.data.dataset is not None:
             self.redraw_tr()
+        self._update_window_title()
 
     def _on_show_bl_changed(self, visible):
         self.view.show_current_bl = bool(visible)
         if self.data.dataset is not None:
             self.redraw_bl()
+        self._update_window_title()
 
     def _on_heatmap_mode_action(self, mode, _checked=False):
         self.view.heatmap_mode = ("individual" if mode == "per_wavelength"
@@ -2271,6 +2025,7 @@ class QtApp(QtWidgets.QMainWindow):
         if self.data.dataset is not None:
             self.redraw_heatmap()
             self.redraw_bl()
+        self._update_window_title()
 
     def _on_chirp_mode_action(self, mode, _checked=False):
         """右键 Kinetics Time Axis：Common t / Per-wavelength t（v1 同）。"""
@@ -2282,12 +2037,14 @@ class QtApp(QtWidgets.QMainWindow):
         self.ranges.tr_ylim = None
         if self.data.dataset is not None:
             self.redraw_tr()
+        self._update_window_title()
 
     def _on_heatmap_scale_action(self, scale, _checked=False):
         self.view.heatmap_time_scale = "log" if scale == "log" else "linear"
         self._sync_heatmap_actions()
         if self.data.dataset is not None:
             self.redraw_heatmap()
+        self._update_window_title()
 
     def _sync_heatmap_actions(self):
         """把热图模式/时间轴标度的单选菜单项同步到当前状态。"""
@@ -2463,6 +2220,7 @@ class QtApp(QtWidgets.QMainWindow):
         if self.data.dataset is not None:
             self.heat_panel.set_color_levels(self.ranges.vmin,
                                              self.ranges.vmax)
+        self._update_window_title()
 
     def clear_color_range(self):
         """清除手动色标范围，回到自动（vmin/vmax = None）。"""
@@ -2470,24 +2228,128 @@ class QtApp(QtWidgets.QMainWindow):
         self.ranges.vmax = None
         if self.data.dataset is not None:
             self.redraw_heatmap()
+        self._update_window_title()
 
     def _edit_color_range(self):
-        """双击色标：弹两个数值输入框编辑色标范围（v1 _ask_range 语义）。"""
+        """双击色标/右键编辑：单弹窗同时编辑 Min / Max 色标范围。"""
         if self.data.dataset is None:
-            return
+            return None
+        from .dialogs.colorbar_range import ColorbarRangeDialog
+
         lo, hi = self.heat_panel.levels()
-        value, ok = QtWidgets.QInputDialog.getDouble(
-            self, "Colorbar Range", "Min:", lo, -1e12, 1e12, 6)
-        if not ok:
-            return
-        low = value
-        value, ok = QtWidgets.QInputDialog.getDouble(
-            self, "Colorbar Range", "Max:", hi, -1e12, 1e12, 6)
-        if not ok:
-            return
-        high = value
-        if low < high:
-            self.set_color_levels(low, high)
+        z_display = self.heat_panel.image_values()
+        if z_display is None:
+            z_display = (np.asarray(self.data.dataset.data, dtype=float)
+                         * self.view.unit_scale)
+        dialog = ColorbarRangeDialog(
+            self, z_display, lo, hi,
+            unit_scale=self.view.unit_scale, lang=self.lang)
+        self._polish_dialog(dialog)
+        if dialog.exec() != QtWidgets.QDialog.Accepted:
+            return None
+        new_lo, new_hi, is_auto = dialog.result_range()
+        self._push_undo("Set Colorbar Range")
+        if is_auto:
+            self.clear_color_range()
+            return None
+        if new_lo is not None and new_hi is not None and new_lo < new_hi:
+            self.set_color_levels(new_lo, new_hi)
+            return (new_lo, new_hi)
+        return None
+
+    def set_colorbar_symmetric(self):
+        """Set colorbar limits to [-M, +M] around zero."""
+        if self.data.dataset is None:
+            return None
+        if self.ranges.vmin is not None or self.ranges.vmax is not None:
+            lo, hi = self.heat_panel.levels()
+            mag = max(abs(float(lo)), abs(float(hi)))
+        else:
+            z = self.heat_panel.image_values()
+            if z is None:
+                z = (np.asarray(self.data.dataset.data, dtype=float)
+                     * self.view.unit_scale)
+            finite = np.asarray(z, dtype=float)
+            finite = finite[np.isfinite(finite)]
+            mag = float(np.max(np.abs(finite))) if finite.size else 1.0
+        if not np.isfinite(mag) or mag <= 0.0:
+            mag = 1.0
+        self._push_undo("Symmetric Colorbar (±Max)")
+        self.set_color_levels(-mag, mag)
+        return (-mag, mag)
+
+    def set_colorbar_symmetric_robust(self):
+        """Set colorbar limits to [-M, +M] from 2%–98% quantiles."""
+        if self.data.dataset is None:
+            return None
+        z = self.heat_panel.image_values()
+        if z is None:
+            z = (np.asarray(self.data.dataset.data, dtype=float)
+                 * self.view.unit_scale)
+        p2, p98 = robust_range(z, 2.0, 98.0)
+        mag = max(abs(float(p2)), abs(float(p98)))
+        if not np.isfinite(mag) or mag <= 0.0:
+            mag = 1.0
+        self._push_undo("Symmetric 2%–98% Robust Colorbar")
+        self.set_color_levels(-mag, mag)
+        return (-mag, mag)
+
+    def set_colorbar_robust(self):
+        """Set colorbar limits to 2%–98% robust quantile range."""
+        if self.data.dataset is None:
+            return None
+        z = self.heat_panel.image_values()
+        if z is None:
+            z = (np.asarray(self.data.dataset.data, dtype=float)
+                 * self.view.unit_scale)
+        lo, hi = robust_range(z, 2.0, 98.0)
+        self._push_undo("2%–98% Robust Colorbar")
+        self.set_color_levels(lo, hi)
+        return (lo, hi)
+
+    def reset_colorbar_auto(self):
+        """Reset colorbar to automatic min–max range."""
+        if self.data.dataset is None:
+            return None
+        self._push_undo("Reset Colorbar Auto Range")
+        self.clear_color_range()
+        return self.heat_panel.levels()
+
+    def _build_colorbar_menu(self):
+        from .theme import CMAP_CHOICES
+
+        menu = QtWidgets.QMenu(self)
+        menu.setObjectName("colorbar_menu")
+        has_data = self.data.dataset is not None
+        act_sym = menu.addAction(
+            ui_text(self.lang, "cbar_sym_max"), self.set_colorbar_symmetric)
+        act_sym_r = menu.addAction(
+            ui_text(self.lang, "cbar_sym_robust"),
+            self.set_colorbar_symmetric_robust)
+        act_rob = menu.addAction(
+            ui_text(self.lang, "cbar_robust"), self.set_colorbar_robust)
+        act_rst = menu.addAction(
+            ui_text(self.lang, "cbar_reset_auto"), self.reset_colorbar_auto)
+        menu.addSeparator()
+        act_edit = menu.addAction(
+            ui_text(self.lang, "cbar_edit_range"), self._edit_color_range)
+        menu.addSeparator()
+        cmap_menu = menu.addMenu(ui_text(self.lang, "cbar_colormap"))
+        cmap_menu.setObjectName("colorbar_cmap_menu")
+        for name in CMAP_CHOICES:
+            act = cmap_menu.addAction(name)
+            act.setCheckable(True)
+            act.setChecked(name == self.view.cmap_name)
+            act.triggered.connect(partial(self._on_cmap_selected, name))
+        for action in (act_sym, act_sym_r, act_rob, act_rst, act_edit):
+            action.setEnabled(has_data)
+        return menu
+
+    def _show_colorbar_context_menu(self, global_pos):
+        menu = self._build_colorbar_menu()
+        self._last_colorbar_menu = menu
+        self._last_plot_menu = menu
+        menu.exec_(global_pos)
 
     def _toggle_bl_scale_sync(self):
         """把当前光谱 Y 范围同步成热图色标范围（一次性动作，v1 同）。"""
@@ -2781,6 +2643,7 @@ class QtApp(QtWidgets.QMainWindow):
         self.state.kinetics_fits = saved + self.state.kinetics_fits
         self._sync_kinetics_fit_actions()
         self._sync_kinetics_fit_history()
+        self._update_window_title()
 
     def _remove_kinetics_fit(self, key):
         previous = self.state.kinetics_fits
@@ -2792,6 +2655,7 @@ class QtApp(QtWidgets.QMainWindow):
         self._render_kinetics_fit_overlays(self._plot_spec())
         self._sync_kinetics_fit_actions()
         self._sync_kinetics_fit_history()
+        self._update_window_title()
 
     def _toggle_kinetics_fit_overlay(self, record):
         records = self.state.kinetics_fits
@@ -2808,6 +2672,7 @@ class QtApp(QtWidgets.QMainWindow):
         self.state.kinetics_fits = [updated if item is existing else item for item in records]
         self._render_kinetics_fit_overlays(self._plot_spec())
         self._sync_kinetics_fit_history()
+        self._update_window_title()
 
     @staticmethod
     def _read_kinetics_fit_records(records):
@@ -2932,6 +2797,7 @@ class QtApp(QtWidgets.QMainWindow):
             self.state.global_kinetics_fits = saved + [
                 record for record in self.state.global_kinetics_fits if record["id"] not in saved_ids]
             self._sync_global_kinetics_fit()
+            self._update_window_title()
 
     def _remove_global_kinetics_fit(self, key):
         previous = self.state.global_kinetics_fits
@@ -2940,6 +2806,7 @@ class QtApp(QtWidgets.QMainWindow):
             self._push_undo(ui_text(self.lang, "global_fit_remove"))
             self.state.global_kinetics_fits = remaining
             self._sync_global_kinetics_fit()
+            self._update_window_title()
 
     @staticmethod
     def _read_global_kinetics_fit_records(records):
@@ -3123,12 +2990,14 @@ class QtApp(QtWidgets.QMainWindow):
         self.view.show_current_tr = False
         if self.data.dataset is not None:
             self.redraw_tr()
+        self._update_window_title()
 
     def remove_current_spectrum(self):
         self._push_undo("Hide Current Spectrum")
         self.view.show_current_bl = False
         if self.data.dataset is not None:
             self.redraw_bl()
+        self._update_window_title()
 
     def remove_last_retained_kinetics(self):
         if not self.retained.curves:
@@ -3149,6 +3018,7 @@ class QtApp(QtWidgets.QMainWindow):
                       {"label": label})
         if self.data.dataset is not None:
             self.redraw_tr()
+        self._update_window_title()
 
     def remove_last_retained_spectrum(self):
         if not self.retained.spectra:
@@ -3170,6 +3040,7 @@ class QtApp(QtWidgets.QMainWindow):
                       {"label": label})
         if self.data.dataset is not None:
             self.redraw_bl()
+        self._update_window_title()
 
     def show_all_curves(self, _checked=False):
         """恢复当前曲线与所有隐藏的保留曲线（v1 show_all_curves）。"""
@@ -3181,6 +3052,7 @@ class QtApp(QtWidgets.QMainWindow):
         if self.data.dataset is not None:
             self.redraw_tr()
             self.redraw_bl()
+        self._update_window_title()
 
     def clear_retained_kinetics(self, _checked=False):
         count = len(self.retained.curves)
@@ -3196,6 +3068,7 @@ class QtApp(QtWidgets.QMainWindow):
                           {"count": count})
         if self.data.dataset is not None:
             self.redraw_tr()
+        self._update_window_title()
 
     def clear_retained_spectra(self, _checked=False):
         count = len(self.retained.spectra)
@@ -3214,37 +3087,114 @@ class QtApp(QtWidgets.QMainWindow):
                           {"count": count})
         if self.data.dataset is not None:
             self.redraw_bl()
+        self._update_window_title()
 
     # ------------------------------------------------------------------ #
-    # 拖放：把 .csv/.ufs 拖进窗口即载入（b2-plan.md §1 行 1）
+    # 拖放：把 .csv/.ufs/.tas 拖进窗口即载入/打开项目
     # ------------------------------------------------------------------ #
     @staticmethod
-    def _csv_paths_from_event(event):
+    def _drop_paths_from_event(event):
         mime = event.mimeData()
         if not mime.hasUrls():
-            return []
-        paths = []
+            return ([], [])
+        tas_paths = []
+        data_paths = []
         for url in mime.urls():
             if not url.isLocalFile():
                 continue
-            path = url.toLocalFile()
-            if str(path).lower().endswith((".csv", ".ufs")):
-                paths.append(path)
-        return paths
+            path = os.path.abspath(url.toLocalFile())
+            lower = str(path).lower()
+            if lower.endswith(".tas"):
+                tas_paths.append(path)
+            elif lower.endswith((".csv", ".ufs")):
+                data_paths.append(path)
+        return (tas_paths, data_paths)
+
+    @staticmethod
+    def _csv_paths_from_event(event):
+        _tas, data_paths = QtApp._drop_paths_from_event(event)
+        return data_paths
 
     def dragEnterEvent(self, event):
-        if self._csv_paths_from_event(event):
+        tas_paths, data_paths = self._drop_paths_from_event(event)
+        if tas_paths or data_paths:
             event.acceptProposedAction()
         else:
             super().dragEnterEvent(event)
 
     def dropEvent(self, event):
-        paths = self._csv_paths_from_event(event)
-        if paths:
-            self.load_paths(paths)
+        tas_paths, data_paths = self._drop_paths_from_event(event)
+        if tas_paths:
+            result = self.open_project(tas_paths[0])
+            if result is not None and len(tas_paths) > 1:
+                self.show_toast(
+                    ui_text(self.lang, "drop_extra_tas_ignored").format(
+                        name=os.path.basename(tas_paths[0]),
+                        n=len(tas_paths) - 1,
+                    ),
+                    duration=4000,
+                )
+            event.acceptProposedAction()
+        elif data_paths:
+            self.load_paths(data_paths)
             event.acceptProposedAction()
         else:
             super().dropEvent(event)
+
+    def _remove_selected_retained_curves(self, which):
+        """Batch remove legend-selected retained curves (supports undo)."""
+        kinetics = which == "tr"
+        selected_set = (self.retained.tr_selected if kinetics
+                        else self.retained.bl_selected)
+        targets = set(selected_set) - {CURRENT_CURVE_KEY}
+        if not targets:
+            return 0
+        curves = self.retained.curves if kinetics else self.retained.spectra
+        matched = [str(lbl) for _x, _y, lbl in curves if str(lbl) in targets]
+        if not matched:
+            return 0
+        profile = "Kinetics" if kinetics else "Spectrum"
+        self._push_undo("Remove Selected Retained %s" % profile)
+        remaining = []
+        removed_labels = []
+        for item in curves:
+            lbl = str(item[2])
+            if lbl in targets:
+                removed_labels.append(lbl)
+                if kinetics:
+                    self.retained.tr_origins.pop(lbl, None)
+                    self.retained.recipes["tr"].pop(lbl, None)
+                    self.retained.tr_selected.discard(lbl)
+                    self.retained.tr_hidden.discard(lbl)
+                    self._drop_norm_scale("tr", lbl)
+                else:
+                    self.retained.bl_origins.pop(lbl, None)
+                    self.retained.recipes["bl"].pop(lbl, None)
+                    self.retained.bl_selected.discard(lbl)
+                    self.retained.bl_hidden.discard(lbl)
+                    self._drop_norm_scale("bl", lbl)
+            else:
+                remaining.append(item)
+        if kinetics:
+            self.retained.curves = remaining
+            if self.data.dataset is not None:
+                self.redraw_tr()
+        else:
+            self.retained.spectra = remaining
+            self._sync_recorded_norm_factors("bl")
+            if self.data.dataset is not None:
+                self.redraw_bl()
+        for lbl in removed_labels:
+            self._journal(
+                "retain",
+                "remove_" + ("kinetics" if kinetics else "spectrum"),
+                "Removed retained %s %s" % (profile.lower(), lbl),
+                {"label": lbl},
+            )
+        self._update_window_title()
+        self.show_toast(ui_text(self.lang, "toast_removed_retained_curves").format(
+            n=len(removed_labels)))
+        return len(removed_labels)
 
     # ================================================================== #
     # B3：流水线（b3-plan.md §2.1/§2.2、v1 ui/app.py:2395-3041）
@@ -3336,6 +3286,7 @@ class QtApp(QtWidgets.QMainWindow):
                     str(verify.get("sha256") or "")[:12]))
         except Exception:       # noqa: BLE001 - 日志失败不影响记录
             pass
+        self._update_window_title()
         return record
 
     def _record_view_op(self, op, params, replace_existing=False, coalesce=True):
@@ -3359,6 +3310,7 @@ class QtApp(QtWidgets.QMainWindow):
             op, params, self._node_seq, self._node_ids)
         self.pipeline.append(record)
         self._refresh_pipeline_panel()
+        self._update_window_title()
         return record
 
     # ---- 撤销 / 重做（v3.4.7：pipeline / 保留曲线 / 归一化 / 视图步；实现见 ui_qt/undo.py）----
@@ -3506,6 +3458,7 @@ class QtApp(QtWidgets.QMainWindow):
             self._sync_heatmap_actions()
         self.set_current(len(self.data.files) - 1)
         self._sync_file_list()
+        self._update_window_title()
         return dataset
 
     # ---- 摘要 / 后缀链 / 面板 ----
@@ -3707,6 +3660,7 @@ class QtApp(QtWidgets.QMainWindow):
         self.pipeline = [step for step in self.pipeline
                          if step.get("id") not in doomed]
         self.replay_pipeline(silent=True)
+        self._update_window_title()
         self._journal("pipeline", "remove_step",
                       "Removed pipeline step %s" % target.get("id"),
                       {"removed": removed_ids,
@@ -3730,6 +3684,7 @@ class QtApp(QtWidgets.QMainWindow):
         self.pipeline = []
         self.replay_pipeline(silent=True)
         self._refresh_pipeline_panel()
+        self._update_window_title()
         self._journal("pipeline", "clear_pipeline",
                       "Cleared %d recorded step(s)" % removed_count,
                       {"removed": removed_count})
@@ -4820,6 +4775,7 @@ class QtApp(QtWidgets.QMainWindow):
             self.bl_panel.set_sync_scale_enabled(True)
         else:
             self.redraw_bl()
+        self._update_window_title()
 
     def _register_norm_factor(self, which, label, source_label):
         """把源曲线的归一化比例复制给新曲线（retain 当前曲线时用）。"""
@@ -5341,20 +5297,10 @@ class QtApp(QtWidgets.QMainWindow):
             self.tr_box_zoom = not self.tr_box_zoom
             armed = self.tr_box_zoom
             panel = self.tr_panel
-            if armed:
-                self.ranges.auto_lock_tr = False
-                self.ranges.lock_all_tr = False
-                self.ranges.auto_x_tr = False
-                self.ranges.lock_all_x_tr = False
         else:
             self.bl_box_zoom = not self.bl_box_zoom
             armed = self.bl_box_zoom
             panel = self.bl_panel
-            if armed:
-                self.ranges.auto_lock_bl = False
-                self.ranges.lock_all_bl = False
-                self.ranges.auto_x_bl = False
-                self.ranges.lock_all_x_bl = False
         panel.set_box_zoom(armed)
         panel.set_tool_state("box", armed)
         self._sync_toolbars()
@@ -5368,6 +5314,7 @@ class QtApp(QtWidgets.QMainWindow):
         if ylo > yhi:
             ylo, yhi = yhi, ylo
         if which == "tr":
+            self.tr_box_zoom = False
             self.ranges.tr_xlim = (float(xlo), float(xhi))
             self.ranges.tr_ylim = (float(ylo), float(yhi))
             self.ranges.auto_lock_tr = False
@@ -5376,6 +5323,7 @@ class QtApp(QtWidgets.QMainWindow):
             self.ranges.lock_all_x_tr = False
             self.redraw_tr()
         else:
+            self.bl_box_zoom = False
             self.ranges.bl_xlim = (float(xlo), float(xhi))
             self.ranges.bl_ylim = (float(ylo), float(yhi))
             self.ranges.auto_lock_bl = False
@@ -5386,6 +5334,168 @@ class QtApp(QtWidgets.QMainWindow):
         self._sync_profile_range_to_heatmap()
         self._sync_toolbars()
         return (float(xlo), float(xhi), float(ylo), float(yhi))
+
+    def _on_box_zoom_finished(self, which):
+        if which == "tr":
+            self.tr_box_zoom = False
+            self.tr_panel.set_box_zoom(False)
+            self.tr_panel.set_tool_state("box", False)
+        else:
+            self.bl_box_zoom = False
+            self.bl_panel.set_box_zoom(False)
+            self.bl_panel.set_tool_state("box", False)
+        self._sync_toolbars()
+
+    def can_reset_profile_zoom(self, which):
+        if self.data.dataset is None:
+            return False
+        if which == "tr":
+            return bool(
+                self.ranges.tr_xlim is not None
+                or not self.ranges.auto_lock_tr
+                or self.ranges.lock_all_tr
+                or self.ranges.auto_x_tr
+                or self.ranges.lock_all_x_tr
+            )
+        if which == "bl":
+            return bool(
+                self.ranges.bl_xlim is not None
+                or not self.ranges.auto_lock_bl
+                or self.ranges.lock_all_bl
+                or self.ranges.auto_x_bl
+                or self.ranges.lock_all_x_bl
+            )
+        return False
+
+    def reset_profile_zoom(self, which):
+        if self.data.dataset is None:
+            return False
+        if which == "tr":
+            old_xlim = self.ranges.tr_xlim
+            old_auto_x = bool(self.ranges.auto_x_tr)
+            old_lock_all_x = bool(self.ranges.lock_all_x_tr)
+            x_changed = (old_xlim is not None) or old_auto_x or old_lock_all_x
+            self.ranges.tr_xlim = None
+            self.ranges.auto_x_tr = False
+            self.ranges.lock_all_x_tr = False
+            self.ranges.auto_lock_tr = True
+            self.ranges.lock_all_tr = False
+            self.ranges.tr_ylim = None
+            self.redraw_tr()
+        elif which == "bl":
+            old_xlim = self.ranges.bl_xlim
+            old_auto_x = bool(self.ranges.auto_x_bl)
+            old_lock_all_x = bool(self.ranges.lock_all_x_bl)
+            x_changed = (old_xlim is not None) or old_auto_x or old_lock_all_x
+            self.ranges.bl_xlim = None
+            self.ranges.auto_x_bl = False
+            self.ranges.lock_all_x_bl = False
+            self.ranges.auto_lock_bl = True
+            self.ranges.lock_all_bl = False
+            self.ranges.bl_ylim = None
+            self.redraw_bl()
+        else:
+            return False
+        if x_changed:
+            if self.heat_panel.can_reset_zoom():
+                saved_heat_zoom = self.heat_panel._zoom_limits
+                self.redraw_heatmap()
+                self.heat_panel._zoom_to(saved_heat_zoom)
+            else:
+                self.redraw_heatmap()
+        self._sync_toolbars()
+        return True
+
+    def _capture_pre_press_selection(self, which, seq):
+        self._pre_press_selection = {
+            "which": which,
+            "seq": int(seq),
+            "time": time.monotonic(),
+            "wl_idx": self.data.wl_idx,
+            "t_idx": self.data.t_idx,
+            "tr_dataset": self.data.tr_dataset,
+            "tr_wl_idx": self.data.tr_wl_idx,
+            "tr_t_idx": self.data.tr_t_idx,
+            "show_crosshair": bool(self.view.show_crosshair),
+        }
+
+    def _on_profile_double_click_reset(self, which):
+        snap = getattr(self, "_pre_press_selection", None)
+        self._pre_press_selection = None
+        panel = self.tr_panel if which == "tr" else self.bl_panel
+        restored = False
+        if snap is not None and snap.get("which") == which:
+            try:
+                interval_ms = QtWidgets.QApplication.doubleClickInterval()
+            except Exception:       # noqa: BLE001
+                interval_ms = 400
+            max_age = max(float(interval_ms) / 1000.0 + 0.25, 1.0)
+            if (int(snap.get("seq", -1)) == int(panel.plot._press_seq)
+                    and (time.monotonic() - float(snap.get("time", 0.0))) <= max_age):
+                self.data.wl_idx = snap["wl_idx"]
+                self.data.t_idx = snap["t_idx"]
+                self.data.tr_dataset = snap["tr_dataset"]
+                self.data.tr_wl_idx = snap["tr_wl_idx"]
+                self.data.tr_t_idx = snap["tr_t_idx"]
+                self.view.show_crosshair = bool(snap["show_crosshair"])
+                restored = True
+        self.reset_profile_zoom(which)
+        if restored and self.data.dataset is not None:
+            if which == "tr":
+                self.redraw_bl()
+            else:
+                self.redraw_tr()
+            self._sync_sel_entries()
+            self._update_status()
+
+    def _on_heat_double_click_reset(self, seq):
+        snap = getattr(self, "_pre_press_selection", None)
+        self._pre_press_selection = None
+        if snap is None or snap.get("which") != "heat":
+            return
+        try:
+            interval_ms = QtWidgets.QApplication.doubleClickInterval()
+        except Exception:       # noqa: BLE001
+            interval_ms = 400
+        max_age = max(float(interval_ms) / 1000.0 + 0.25, 1.0)
+        if (int(snap.get("seq", -1)) == int(seq)
+                and int(seq) == int(self.heat_panel.plot._press_seq)
+                and (time.monotonic() - float(snap.get("time", 0.0))) <= max_age):
+            self.data.wl_idx = snap["wl_idx"]
+            self.data.t_idx = snap["t_idx"]
+            self.data.tr_dataset = snap["tr_dataset"]
+            self.data.tr_wl_idx = snap["tr_wl_idx"]
+            self.data.tr_t_idx = snap["tr_t_idx"]
+            self.view.show_crosshair = bool(snap["show_crosshair"])
+            self._update_selection_views()
+            self._finish_interaction()
+
+    def _apply_wheel_zoom(self, which, xlim, ylim):
+        if self.data.dataset is None:
+            return
+        if which == "tr":
+            if xlim is not None:
+                self.ranges.tr_xlim = (float(xlim[0]), float(xlim[1]))
+                self.ranges.auto_x_tr = False
+                self.ranges.lock_all_x_tr = False
+            if ylim is not None:
+                self.ranges.tr_ylim = (float(ylim[0]), float(ylim[1]))
+                self.ranges.auto_lock_tr = False
+                self.ranges.lock_all_tr = False
+            self.redraw_tr()
+        else:
+            if xlim is not None:
+                self.ranges.bl_xlim = (float(xlim[0]), float(xlim[1]))
+                self.ranges.auto_x_bl = False
+                self.ranges.lock_all_x_bl = False
+            if ylim is not None:
+                self.ranges.bl_ylim = (float(ylim[0]), float(ylim[1]))
+                self.ranges.auto_lock_bl = False
+                self.ranges.lock_all_bl = False
+            self.redraw_bl()
+        if xlim is not None:
+            self._sync_profile_range_to_heatmap()
+        self._sync_toolbars()
 
     # ================================================================== #
     # B6 gap-ui：冒烟钩子（实现见 ui_qt/smoke_hooks.py）
@@ -5881,6 +5991,18 @@ class QtApp(QtWidgets.QMainWindow):
 
     def _set_window_title_for_project(self, path):
         return project_io.set_window_title_for_project(self, path)
+
+    def _update_window_title(self):
+        return project_io.update_window_title(self)
+
+    def is_workspace_dirty(self):
+        return project_io.is_workspace_dirty(self)
+
+    def _mark_workspace_clean(self):
+        return project_io.mark_workspace_clean(self)
+
+    def _confirm_discard_or_save(self, confirm=True):
+        return project_io.confirm_discard_or_save(self, confirm=confirm)
 
     def _project_payload(self, target_path=None):
         return project_io.project_payload(self, target_path=target_path)

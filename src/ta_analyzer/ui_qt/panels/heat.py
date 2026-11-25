@@ -28,7 +28,8 @@ from ..plotting import (WavelengthAxisItem, apply_plot_style,
                         make_color_map, make_lut, pixel_cell_maps,
                         plot_to_data_y, safe_axis_limits, set_axis_label,
                         signal_label, transform_heat_y, ui_axis_label_font,
-                        ui_tick_font, wl_axis_label)
+                        ui_tick_font, wheel_zoom_axes, wl_axis_label,
+                        zoom_interval)
 from ..strings import ui_text
 from .profile import (PANEL_MIN_SIZE, PickPlotWidget, box_selection_item,
                       range_tool_button)
@@ -58,10 +59,13 @@ class HeatPanel(QtWidgets.QFrame):
     TITLE_KEY = "heat_title"
 
     picked = QtCore.Signal(int, int)                 # wl_idx, t_idx
+    before_pick = QtCore.Signal(int)                 # press_seq before pick
+    double_click_reset = QtCore.Signal(int)          # press_seq on interior double-click reset
     interaction_finished = QtCore.Signal()           # 点选/拖拽结束（app 补全量重绘）
     scale_changed = QtCore.Signal(str)                # "linear" / "log"
     color_range_requested = QtCore.Signal()
     context_menu_requested = QtCore.Signal(object)   # global QPoint（B6 gap-ui）
+    colorbar_context_menu_requested = QtCore.Signal(object)  # global QPoint on colorbar
     axis_range_requested = QtCore.Signal(str)        # "x" / "y"（B6 gap-ui）
 
     def __init__(self, parent=None, lang="EN", *, show_overlays=True):
@@ -89,6 +93,10 @@ class HeatPanel(QtWidgets.QFrame):
         self._pixel_size_cache = None
         self._span_cache = None          # v3.3.2：上次栅格化用的可见范围
         self._raster_refresh_pending = False
+        self._raster_timer = QtCore.QTimer(self)
+        self._raster_timer.setSingleShot(True)
+        self._raster_timer.setInterval(16)
+        self._raster_timer.timeout.connect(self._refresh_raster_after_range)
         self._col_map = None
         self._row_map = None
         self._wl_idx = None
@@ -193,6 +201,7 @@ class HeatPanel(QtWidgets.QFrame):
         self.plot.released.connect(self._on_released)
         self.plot.hovered.connect(self._on_hovered)
         self.plot.pointer_left.connect(self._on_pointer_left)
+        self.plot.wheel_zoomed.connect(self._on_wheel_zoom)
         self.set_placeholder()
         self.retranslate(lang)
 
@@ -337,6 +346,8 @@ class HeatPanel(QtWidgets.QFrame):
 
         self._apply_plot_style(colors)
         self._apply_ranges(state)
+        self._raster_timer.stop()
+        self._raster_refresh_pending = False
         self._pixel_size_cache = None
         self._rebuild_pixels(force_maps=True)
         self._apply_axes(state)
@@ -394,11 +405,12 @@ class HeatPanel(QtWidgets.QFrame):
         return self._image_rect
 
     def _schedule_raster_refresh(self, *_args):
-        """视图范围变化后延后一帧检查是否需要重建栅格（v3.3.2）。"""
-        if self._z is None or self._raster_refresh_pending:
+        """视图范围变化后用 16 ms 单次定时器合并栅格重建（约 60 FPS）。"""
+        if self._z is None:
             return
         self._raster_refresh_pending = True
-        QtCore.QTimer.singleShot(0, self._refresh_raster_after_range)
+        if not self._raster_timer.isActive():
+            self._raster_timer.start()
 
     def _refresh_raster_after_range(self):
         self._raster_refresh_pending = False
@@ -768,6 +780,7 @@ class HeatPanel(QtWidgets.QFrame):
         self._drag_zone = zone
         self._dragging = True
         self._last_drag = 0.0
+        self.before_pick.emit(int(self.plot._press_seq))
         self.pick_scene(scene_pos, zone)
 
     def _on_dragged(self, scene_pos):
@@ -869,6 +882,9 @@ class HeatPanel(QtWidgets.QFrame):
 
     def _navigate(self, scene_pos, finished=False):
         if self._navigation_start is None:
+            if finished and self._navigation_mode == "box":
+                self._set_navigation_mode(None)
+                self._update_cursor(scene_pos)
             return
         if self._box_rect is None:
             self._pan_to(scene_pos)
@@ -881,11 +897,18 @@ class HeatPanel(QtWidgets.QFrame):
             rect = QtCore.QRectF(first, last).normalized()
             if not finished:
                 self._box_rect.setRect(rect)
-            elif selection.width() > 2 and selection.height() > 2:
-                self._zoom_to(((rect.left(), rect.right()),
-                               (rect.top(), rect.bottom())))
+            else:
+                px_tl = self.plot.mapFromScene(selection.topLeft())
+                px_br = self.plot.mapFromScene(selection.bottomRight())
+                if (abs(px_br.x() - px_tl.x()) > 4
+                        and abs(px_br.y() - px_tl.y()) > 4):
+                    self._zoom_to(((rect.left(), rect.right()),
+                                   (rect.top(), rect.bottom())))
         if finished:
+            was_box = self._navigation_mode == "box"
             self._cancel_navigation()
+            if was_box:
+                self._set_navigation_mode(None)
             self._update_cursor(scene_pos)
 
     def _pan_to(self, scene_pos):
@@ -917,36 +940,103 @@ class HeatPanel(QtWidgets.QFrame):
             self._box_rect = None
 
     # ------------------------------------------------------------------ #
-    # B6 gap-ui：坐标轴双击 / 右键菜单
+    # B6 gap-ui：坐标轴双击 / 右键菜单 / 滚轮缩放
     # ------------------------------------------------------------------ #
-    def _on_axis_double_click(self, scene_pos):
-        """双击 X/Y 轴区域 -> 请求编辑范围；双击色标 -> 编辑色标上下限。
-
-        v1 _handle_colorbar_click 的 Qt 版：v3.3.4 起色标（渐变条/刻度/
-        标签）任意位置双击都发 color_range_requested；此前该信号只在
-        HeatColorBarItem.mouseClickEvent 里发，而 ColorBarItem 是 PlotItem
-        子类、事件到不了那里，导致双击色标无反应。
-        """
+    def _colorbar_hit(self, scene_pos):
         try:
             colorbar = self.colorbar
-            if (colorbar is not None and colorbar.isVisible()
-                    and colorbar.sceneBoundingRect().contains(scene_pos)):
-                self.color_range_requested.emit()
-                return
+            return bool(colorbar is not None and colorbar.isVisible()
+                        and colorbar.sceneBoundingRect().contains(scene_pos))
         except Exception:       # noqa: BLE001 - 色标尚未建立时不外溢
-            pass
+            return False
+
+    def _on_axis_double_click(self, scene_pos):
+        """双击色标 -> 编辑上下限；双击轴 -> 编辑范围；双击空白 -> 重置缩放。"""
+        if self._colorbar_hit(scene_pos):
+            self.color_range_requested.emit()
+            return
         name = axis_band_at(self.plot_item, self.view_box, scene_pos)
         if name is not None:
             self.axis_range_requested.emit(name)
+            return
+        if self._z is not None and self._scene_inside(scene_pos):
+            self.reset_zoom()
+            self.double_click_reset.emit(int(self.plot._press_seq))
 
     def _emit_context_menu(self, pos):
-        self.context_menu_requested.emit(self.plot.mapToGlobal(pos))
+        global_pos = self.plot.mapToGlobal(pos)
+        if self._colorbar_hit(self.plot.mapToScene(pos)):
+            self.colorbar_context_menu_requested.emit(global_pos)
+            return
+        self.context_menu_requested.emit(global_pos)
+
+    def _min_zoom_spans(self):
+        """Minimum zoom span: 1/20 of smallest positive sampling step (fallback 1e-6)."""
+        min_x = 1e-6
+        if self._x_edges is not None:
+            x_arr = np.asarray(self._x_edges, dtype=float)
+            x_fin = np.sort(x_arr[np.isfinite(x_arr)])
+            if x_fin.size >= 2:
+                diffs = np.diff(x_fin)
+                pos = diffs[diffs > 0]
+                if pos.size:
+                    min_x = float(pos.min()) / 20.0
+        min_y = 1e-6
+        if self._y_edges_plot is not None:
+            y_arr = np.asarray(self._y_edges_plot, dtype=float)
+            if y_arr.ndim == 1:
+                y_fin = np.sort(y_arr[np.isfinite(y_arr)])
+                if y_fin.size >= 2:
+                    diffs = np.diff(y_fin)
+                    pos = diffs[diffs > 0]
+                    if pos.size:
+                        min_y = float(pos.min()) / 20.0
+            elif y_arr.ndim == 2 and y_arr.shape[0] >= 2:
+                diffs = np.diff(y_arr, axis=0)
+                pos = diffs[np.isfinite(diffs) & (diffs > 0)]
+                if pos.size:
+                    min_y = float(pos.min()) / 20.0
+        return (max(min_x, 1e-12), max(min_y, 1e-12))
+
+    def _on_wheel_zoom(self, scene_pos, steps, modifiers):
+        if self._z is None or self._data_limits is None:
+            return
+        if self._colorbar_hit(scene_pos):
+            return
+        band = axis_band_at(self.plot_item, self.view_box, scene_pos)
+        inside = self._scene_inside(scene_pos)
+        shift = bool(modifiers & QtCore.Qt.ShiftModifier)
+        ctrl = bool(modifiers & QtCore.Qt.ControlModifier)
+        zoom_x, zoom_y = wheel_zoom_axes(band, inside, shift=shift, ctrl=ctrl)
+        if not (zoom_x or zoom_y):
+            return
+        view_pos = self.view_box.mapSceneToView(scene_pos)
+        anchor_x = float(view_pos.x())
+        anchor_y = float(view_pos.y())
+        if not (np.isfinite(anchor_x) and np.isfinite(anchor_y)):
+            return
+        x_cur, y_cur = self.view_box.viewRange()
+        x_bounds, y_bounds = self._data_limits
+        min_span_x, min_span_y = self._min_zoom_spans()
+        new_x = (
+            zoom_interval(x_cur[0], x_cur[1], anchor_x, steps,
+                          bounds=x_bounds, min_span=min_span_x)
+            if zoom_x else (float(x_cur[0]), float(x_cur[1]))
+        )
+        new_y = (
+            zoom_interval(y_cur[0], y_cur[1], anchor_y, steps,
+                          bounds=y_bounds, min_span=min_span_y)
+            if zoom_y else (float(y_cur[0]), float(y_cur[1]))
+        )
+        self._zoom_to((new_x, new_y))
 
     # ------------------------------------------------------------------ #
     # 空状态
     # ------------------------------------------------------------------ #
     def set_placeholder(self, text=None):
         """无数据时的占位提示（v1 _draw_placeholders 语义）。"""
+        self._raster_timer.stop()
+        self._raster_refresh_pending = False
         self._set_navigation_mode(None)
         self._navigation_bar.hide()
         self._dataset = None

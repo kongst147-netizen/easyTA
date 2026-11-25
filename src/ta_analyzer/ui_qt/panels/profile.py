@@ -12,6 +12,8 @@ v1 的动力学（kinetics.py）与光谱（spectrum.py）面板结构几乎一�
 坐标轴贴边按钮（Y Cur / Y All / X Cur / X All）遵循 v1 `_build_axis_buttons`：
 Y 组贴绘图区左上、X 组贴右下，浮在 viewport 上，不占图面。
 """
+import time
+
 import numpy as np
 from PySide6 import QtCore, QtGui, QtWidgets
 import pyqtgraph as pg
@@ -19,7 +21,8 @@ import pyqtgraph as pg
 from .. import icons
 from ..i18n import t
 from ..plotting import (apply_plot_style, axis_band_at,
-                        invalidate_scene_rects, retained_color)
+                        invalidate_scene_rects, retained_color,
+                        wheel_zoom_axes, zoom_interval)
 from ..state import CURRENT_CURVE_KEY
 from .legend import (FLOATING_MARGIN, LEGEND_MIN_SIZE,
                      LegendWidget, _LegendLabel)  # noqa: F401
@@ -65,6 +68,7 @@ class PickPlotWidget(pg.PlotWidget):
     hovered = QtCore.Signal(object)
     pointer_left = QtCore.Signal()
     double_clicked = QtCore.Signal(object)   # scene pos -> 双击坐标轴编辑范围
+    wheel_zoomed = QtCore.Signal(object, float, object)  # scene_pos, steps, modifiers
 
     def __init__(self, parent=None, axis_items=None):
         super().__init__(parent=parent, axisItems=axis_items)
@@ -72,6 +76,8 @@ class PickPlotWidget(pg.PlotWidget):
         self._pressed = False
         self._press_pos = None
         self._moved = False
+        self._press_seq = 0
+        self._last_press_time = 0.0
 
     def _scene_pos(self, event):
         return self.mapToScene(event.position().toPoint())
@@ -80,6 +86,9 @@ class PickPlotWidget(pg.PlotWidget):
         self._pressed = event.button() == QtCore.Qt.LeftButton
         self._press_pos = event.position()
         self._moved = False
+        if self._pressed:
+            self._press_seq += 1
+            self._last_press_time = time.monotonic()
         super().mousePressEvent(event)
         if self._pressed:
             self.pressed.emit(self._scene_pos(event))
@@ -113,8 +122,24 @@ class PickPlotWidget(pg.PlotWidget):
         self.pointer_left.emit()
 
     def mouseDoubleClickEvent(self, event):
+        if event.button() != QtCore.Qt.LeftButton:
+            super().mouseDoubleClickEvent(event)
+            return
         super().mouseDoubleClickEvent(event)
         self.double_clicked.emit(self._scene_pos(event))
+
+    def wheelEvent(self, event):
+        angle_y = event.angleDelta().y()
+        if angle_y:
+            steps = float(angle_y) / 120.0
+        else:
+            pixel_y = event.pixelDelta().y()
+            steps = float(pixel_y) / 120.0 if pixel_y else 0.0
+        if not np.isfinite(steps) or steps == 0.0:
+            event.ignore()
+            return
+        event.accept()
+        self.wheel_zoomed.emit(self._scene_pos(event), steps, event.modifiers())
 
 
 class ProfilePanel(QtWidgets.QFrame):
@@ -147,6 +172,10 @@ class ProfilePanel(QtWidgets.QFrame):
     axis_range_requested = QtCore.Signal(str)        # "x" / "y"
     box_zoom_toggled = QtCore.Signal()
     box_zoom_chosen = QtCore.Signal(float, float, float, float)  # xlo,xhi,ylo,yhi
+    box_zoom_finished = QtCore.Signal()
+    reset_zoom_requested = QtCore.Signal()
+    before_pick = QtCore.Signal(int)                 # press_seq before pick
+    wheel_zoom_requested = QtCore.Signal(object, object)  # xlim_or_None, ylim_or_None
     legend_hidden_changed = QtCore.Signal(str, bool)
     legend_selected_changed = QtCore.Signal(str, bool)
     legend_export_requested = QtCore.Signal(str)
@@ -256,6 +285,7 @@ class ProfilePanel(QtWidgets.QFrame):
         self._legend_place_pending = False
         self._box_armed = False
         self._box_start = None
+        self._box_start_scene = None
         self._box_rect = None
 
         self._build_axis_buttons()
@@ -264,6 +294,7 @@ class ProfilePanel(QtWidgets.QFrame):
         self.plot.released.connect(self._on_released)
         self.plot.hovered.connect(self._on_hovered)
         self.plot.pointer_left.connect(self._on_pointer_left)
+        self.plot.wheel_zoomed.connect(self._on_wheel_zoom)
         self.retranslate(lang)
 
     # ------------------------------------------------------------------ #
@@ -908,10 +939,12 @@ class ProfilePanel(QtWidgets.QFrame):
         return float(self._map_x_inverse(np.asarray([value]), self._state)[0])
 
     def _on_pressed(self, scene_pos):
-        if self._box_armed and self._begin_box(scene_pos):
+        if self._box_armed:
+            self._begin_box(scene_pos)
             return
         value = self._scene_to_data_x(scene_pos)
         if value is not None and np.isfinite(value):
+            self.before_pick.emit(int(self.plot._press_seq))
             self.picked.emit(value)
 
     def _on_dragged(self, scene_pos):
@@ -927,7 +960,7 @@ class ProfilePanel(QtWidgets.QFrame):
         self._on_pressed(scene_pos)
 
     def _on_released(self, scene_pos):
-        if self._box_armed and self._box_start is not None:
+        if self._box_armed:
             self._finish_box(scene_pos)
             return
         if self._dragging:
@@ -951,17 +984,61 @@ class ProfilePanel(QtWidgets.QFrame):
         self.plot.setCursor(QtCore.Qt.ArrowCursor)
 
     # ------------------------------------------------------------------ #
-    # B6 gap-ui：坐标轴双击编辑 / 右键菜单 / 框选缩放
+    # B6 gap-ui：坐标轴双击编辑 / 右键菜单 / 框选缩放 / 滚轮缩放
     # ------------------------------------------------------------------ #
     def _on_axis_double_click(self, scene_pos):
-        """双击 X/Y 轴区域 -> 请求编辑该轴范围（v1 _handle_axis_click）。
-
-        v3.3.4：改用 plotting.axis_band_at 的轴带命中；pyqtgraph AxisItem 的
-        sceneBoundingRect 覆盖整个视图，旧写法会把数据区的双击也当成轴。
-        """
+        """双击 X/Y 轴区域 -> 请求编辑该轴范围；双击绘图空白区 -> 重置缩放。"""
         name = axis_band_at(self.plot_item, self.view_box, scene_pos)
         if name is not None:
             self.axis_range_requested.emit(name)
+            return
+        legend = getattr(self, "legend_widget", None)
+        if (legend is not None and getattr(self, "legend_window", None) is None
+                and legend.isVisible()):
+            vp_pos = self.plot.mapFromScene(scene_pos)
+            if legend.geometry().contains(vp_pos):
+                return
+        if (self._x_raw.size > 0
+                and self.view_box.sceneBoundingRect().contains(scene_pos)):
+            self.reset_zoom_requested.emit()
+
+    def _on_wheel_zoom(self, scene_pos, steps, modifiers):
+        if self._state is None or self._x_raw.size == 0:
+            return
+        band = axis_band_at(self.plot_item, self.view_box, scene_pos)
+        inside = self.view_box.sceneBoundingRect().contains(scene_pos)
+        shift = bool(modifiers & QtCore.Qt.ShiftModifier)
+        ctrl = bool(modifiers & QtCore.Qt.ControlModifier)
+        zoom_x, zoom_y = wheel_zoom_axes(band, inside, shift=shift, ctrl=ctrl)
+        if not (zoom_x or zoom_y):
+            return
+        view_pos = self.view_box.mapSceneToView(scene_pos)
+        anchor_x = float(view_pos.x())
+        anchor_y = float(view_pos.y())
+        if not (np.isfinite(anchor_x) and np.isfinite(anchor_y)):
+            return
+        x_cur, y_cur = self.view_box.viewRange()
+        new_xlim = None
+        new_ylim = None
+        if zoom_x:
+            is_log_x = (self._which == "tr" and self._state.view.tr_scale == "log")
+            x_bounds = (-15.0, 15.0) if is_log_x else None
+            new_x_plot = zoom_interval(
+                x_cur[0], x_cur[1], anchor_x, steps,
+                bounds=x_bounds, min_span=1e-6)
+            x_data = np.asarray(self._map_x_inverse(
+                np.asarray(new_x_plot, dtype=float), self._state), dtype=float)
+            if np.all(np.isfinite(x_data)):
+                xlo, xhi = sorted(float(v) for v in x_data)
+                if xhi > xlo and (not is_log_x or xlo > 0.0):
+                    new_xlim = (xlo, xhi)
+        if zoom_y:
+            ylo, yhi = zoom_interval(
+                y_cur[0], y_cur[1], anchor_y, steps, min_span=1e-9)
+            if np.isfinite(ylo) and np.isfinite(yhi) and yhi > ylo:
+                new_ylim = (float(ylo), float(yhi))
+        if new_xlim is not None or new_ylim is not None:
+            self.wheel_zoom_requested.emit(new_xlim, new_ylim)
 
     def _emit_context_menu(self, pos):
         self.context_menu_requested.emit(self.plot.mapToGlobal(pos))
@@ -987,8 +1064,11 @@ class ProfilePanel(QtWidgets.QFrame):
     def _begin_box(self, scene_pos):
         if not self._box_armed:
             return False
+        if not self.view_box.sceneBoundingRect().contains(scene_pos):
+            return False
         pos = self.view_box.mapSceneToView(scene_pos)
         self._box_start = (float(pos.x()), float(pos.y()))
+        self._box_start_scene = scene_pos
         item = box_selection_item(
             QtCore.QRectF(pos, QtCore.QSizeF(0.0, 0.0)), self._accent_color())
         self.plot_item.addItem(item)
@@ -1007,28 +1087,41 @@ class ProfilePanel(QtWidgets.QFrame):
 
     def _finish_box(self, scene_pos):
         if self._box_start is None:
+            self.set_box_zoom(False)
+            self._on_hovered(scene_pos)
+            self.box_zoom_finished.emit()
             return
         pos = self.view_box.mapSceneToView(scene_pos)
         x0, y0 = self._box_start
         x1, y1 = float(pos.x()), float(pos.y())
-        start = self._box_start
+        start_scene = self._box_start_scene
         self._clear_box()
         x_range = self.view_box.viewRange()[0]
         y_range = self.view_box.viewRange()[1]
         span_x = abs(x_range[1] - x_range[0])
         span_y = abs(y_range[1] - y_range[0])
-        if (abs(x1 - x0) <= span_x * 1e-4
-                or abs(y1 - y0) <= span_y * 1e-4):
-            return
-        state = self._state
-        x_data = np.asarray(self._map_x_inverse(
-            np.asarray([x0, x1], dtype=float), state), dtype=float)
-        xlo, xhi = sorted(float(v) for v in x_data)
-        ylo, yhi = sorted((y0, y1))
-        self.box_zoom_chosen.emit(xlo, xhi, ylo, yhi)
+        if start_scene is None:
+            start_scene = self.view_box.mapViewToScene(QtCore.QPointF(x0, y0))
+        px0 = self.plot.mapFromScene(start_scene)
+        px1 = self.plot.mapFromScene(scene_pos)
+        applied = (abs(px1.x() - px0.x()) > 4
+                   and abs(px1.y() - px0.y()) > 4
+                   and abs(x1 - x0) > span_x * 1e-4
+                   and abs(y1 - y0) > span_y * 1e-4)
+        self.set_box_zoom(False)
+        if applied:
+            state = self._state
+            x_data = np.asarray(self._map_x_inverse(
+                np.asarray([x0, x1], dtype=float), state), dtype=float)
+            xlo, xhi = sorted(float(v) for v in x_data)
+            ylo, yhi = sorted((y0, y1))
+            self.box_zoom_chosen.emit(xlo, xhi, ylo, yhi)
+        self._on_hovered(scene_pos)
+        self.box_zoom_finished.emit()
 
     def _clear_box(self):
         self._box_start = None
+        self._box_start_scene = None
         item, self._box_rect = self._box_rect, None
         if item is not None:
             try:

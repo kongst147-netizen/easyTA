@@ -1,0 +1,775 @@
+# -*- coding: utf-8 -*-
+"""Menu construction, Open Recent MRU submenu, and keyboard/shortcut dispatch."""
+from functools import partial
+import os
+
+import numpy as np
+
+from ..io import prefs as prefs_mod
+from .state import CURRENT_CURVE_KEY
+from .strings import ui_text
+
+
+def new_menu(app, key, visible=True):
+    """Create a menu; visible=False builds a hidden QMenu with actions."""
+    from PySide6 import QtWidgets
+
+    if visible:
+        menu = app.menuBar().addMenu(app.MENU_TITLES[key])
+    else:
+        menu = QtWidgets.QMenu(app)
+        menu.setTitle(app.MENU_TITLES[key])
+    menu.setObjectName("menu_" + key)
+    app._menus[key] = menu
+    return menu
+
+
+def add_action(app, menu, menu_key, slug, label, handler=None,
+               checkable=False, group=None, checked=False, shortcut=None):
+    """Add one QAction with the action_<menu>_<slug> objectName contract."""
+    from PySide6 import QtCore, QtGui
+
+    action = QtGui.QAction(label, app)
+    action.setObjectName("action_%s_%s" % (menu_key, slug))
+    if shortcut:
+        if isinstance(shortcut, (list, tuple)):
+            action.setShortcuts([QtGui.QKeySequence(s) for s in shortcut])
+        else:
+            action.setShortcut(QtGui.QKeySequence(shortcut))
+        action.setShortcutContext(QtCore.Qt.WindowShortcut)
+    if checkable:
+        action.setCheckable(True)
+        if group is not None:
+            group.addAction(action)
+        action.setChecked(checked)
+    if handler is None:
+        handler = partial(app._not_implemented, label)
+    action.triggered.connect(handler)
+    menu.addAction(action)
+    app._actions[action.objectName()] = action
+    app._action_wiring[action.objectName()] = handler
+    return action
+
+
+def add_cascade(app, menu, menu_key, slug, label):
+    """Add a cascade QMenu and register both submenu_<k>_<s> and action_<k>_<s>."""
+    from PySide6 import QtWidgets
+
+    submenu = QtWidgets.QMenu(label, menu)
+    submenu.setObjectName("submenu_%s_%s" % (menu_key, slug))
+    cascade = menu.addMenu(submenu)
+    cascade.setObjectName("action_%s_%s" % (menu_key, slug))
+    app._actions[cascade.objectName()] = cascade
+    return submenu
+
+
+def add_radio_options(app, submenu, menu_key, slug_prefix, options,
+                      checked_index=0, handlers=None):
+    """Add an exclusive checkable QActionGroup; options is [(label, slug), ...]."""
+    from PySide6 import QtGui
+
+    group = QtGui.QActionGroup(app)
+    group.setExclusive(True)
+    actions = []
+    for index, (label, slug) in enumerate(options):
+        handler = handlers[index] if handlers is not None else None
+        action = app._add_action(
+            submenu, menu_key, slug_prefix + "_" + slug, label,
+            handler=handler, checkable=True, group=group,
+            checked=(index == checked_index))
+        actions.append(action)
+    return actions
+
+
+def open_recent_path(app, kind, path):
+    """Open a recent file or project, cleaning up missing entries gracefully."""
+    if not path or not os.path.isfile(path):
+        from PySide6 import QtWidgets
+
+        key = (prefs_mod.RECENT_PROJECTS_KEY if kind == "project"
+               else prefs_mod.RECENT_FILES_KEY)
+        prefs_mod.remove_recent_path(key, path)
+        rebuild_recent_menu(app)
+        lang = getattr(app, "lang", "EN")
+        QtWidgets.QMessageBox.warning(
+            app,
+            ui_text(lang, "recent_missing_title"),
+            ui_text(lang, "recent_missing_body").format(path=str(path)),
+        )
+        return None
+    if kind == "project":
+        return app.open_project(path)
+    return app.load_paths([path])
+
+
+def clear_recent_paths(app, _checked=False):
+    """Clear persisted MRU file/project lists and rebuild the Open Recent menu."""
+    prefs_mod.clear_recent_paths()
+    rebuild_recent_menu(app)
+
+
+def rebuild_recent_menu(app):
+    """Populate File -> Open Recent submenu from prefs MRU lists."""
+    from PySide6 import QtGui
+
+    submenu = getattr(app, "_recent_menu", None)
+    if submenu is None:
+        return
+    submenu.clear()
+    lang = getattr(app, "lang", "EN")
+    recent_projects = prefs_mod.get_recent_list(prefs_mod.RECENT_PROJECTS_KEY)
+    recent_files = prefs_mod.get_recent_list(prefs_mod.RECENT_FILES_KEY)
+
+    idx_counter = 0
+
+    def _numbered_label(path):
+        nonlocal idx_counter
+        idx_counter += 1
+        name = os.path.basename(path) or path
+        if idx_counter <= 9:
+            return "&%d  %s" % (idx_counter, name)
+        return "%d  %s" % (idx_counter, name)
+
+    if recent_projects:
+        hdr = submenu.addAction(ui_text(lang, "recent_projects_header"))
+        hdr.setEnabled(False)
+        for path in recent_projects:
+            act = QtGui.QAction(_numbered_label(path), submenu)
+            act.setToolTip(path)
+            act.setStatusTip(path)
+            act.triggered.connect(
+                lambda _checked=False, p=path: open_recent_path(app, "project", p))
+            submenu.addAction(act)
+
+    if recent_projects and recent_files:
+        submenu.addSeparator()
+
+    if recent_files:
+        hdr = submenu.addAction(ui_text(lang, "recent_files_header"))
+        hdr.setEnabled(False)
+        for path in recent_files:
+            act = QtGui.QAction(_numbered_label(path), submenu)
+            act.setToolTip(path)
+            act.setStatusTip(path)
+            act.triggered.connect(
+                lambda _checked=False, p=path: open_recent_path(app, "file", p))
+            submenu.addAction(act)
+
+    has_any = bool(recent_projects or recent_files)
+    if not has_any:
+        empty_act = submenu.addAction(ui_text(lang, "recent_empty"))
+        empty_act.setObjectName("action_file_recent_empty")
+        empty_act.setEnabled(False)
+
+    submenu.addSeparator()
+    clear_act = QtGui.QAction(ui_text(lang, "clear_recent"), submenu)
+    clear_act.setObjectName("action_file_clear_recent")
+    clear_act.setEnabled(has_any)
+    clear_act.triggered.connect(lambda checked=False: clear_recent_paths(app, checked))
+    submenu.addAction(clear_act)
+    app._actions["action_file_clear_recent"] = clear_act
+
+
+def build_menu(app):
+    """Build the six menus; labels and separators follow v1 _build_menu."""
+    from PySide6 import QtCore, QtGui, QtWidgets
+
+    menubar = app.menuBar()
+    menubar.setObjectName("menubar")
+    menubar.setNativeMenuBar(False)
+
+    # ---- File ----
+    menu = app._new_menu("file")
+    app._add_action(menu, "file", "open", "Open file... (Ctrl+O)",
+                    handler=app.open_files, shortcut="Ctrl+O")
+    menu.addSeparator()
+    app._add_action(menu, "file", "open_pipeline",
+                    "Open Pipeline... (Ctrl+Shift+O)",
+                    handler=lambda _checked=False: app.open_project(),
+                    shortcut="Ctrl+Shift+O")
+    app._recent_menu = app._add_cascade(
+        menu, "file", "open_recent", ui_text(app.lang, "open_recent"))
+    app._recent_menu.setToolTipsVisible(True)
+    app._add_action(menu, "file", "save_pipeline",
+                    "Save Pipeline... (Ctrl+Shift+S)",
+                    handler=lambda _checked=False: app.save_project(),
+                    shortcut="Ctrl+Shift+S")
+    app._add_action(menu, "file", "save_pipeline_as",
+                    ui_text(app.lang, "save_pipeline_as"),
+                    handler=lambda _checked=False: app.save_project_as(),
+                    shortcut="Ctrl+Alt+S")
+    menu.addSeparator()
+    app._add_action(menu, "file", "export_spectrum",
+                    "Export Current Spectrum to CSV",
+                    handler=lambda _checked=False: app.export_spectrum())
+    app._add_action(menu, "file", "export_kinetics",
+                    "Export Current Kinetics to CSV",
+                    handler=lambda _checked=False: app.export_kinetics())
+    menu.addSeparator()
+    app._add_action(menu, "file", "save_heatmap", "Save Heatmap Image...",
+                    handler=lambda _checked=False: app.save_heatmap_image())
+    menu.addSeparator()
+    app._add_action(menu, "file", "export_plots_new_ppt",
+                    "Export Plots to New PPT...",
+                    handler=lambda _checked=False: app.export_plots_to_new_ppt())
+    app._add_action(menu, "file", "export_plots_existing_ppt",
+                    "Append Plots to Existing PPT...",
+                    handler=lambda _checked=False: app.export_plots_to_existing_ppt())
+    menu.addSeparator()
+    app._add_action(menu, "file", "export_full_dataset",
+                    "Export Full Dataset to CSV",
+                    handler=lambda _checked=False: app.export_full_dataset())
+    menu.addSeparator()
+    app._add_action(menu, "file", "exit", "Exit",
+                    handler=lambda _checked=False: app.close())
+
+    rebuild_recent_menu(app)
+
+    # ---- Project：隐藏菜单，保留 actions 供程序化调用；不重复挂快捷键 ----
+    menu = app._new_menu("project", visible=False)
+    app._add_action(menu, "project", "new", "New Project",
+                    handler=lambda _checked=False: app.new_project())
+    app._add_action(menu, "project", "open", "Open Project...",
+                    handler=lambda _checked=False: app.open_project())
+    app._add_action(menu, "project", "save", "Save Project",
+                    handler=lambda _checked=False: app.save_project())
+    app._add_action(menu, "project", "save_as", "Save Project As...",
+                    handler=lambda _checked=False: app.save_project_as())
+
+    # ---- Pipeline ----
+    menu = app._new_menu("pipeline")
+    app._undo_action = app._add_action(
+        menu, "pipeline", "undo", "Undo (Ctrl+Z)",
+        handler=app.undo_workspace, shortcut="Ctrl+Z")
+    app._redo_action = app._add_action(
+        menu, "pipeline", "redo", "Redo (Ctrl+Y)",
+        handler=app.redo_workspace, shortcut=["Ctrl+Y", "Ctrl+Shift+Z"])
+    app._undo_action.setEnabled(False)
+    app._redo_action.setEnabled(False)
+    menu.addSeparator()
+    app._add_action(menu, "pipeline", "show_panel", "Operation History...",
+                    handler=lambda _checked=False: app.show_pipeline_panel("history"))
+    app._add_action(menu, "pipeline", "apply_chirp", "Batch Apply Chirp...",
+                    handler=lambda _checked=False: app.show_pipeline_panel("chirp"))
+    app._add_action(menu, "pipeline", "clear", "Clear Pipeline",
+                    handler=lambda _checked=False: app.clear_pipeline())
+    advanced = menu.addMenu("Advanced")
+    app._add_action(advanced, "pipeline", "replay", "Rebuild Results",
+                    handler=lambda _checked=False: app.replay_pipeline(keep_view=True))
+    app._add_action(advanced, "pipeline", "apply_to_new_files",
+                    "Apply Pipeline to New Files...",
+                    handler=lambda _checked=False: app.batch_apply_pipeline())
+
+    # ---- Analysis ----
+    menu = app._new_menu("analysis")
+    app._add_action(menu, "analysis", "average_multiple",
+                    "Average Multiple CSV Data...",
+                    handler=lambda _checked=False: app.average_multiple_datasets())
+    app._add_action(menu, "analysis", "sum_multiple",
+                    "Sum Multiple CSV Data...",
+                    handler=lambda _checked=False: app.sum_multiple_datasets())
+    app._add_action(menu, "analysis", "subtract_multiple",
+                    "Subtract Multiple CSV Data (first - rest)...",
+                    handler=lambda _checked=False: app.subtract_multiple_datasets())
+    menu.addSeparator()
+    app._add_action(menu, "analysis", "average_kinetics",
+                    "Average Wavelength Kinetics...",
+                    handler=lambda _checked=False: app.average_kinetics())
+    app._add_action(menu, "analysis", "average_spectrum",
+                    "Average Time Spectrum...",
+                    handler=lambda _checked=False: app.average_spectrum())
+    app._kinetics_fit_action = app._add_action(
+        menu, "analysis", "kinetics_fit", ui_text(app.lang, "kinetics_fit"),
+        handler=app.open_kinetics_fit_dialog)
+    app._kinetics_fit_action.setEnabled(False)
+    app._global_kinetics_fit_action = app._add_action(
+        menu, "analysis", "global_kinetics_fit",
+        ui_text(app.lang, "global_kinetics_fit"),
+        handler=app.open_global_kinetics_fit_dialog)
+    app._global_kinetics_fit_action.setEnabled(False)
+    menu.addSeparator()
+    app._add_action(menu, "analysis", "chirp_correction",
+                    "Chirp Correction (T0)...",
+                    handler=lambda _checked=False: app.open_chirp_dialog())
+    heatmap_mode = app._add_cascade(menu, "analysis", "heatmap_mode",
+                                    "Heatmap Mode")
+    app._heatmap_mode_actions = app._add_radio_options(
+        heatmap_mode, "analysis", "heatmap_mode", [
+            ("Common time axis (interpolated)", "common"),
+            ("Per-wavelength time axis (no interpolation)", "per_wavelength"),
+        ], handlers=[
+            partial(app._on_heatmap_mode_action, "common"),
+            partial(app._on_heatmap_mode_action, "per_wavelength"),
+        ])
+    heat_scale = app._add_cascade(menu, "analysis",
+                                  "heatmap_time_axis_scale",
+                                  "Heatmap Time Axis Scale")
+    app._heatmap_scale_actions = app._add_radio_options(
+        heat_scale, "analysis", "heatmap_time_axis_scale", [
+            ("Logarithmic (default)", "logarithmic"),
+            ("Linear", "linear"),
+        ], handlers=[
+            partial(app._on_heatmap_scale_action, "log"),
+            partial(app._on_heatmap_scale_action, "linear"),
+        ])
+    app._add_action(menu, "analysis", "manual_chirp_fit",
+                    "Manual Chirp Fit (T0)...",
+                    handler=lambda _checked=False: app.open_manual_fit_dialog())
+    menu.addSeparator()
+    app._add_action(menu, "analysis", "background_correction",
+                    "Background Correction...",
+                    handler=lambda _checked=False: app.open_background_dialog())
+    app._add_action(menu, "analysis", "time_zero_correction",
+                    "Time Zero Correction...",
+                    handler=lambda _checked=False: app.open_t0_dialog())
+    app._add_action(menu, "analysis", "smooth_data",
+                    "Smooth Data (Wavelength / Time)...",
+                    handler=lambda _checked=False: app.open_smooth_dialog())
+
+    # ---- Retain ----
+    menu = app._new_menu("retain")
+    app._add_action(menu, "retain", "retain_kinetics",
+                    "Retain Current Kinetics (Ctrl+X)",
+                    handler=app.retain_kinetics, shortcut="Ctrl+X")
+    app._add_action(menu, "retain", "retain_spectrum",
+                    "Retain Current Spectrum (Ctrl+S)",
+                    handler=app.retain_spectrum, shortcut="Ctrl+S")
+    menu.addSeparator()
+    app._add_action(menu, "retain", "remove_current_kinetics",
+                    "Remove Current Kinetics from Plot",
+                    handler=app.remove_current_kinetics)
+    app._add_action(menu, "retain", "remove_current_spectrum",
+                    "Remove Current Spectrum from Plot",
+                    handler=app.remove_current_spectrum)
+    menu.addSeparator()
+    app._add_action(menu, "retain", "remove_last_kinetics",
+                    "Remove Last Retained Kinetics",
+                    handler=app.remove_last_retained_kinetics)
+    app._add_action(menu, "retain", "remove_last_spectrum",
+                    "Remove Last Retained Spectrum",
+                    handler=app.remove_last_retained_spectrum)
+    menu.addSeparator()
+    app._add_action(menu, "retain", "clear_kinetics",
+                    "Clear Retained Kinetics",
+                    handler=app.clear_retained_kinetics)
+    app._add_action(menu, "retain", "clear_spectra",
+                    "Clear Retained Spectra",
+                    handler=app.clear_retained_spectra)
+    menu.addSeparator()
+    app._add_action(menu, "retain", "show_all",
+                    "Show All Curves Again",
+                    handler=app.show_all_curves)
+
+    # ---- Settings ----
+    menu = app._new_menu("settings")
+    submenu = app._add_cascade(menu, "settings", "signal_unit",
+                               "Signal Unit")
+    app._unit_actions = app._add_radio_options(
+        submenu, "settings", "signal_unit", [
+            ("OD", "od"),
+            ("mOD", "mod"),
+        ], checked_index=1, handlers=[
+            partial(app._on_unit_action, "OD"),
+            partial(app._on_unit_action, "mOD"),
+        ])
+    submenu = app._add_cascade(menu, "settings", "wavelength_unit",
+                               "Wavelength Unit")
+    app._wl_actions = app._add_radio_options(
+        submenu, "settings", "wavelength_unit", [
+            ("Wavelength (nm)", "nm"),
+            ("Energy (eV)", "ev"),
+        ], handlers=[
+            partial(app._on_wl_mode_action, "nm"),
+            partial(app._on_wl_mode_action, "eV"),
+        ])
+    submenu = app._add_cascade(menu, "settings", "plot_style",
+                               "Plot Style")
+    style_options = [
+        ("Original Modern", "original_modern", "Original Modern"),
+        ("Nature Classic", "nature_classic", "Nature Classic"),
+        ("Nature Bright", "nature_bright", "Nature Bright"),
+        ("Nature Muted", "nature_muted", "Nature Muted"),
+    ]
+    app._plot_style_actions = {}
+    app._plot_style_group = QtGui.QActionGroup(app)
+    app._plot_style_group.setExclusive(True)
+    for label, slug, style_name in style_options:
+        action = app._add_action(
+            submenu, "settings", "plot_style_" + slug, label,
+            handler=partial(app._on_plot_style_action, style_name),
+            checkable=True, group=app._plot_style_group)
+        app._plot_style_actions[style_name] = action
+    submenu = app._add_cascade(menu, "settings", "theme", "Theme")
+    theme_group = QtGui.QActionGroup(app)
+    theme_group.setExclusive(True)
+    app._theme_actions = {}
+    for mode, label in (("light", "Light"), ("dark", "Dark")):
+        action = app._add_action(
+            submenu, "settings", "theme_" + mode, label,
+            handler=partial(app._on_theme_action, mode),
+            checkable=True, group=theme_group)
+        app._theme_actions[mode] = action
+    submenu = app._add_cascade(menu, "settings", "language", "Language")
+    language_group = QtGui.QActionGroup(app)
+    language_group.setExclusive(True)
+    app._language_actions = {}
+    for code, label in (("EN", "English"), ("ZH", "中文")):
+        action = app._add_action(
+            submenu, "settings", "language_" + code.lower(), label,
+            handler=partial(app._on_language_action, code),
+            checkable=True, group=language_group)
+        app._language_actions[code] = action
+    app._legend_action = app._add_action(
+        menu, "settings", "show_legend", "Show Legends",
+        handler=app._on_legend_visibility_action,
+        checkable=True, checked=True)
+    app._legend_action.setToolTip(
+        "Show / hide the legend cards on the kinetics and spectrum plots")
+    menu.setToolTipsVisible(True)
+    menu.addSeparator()
+    app._add_action(menu, "settings", "clear_spectra",
+                    "Clear Retained Spectra",
+                    handler=app.clear_retained_spectra)
+    app._add_action(menu, "settings", "clear_kinetics",
+                    "Clear Retained Kinetics",
+                    handler=app.clear_retained_kinetics)
+
+    app.lang_button = QtWidgets.QToolButton(app)
+    app.lang_button.setObjectName("lang_button")
+    app.lang_button.setAutoRaise(True)
+    app.lang_button.setCursor(QtCore.Qt.PointingHandCursor)
+    app.lang_button.setAccessibleName("Language switch")
+    app.lang_button.setToolTip("Switch language / 切换语言 (current: EN)")
+    app.lang_button.clicked.connect(
+        lambda _checked=False: app._toggle_language())
+    menubar.setCornerWidget(app.lang_button, QtCore.Qt.TopRightCorner)
+
+
+def retranslate_menus(app):
+    """Refresh language-dependent dynamic menu actions."""
+    lang = getattr(app, "lang", "EN")
+    kfit = getattr(app, "_kinetics_fit_action", None)
+    if kfit is not None:
+        kfit.setText(ui_text(lang, "kinetics_fit"))
+    gfit = getattr(app, "_global_kinetics_fit_action", None)
+    if gfit is not None:
+        gfit.setText(ui_text(lang, "global_kinetics_fit"))
+    recent_cascade = app._actions.get("action_file_open_recent")
+    if recent_cascade is not None:
+        recent_cascade.setText(ui_text(lang, "open_recent"))
+    recent_menu = getattr(app, "_recent_menu", None)
+    if recent_menu is not None:
+        recent_menu.setTitle(ui_text(lang, "open_recent"))
+    save_as = app._actions.get("action_file_save_pipeline_as")
+    if save_as is not None:
+        save_as.setText(ui_text(lang, "save_pipeline_as"))
+    rebuild_recent_menu(app)
+
+
+def is_text_input_focused(widget=None):
+    """Return True when keyboard focus is inside an editable/text widget or combo popup."""
+    from PySide6 import QtWidgets
+
+    if widget is None:
+        widget = QtWidgets.QApplication.focusWidget()
+    if widget is None:
+        return False
+    if QtWidgets.QApplication.activePopupWidget() is not None:
+        return True
+    cur = widget
+    while cur is not None:
+        if isinstance(cur, (QtWidgets.QLineEdit, QtWidgets.QAbstractSpinBox,
+                            QtWidgets.QTextEdit, QtWidgets.QPlainTextEdit)):
+            return True
+        if isinstance(cur, QtWidgets.QComboBox):
+            view = cur.view()
+            if view is not None and view.isVisible():
+                return True
+        if isinstance(cur, QtWidgets.QAbstractItemView):
+            try:
+                if cur.state() == QtWidgets.QAbstractItemView.EditingState:
+                    return True
+            except Exception:       # noqa: BLE001
+                pass
+        cur = cur.parentWidget()
+    return False
+
+
+def _widget_in(widget, container):
+    if widget is None or container is None:
+        return False
+    return widget is container or container.isAncestorOf(widget)
+
+
+def _focused_panel_key(app, watched=None):
+    from PySide6 import QtWidgets
+
+    focus = QtWidgets.QApplication.focusWidget() or watched
+    for key, panel in (("heat", getattr(app, "heat_panel", None)),
+                       ("tr", getattr(app, "tr_panel", None)),
+                       ("bl", getattr(app, "bl_panel", None)),
+                       ("controls", getattr(app, "controls_panel", None))):
+        if panel is None:
+            continue
+        if _widget_in(focus, panel):
+            return key
+        legend_win = getattr(panel, "legend_window", None)
+        if legend_win is not None and _widget_in(focus, legend_win):
+            return key
+    return None
+
+
+def _active_tool_cancelled(app):
+    cancelled = False
+    heat = getattr(app, "heat_panel", None)
+    if heat is not None:
+        if (getattr(heat, "_box_rect", None) is not None
+                or getattr(heat, "_navigation_start", None) is not None
+                or getattr(heat, "_navigation_mode", None) in ("box", "drag")):
+            from PySide6 import QtCore
+
+            heat._set_navigation_mode(None)
+            heat.plot.setCursor(QtCore.Qt.ArrowCursor)
+            cancelled = True
+    for which, attr in (("tr", "tr_box_zoom"), ("bl", "bl_box_zoom")):
+        panel = getattr(app, "%s_panel" % which, None)
+        if panel is None:
+            continue
+        if (getattr(panel, "_box_start", None) is not None
+                or panel.is_box_zoom()
+                or getattr(app, attr, False)):
+            panel.set_box_zoom(False)
+            setattr(app, attr, False)
+            cancelled = True
+    if cancelled:
+        sync = getattr(app, "_sync_toolbars", None)
+        if callable(sync):
+            sync()
+    return cancelled
+
+
+def handle_escape(app, watched=None):
+    """Hierarchical Esc: exit active box/drag tool first, else reset zoom."""
+    if _active_tool_cancelled(app):
+        return True
+    key = _focused_panel_key(app, watched=watched)
+    heat = getattr(app, "heat_panel", None)
+    if key == "heat":
+        if heat is not None and heat.can_reset_zoom():
+            heat.reset_zoom()
+            return True
+        return False
+    if key == "tr":
+        if app.can_reset_profile_zoom("tr"):
+            app.reset_profile_zoom("tr")
+            return True
+        return False
+    if key == "bl":
+        if app.can_reset_profile_zoom("bl"):
+            app.reset_profile_zoom("bl")
+            return True
+        return False
+    did_reset = False
+    if app.can_reset_profile_zoom("tr"):
+        app.reset_profile_zoom("tr")
+        did_reset = True
+    if app.can_reset_profile_zoom("bl"):
+        app.reset_profile_zoom("bl")
+        did_reset = True
+    if heat is not None and heat.can_reset_zoom():
+        heat.reset_zoom()
+        did_reset = True
+    return did_reset
+
+
+def handle_delete(app, watched=None):
+    """Focus-aware Delete: remove selected retained curves or selected datasets."""
+    if is_text_input_focused():
+        return False
+    key = _focused_panel_key(app, watched=watched)
+    if key == "tr":
+        selected = set(app.retained.tr_selected) - {CURRENT_CURVE_KEY}
+        if selected and app._remove_selected_retained_curves("tr"):
+            return True
+        return False
+    if key == "bl":
+        selected = set(app.retained.bl_selected) - {CURRENT_CURVE_KEY}
+        if selected and app._remove_selected_retained_curves("bl"):
+            return True
+        return False
+    if key == "controls":
+        if app.controls_panel.selected_indices() or app.controls_panel.current_index() is not None:
+            app.delete_selected_dataset()
+            return True
+    return False
+
+
+def _step_wavelength_index(dataset, cur_idx, delta):
+    wl = np.asarray(dataset.wavelengths, dtype=float)
+    n_wl = wl.size
+    if n_wl == 0:
+        return None
+    cur = int(min(max(int(cur_idx or 0), 0), n_wl - 1))
+    if n_wl >= 2 and np.any(np.diff(wl) < 0):
+        order = np.argsort(wl, kind="stable")
+        pos = int(np.flatnonzero(order == cur)[0])
+        new_pos = max(0, min(n_wl - 1, pos + int(delta)))
+        return int(order[new_pos])
+    return int(max(0, min(n_wl - 1, cur + int(delta))))
+
+
+def step_crosshair(app, axis, delta, auto_repeat=False, watched=None):
+    """Step delay time ('t') or wavelength ('wl') by ``delta`` samples."""
+    dataset = app.data.dataset
+    if dataset is None:
+        return False
+    app._key_scanning = bool(auto_repeat)
+    if axis == "t":
+        times = np.asarray(dataset.times, dtype=float)
+        n_t = times.size
+        if n_t == 0:
+            return False
+        cur_t = int(app.data.t_idx if app.data.t_idx is not None else 0)
+        new_t = max(0, min(n_t - 1, cur_t + int(delta)))
+        app.view.show_crosshair = True
+        app.data.t_idx = int(new_t)
+        if app._tr_view_dataset() is dataset:
+            app.data.tr_t_idx = int(new_t)
+        app._update_selection_views()
+        return True
+
+    if axis == "wl":
+        key = _focused_panel_key(app, watched=watched)
+        tr_ds = app._tr_view_dataset()
+        if key == "tr" and tr_ds is not None and tr_ds is not dataset:
+            cur_tr_wl = app._tr_wl_index()
+            new_tr_wl = _step_wavelength_index(tr_ds, cur_tr_wl, delta)
+            if new_tr_wl is None:
+                return False
+            app.data.tr_wl_idx = int(new_tr_wl)
+            app._update_selection_views()
+            return True
+        new_wl = _step_wavelength_index(dataset, app.data.wl_idx, delta)
+        if new_wl is None:
+            return False
+        app.view.show_crosshair = True
+        app.data.wl_idx = int(new_wl)
+        pin_tr = getattr(app, "_pin_tr_view", None)
+        if callable(pin_tr):
+            pin_tr(wl_idx=int(new_wl))
+        else:
+            app.data.tr_dataset = dataset
+            app.data.tr_wl_idx = int(new_wl)
+        app._update_selection_views()
+        return True
+    return False
+
+
+def handle_key_press(app, event, watched=None):
+    """Dispatch Esc, Delete, and arrow scanning when no modal/text input blocks."""
+    from PySide6 import QtCore, QtWidgets
+
+    if QtWidgets.QApplication.activeModalWidget() is not None:
+        return False
+    if is_text_input_focused():
+        return False
+    key = event.key()
+    mods = event.modifiers()
+    if key == QtCore.Qt.Key_Escape:
+        return handle_escape(app, watched=watched)
+    if key in (QtCore.Qt.Key_Delete,):
+        return handle_delete(app, watched=watched)
+    if mods & (QtCore.Qt.ControlModifier | QtCore.Qt.AltModifier | QtCore.Qt.MetaModifier):
+        return False
+    step = 5 if (mods & QtCore.Qt.ShiftModifier) else 1
+    if key == QtCore.Qt.Key_Left:
+        return step_crosshair(app, "t", -step, auto_repeat=event.isAutoRepeat(), watched=watched)
+    if key == QtCore.Qt.Key_Right:
+        return step_crosshair(app, "t", step, auto_repeat=event.isAutoRepeat(), watched=watched)
+    if key == QtCore.Qt.Key_Down:
+        return step_crosshair(app, "wl", -step, auto_repeat=event.isAutoRepeat(), watched=watched)
+    if key == QtCore.Qt.Key_Up:
+        return step_crosshair(app, "wl", step, auto_repeat=event.isAutoRepeat(), watched=watched)
+    return False
+
+
+def handle_key_release(app, event, watched=None):
+    """Flush deferred curve/fit sync when an auto-repeating arrow scan ends."""
+    from PySide6 import QtCore
+
+    if event.isAutoRepeat():
+        return False
+    if event.key() in (QtCore.Qt.Key_Left, QtCore.Qt.Key_Right,
+                       QtCore.Qt.Key_Up, QtCore.Qt.Key_Down):
+        if getattr(app, "_key_scanning", False):
+            app._key_scanning = False
+            app._finish_interaction()
+            return True
+    return False
+
+
+def _make_shortcut_filter(app):
+    from PySide6 import QtCore, QtWidgets
+
+    class _ShortcutEventFilter(QtCore.QObject):
+        def __init__(self, host):
+            super().__init__(host)
+            self._host = host
+            self._in_filter = False
+
+        def eventFilter(self, watched, event):
+            etype = event.type()
+            if etype == QtCore.QEvent.ShortcutOverride:
+                if QtWidgets.QApplication.activeModalWidget() is not None:
+                    return False
+                if is_text_input_focused():
+                    mods = event.modifiers()
+                    ctrl = bool(mods & QtCore.Qt.ControlModifier)
+                    alt = bool(mods & QtCore.Qt.AltModifier)
+                    if ctrl and not alt and event.key() in (
+                            QtCore.Qt.Key_Z, QtCore.Qt.Key_Y):
+                        event.accept()
+                        return True
+                return False
+            if etype not in (QtCore.QEvent.KeyPress, QtCore.QEvent.KeyRelease):
+                return False
+            if self._in_filter:
+                return False
+            self._in_filter = True
+            try:
+                handled = (
+                    handle_key_press(self._host, event, watched=watched)
+                    if etype == QtCore.QEvent.KeyPress
+                    else handle_key_release(self._host, event, watched=watched)
+                )
+            finally:
+                self._in_filter = False
+            if handled:
+                event.accept()
+                return True
+            return False
+
+    return _ShortcutEventFilter(app)
+
+
+def install_shortcuts(app):
+    """Install keyboard event filters on main window, plots, file list, and legends."""
+    flt = _make_shortcut_filter(app)
+    app._shortcut_filter = flt
+    targets = [
+        app,
+        getattr(app, "heat_panel", None),
+        getattr(getattr(app, "heat_panel", None), "plot", None),
+        getattr(app, "tr_panel", None),
+        getattr(getattr(app, "tr_panel", None), "plot", None),
+        getattr(getattr(app, "tr_panel", None), "legend_window", None),
+        getattr(app, "bl_panel", None),
+        getattr(getattr(app, "bl_panel", None), "plot", None),
+        getattr(getattr(app, "bl_panel", None), "legend_window", None),
+        getattr(app, "controls_panel", None),
+        getattr(getattr(app, "controls_panel", None), "file_list", None),
+    ]
+    for widget in targets:
+        if widget is not None:
+            widget.installEventFilter(flt)
+    return flt

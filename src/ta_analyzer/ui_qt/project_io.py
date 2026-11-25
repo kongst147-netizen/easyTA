@@ -9,10 +9,12 @@ import numpy as np
 from ..core import batch as batch_core
 from ..core import journal as journal_core
 from ..core.data import Dataset
-from ..core.kernel import json_safe
+from ..core.kernel import VIEW_OPS, json_safe
 from ..core.pipeline import apply_pipeline_steps
+from ..io import prefs as prefs_mod
 from ..io.sources import _relative_or_absolute, source_file_record
 from .i18n import L
+from .strings import ui_text
 
 UNIT_OD = 1.0
 UNIT_MOD = 1000.0
@@ -21,18 +23,288 @@ PROJECT_SAVE_FILTER = "TA Analyzer project (*.tas);;JSON files (*.json)"
 PROJECT_OPEN_FILTER = ("TA Analyzer project (*.tas);;JSON files (*.json);;"
                        "All files (*.*)")
 
+_UNSET = object()
+_SMOKE_GUARD_ENV_VARS = (
+    "TA_QT_EXPORT_SMOKE",
+    "TA_QT_ORIGIN_SMOKE",
+    "TA_QT_DIFFERENCE_SMOKE",
+    "TA_QT_AUTO_CLOSE_MS",
+)
+
 
 def window_title_default():
     """Return the default main-window title."""
     return "TA Data Viewer"
 
 
+def _base_window_title(app):
+    lang = getattr(app, "lang", "EN")
+    if lang == "ZH":
+        table = L.get("ZH") or L["EN"]
+        return table["title"]
+    getter = getattr(app, "_window_title_default", None)
+    return getter() if callable(getter) else window_title_default()
+
+
+def _norm_state_float(val):
+    if val is None:
+        return None
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return None
+    return num if np.isfinite(num) else None
+
+
+def _norm_state_pair(pair):
+    if pair is None:
+        return None
+    try:
+        lo = float(pair[0])
+        hi = float(pair[1])
+    except (TypeError, ValueError, IndexError):
+        return None
+    if not (np.isfinite(lo) and np.isfinite(hi)):
+        return None
+    return [lo, hi]
+
+
+def _retained_fingerprint(items, recipes):
+    out = []
+    for x, y, label in items or ():
+        x_arr = np.asarray(x, dtype=float).ravel()
+        y_arr = np.asarray(y, dtype=float).ravel()
+        ysum = float(np.nansum(y_arr)) if y_arr.size else 0.0
+        out.append({
+            "label": str(label),
+            "len": int(x_arr.size),
+            "sum": round(ysum, 12) if np.isfinite(ysum) else None,
+            "recipe": (recipes or {}).get(str(label)),
+        })
+    return out
+
+
+def _clean_no_project_fingerprint():
+    return json.dumps({
+        "mode": "scratch",
+        "data_steps": [],
+        "derived_nodes": [],
+        "retained_tr": [],
+        "retained_bl": [],
+        "kinetics_fits": [],
+        "global_kinetics_fits": [],
+        "batches": [],
+        "kinetics_norm": None,
+        "spectrum_norm": None,
+    }, sort_keys=True)
+
+
+def workspace_dirty_fingerprint(app):
+    """Deterministic fingerprint of save-worthy workspace state."""
+    norm_fn = getattr(app, "_norm_active", None)
+    kin_norm_active = bool(norm_fn("tr")) if callable(norm_fn) else False
+    spec_norm_active = bool(norm_fn("bl")) if callable(norm_fn) else False
+    pipeline = list(getattr(app, "pipeline", None) or ())
+    retained = getattr(app, "retained", None)
+    recipes = getattr(retained, "recipes", None) or {"tr": {}, "bl": {}}
+    retained_tr = _retained_fingerprint(
+        getattr(retained, "curves", None), recipes.get("tr"))
+    retained_bl = _retained_fingerprint(
+        getattr(retained, "spectra", None), recipes.get("bl"))
+    state = getattr(app, "state", None)
+    kin_fits = [
+        {"id": r.get("id"), "overlay": bool(r.get("overlay"))}
+        for r in (getattr(state, "kinetics_fits", None) or ())
+        if isinstance(r, dict)
+    ]
+    global_fits = [
+        r.get("id")
+        for r in (getattr(state, "global_kinetics_fits", None) or ())
+        if isinstance(r, dict)
+    ]
+    pipe_state = getattr(state, "pipeline", None)
+    batches = list(getattr(pipe_state, "batches", None) or ())
+    data_state = getattr(app, "data", None)
+    files = list(getattr(data_state, "files", None) or ())
+    project_path = getattr(app, "project_path", None)
+
+    if not project_path:
+        data_steps = [s for s in pipeline if s.get("op") not in VIEW_OPS]
+        derived_nodes = [
+            str(getattr(item, "node_id", None) or getattr(item, "name", ""))
+            for item in files if getattr(item, "is_derived", False)
+        ]
+        payload = {
+            "mode": "scratch",
+            "data_steps": data_steps,
+            "derived_nodes": derived_nodes,
+            "retained_tr": retained_tr,
+            "retained_bl": retained_bl,
+            "kinetics_fits": kin_fits,
+            "global_kinetics_fits": global_fits,
+            "batches": batches,
+            "kinetics_norm": getattr(app, "kinetics_norm", None) if kin_norm_active else None,
+            "spectrum_norm": getattr(app, "spectrum_norm", None) if spec_norm_active else None,
+        }
+        return json.dumps(json_safe(payload), sort_keys=True)
+
+    sources = [
+        {
+            "node_id": getattr(item, "node_id", None),
+            "path": getattr(item, "path", None),
+            "derived": bool(getattr(item, "is_derived", False)),
+        }
+        for item in files
+    ]
+    cur_ds = getattr(data_state, "dataset", None)
+    if cur_ds is None:
+        current_node = None
+    else:
+        node_id = getattr(cur_ds, "node_id", None)
+        if node_id is not None:
+            current_node = node_id
+        else:
+            idx = next((i for i, item in enumerate(files) if item is cur_ds), None)
+            current_node = {"index": idx, "path": getattr(cur_ds, "path", None)}
+    wl_idx = getattr(data_state, "wl_idx", None)
+    t_idx = getattr(data_state, "t_idx", None)
+    spectrum_selection = (
+        {"wl_idx": int(wl_idx), "t_idx": int(t_idx)}
+        if (cur_ds is not None and spec_norm_active
+            and wl_idx is not None and t_idx is not None)
+        else None
+    )
+    tr_ds = getattr(data_state, "tr_dataset", None)
+    if tr_ds is not None and not any(item is tr_ds for item in files):
+        tr_ds = None
+    if tr_ds is None:
+        tr_ds = cur_ds
+    kin_sel_fn = getattr(app, "_kinetics_selection", None)
+    kinetics_selection = (
+        kin_sel_fn()
+        if (callable(kin_sel_fn)
+            and (kin_norm_active or (tr_ds is not None and tr_ds is not cur_ds)))
+        else None
+    )
+    ranges = getattr(app, "ranges", None)
+    view = getattr(app, "view", None)
+    auto_tr = bool(getattr(ranges, "auto_lock_tr", True))
+    auto_bl = bool(getattr(ranges, "auto_lock_bl", True))
+    payload = {
+        "mode": "project",
+        "sources": sources,
+        "current_node": current_node,
+        "pipeline": pipeline,
+        "retained_tr": retained_tr,
+        "retained_bl": retained_bl,
+        "tr_hidden": sorted(str(v) for v in (getattr(retained, "tr_hidden", None) or ())),
+        "bl_hidden": sorted(str(v) for v in (getattr(retained, "bl_hidden", None) or ())),
+        "kinetics_fits": kin_fits,
+        "global_kinetics_fits": global_fits,
+        "batches": batches,
+        "kinetics_norm": getattr(app, "kinetics_norm", None) if kin_norm_active else None,
+        "spectrum_norm": getattr(app, "spectrum_norm", None) if spec_norm_active else None,
+        "spectrum_selection": spectrum_selection,
+        "kinetics_selection": kinetics_selection,
+        "ranges": {
+            "vmin": _norm_state_float(getattr(ranges, "vmin", None)),
+            "vmax": _norm_state_float(getattr(ranges, "vmax", None)),
+            "tr_xlim": _norm_state_pair(getattr(ranges, "tr_xlim", None)),
+            "tr_ylim": None if auto_tr else _norm_state_pair(getattr(ranges, "tr_ylim", None)),
+            "bl_xlim": _norm_state_pair(getattr(ranges, "bl_xlim", None)),
+            "bl_ylim": None if auto_bl else _norm_state_pair(getattr(ranges, "bl_ylim", None)),
+            "auto_lock_tr": auto_tr,
+            "lock_all_tr": bool(getattr(ranges, "lock_all_tr", False)),
+            "auto_lock_bl": auto_bl,
+            "lock_all_bl": bool(getattr(ranges, "lock_all_bl", False)),
+        },
+        "view": {
+            "cmap_name": getattr(view, "cmap_name", None),
+            "unit_scale": _norm_state_float(getattr(view, "unit_scale", None)),
+            "wl_mode": getattr(view, "wl_mode", None),
+            "plot_style": getattr(app, "plot_style", None),
+            "tr_scale": getattr(view, "tr_scale", None),
+            "tr_plot_style": getattr(view, "tr_plot_style", None),
+            "chirp_kinetics_mode": getattr(app, "chirp_kinetics_mode", None),
+            "heatmap_mode": getattr(view, "heatmap_mode", None),
+            "heatmap_time_scale": getattr(view, "heatmap_time_scale", None),
+            "show_current_tr": bool(getattr(view, "show_current_tr", True)),
+            "show_current_bl": bool(getattr(view, "show_current_bl", True)),
+        },
+    }
+    return json.dumps(json_safe(payload), sort_keys=True)
+
+
+def mark_workspace_clean(app):
+    """Record current state as clean and refresh the window title."""
+    app._clean_fingerprint = workspace_dirty_fingerprint(app)
+    update_window_title(app)
+
+
+def is_workspace_dirty(app):
+    """Return True when the workspace has unsaved meaningful work or project edits."""
+    current = workspace_dirty_fingerprint(app)
+    if not getattr(app, "project_path", None):
+        return current != _clean_no_project_fingerprint()
+    clean = getattr(app, "_clean_fingerprint", None)
+    if clean is None:
+        return False
+    return current != clean
+
+
+def update_window_title(app, path=_UNSET):
+    """Update the main-window title including active project name and dirty '*'."""
+    base = _base_window_title(app)
+    effective_path = getattr(app, "project_path", None) if path is _UNSET else path
+    if effective_path:
+        title = "%s — %s" % (base, os.path.basename(effective_path))
+    else:
+        title = base
+    if is_workspace_dirty(app):
+        title = "%s *" % title
+    app.setWindowTitle(title)
+    return title
+
+
 def set_window_title_for_project(app, path):
     """Set the main-window title from an active project path or default."""
-    if path:
-        app.setWindowTitle("TA Data Viewer — %s" % os.path.basename(path))
-    else:
-        app.setWindowTitle(app._window_title_default())
+    return update_window_title(app, path=path)
+
+
+def _smoke_guard_active():
+    return any(str(os.environ.get(key) or "").strip() for key in _SMOKE_GUARD_ENV_VARS)
+
+
+def confirm_discard_or_save(app, confirm=True):
+    """Prompt Save / Discard / Cancel if workspace is dirty; return True to proceed."""
+    if not confirm or not is_workspace_dirty(app) or _smoke_guard_active():
+        return True
+    from PySide6 import QtWidgets
+
+    lang = getattr(app, "lang", "EN")
+    parent = app if isinstance(app, QtWidgets.QWidget) else None
+    box = QtWidgets.QMessageBox(parent)
+    box.setObjectName("unsaved_changes_dialog")
+    box.setIcon(QtWidgets.QMessageBox.Warning)
+    box.setWindowTitle(ui_text(lang, "unsaved_title"))
+    box.setText(ui_text(lang, "unsaved_prompt"))
+    save_btn = box.addButton(
+        ui_text(lang, "unsaved_save"), QtWidgets.QMessageBox.AcceptRole)
+    discard_btn = box.addButton(
+        ui_text(lang, "unsaved_discard"), QtWidgets.QMessageBox.DestructiveRole)
+    cancel_btn = box.addButton(
+        ui_text(lang, "unsaved_cancel"), QtWidgets.QMessageBox.RejectRole)
+    box.setDefaultButton(save_btn)
+    box.setEscapeButton(cancel_btn)
+    app._last_dirty_dialog = box
+    box.exec()
+    clicked = box.clickedButton()
+    if clicked is save_btn:
+        saved = app.save_project()
+        return bool(saved) and not is_workspace_dirty(app)
+    if clicked is discard_btn:
+        return True
+    return False
 
 
 def project_payload(app, target_path=None):
@@ -239,7 +511,11 @@ def write_project(app, path):
         json.dump(app._project_payload(path), handle, ensure_ascii=False,
                   indent=2, allow_nan=False, default=json_safe)
     app.project_path = os.path.abspath(path)
-    app._set_window_title_for_project(app.project_path)
+    mark_workspace_clean(app)
+    prefs_mod.add_recent_path(prefs_mod.RECENT_PROJECTS_KEY, app.project_path)
+    rebuild_recent = getattr(app, "_rebuild_recent_menu", None)
+    if callable(rebuild_recent):
+        rebuild_recent()
     app._journal("project", "save_project",
                  "Saved project %s" % os.path.basename(str(path)),
                  {"path": app.project_path,
@@ -252,14 +528,8 @@ def write_project(app, path):
 
 def new_project(app, confirm=True):
     """Clear current files/record and start from scratch."""
-    if ((app.data.files or app.state.kinetics_fits or app.state.global_kinetics_fits)
-            and confirm):
-        from PySide6 import QtWidgets
-
-        if (QtWidgets.QMessageBox.question(
-                app, "New Project",
-                "Clear the current files and start a new project?")
-                != QtWidgets.QMessageBox.Yes):
+    if confirm and is_workspace_dirty(app):
+        if not confirm_discard_or_save(app, confirm=True):
             return None
     app._close_kinetics_fit_dialog()
     app._close_global_kinetics_fit_dialog()
@@ -296,7 +566,7 @@ def new_project(app, confirm=True):
     app.ranges.bl_ylim = None
     app._sync_file_list()
     app.redraw_all()
-    app._set_window_title_for_project(None)
+    mark_workspace_clean(app)
     panel = getattr(app, "_pipeline_dialog", None)
     reset = getattr(panel, "reset_project_state", None)
     if callable(reset):
@@ -354,6 +624,16 @@ def open_project(app, path=None, show_notes=True):
             getattr(app, "PROJECT_OPEN_FILTER", PROJECT_OPEN_FILTER))
     if not path:
         return None
+    if not os.path.isfile(path):
+        from PySide6 import QtWidgets
+
+        QtWidgets.QMessageBox.critical(
+            app, "Project",
+            "Unable to open project:\nFile not found: %s" % path)
+        return None
+    if show_notes and is_workspace_dirty(app):
+        if not confirm_discard_or_save(app, confirm=True):
+            return None
     try:
         with open(path, "r", encoding="utf-8") as handle:
             payload = json.load(handle)
@@ -513,7 +793,11 @@ def open_project_payload(app, payload, path, show_notes=True):
         app.redraw_all()
 
     app.project_path = os.path.abspath(path)
-    app._set_window_title_for_project(app.project_path)
+    mark_workspace_clean(app)
+    prefs_mod.add_recent_path(prefs_mod.RECENT_PROJECTS_KEY, app.project_path)
+    rebuild_recent = getattr(app, "_rebuild_recent_menu", None)
+    if callable(rebuild_recent):
+        rebuild_recent()
     app._refresh_pipeline_panel()
 
     notes = []
