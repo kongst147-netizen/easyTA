@@ -393,8 +393,6 @@ class QtApp(QtWidgets.QMainWindow):
             self._on_heat_double_click_reset)
         self.heat_panel.scale_changed.connect(self._on_heatmap_scale_action)
         self.heat_panel.color_range_requested.connect(self._edit_color_range)
-        self.heat_panel.color_center_zero_toggled.connect(
-            self.set_color_center_zero)
         self.heat_panel.context_menu_requested.connect(
             lambda pos: self._show_plot_context_menu("heatmap", pos))
         self.heat_panel.colorbar_context_menu_requested.connect(
@@ -4122,7 +4120,7 @@ class QtApp(QtWidgets.QMainWindow):
         """v1 名称别名（对话框移植时可能引用 _style_axes）。"""
         return self._style_preview_axes(ax, title)
 
-    def _ask_range(self, title, lo, hi=None):
+    def _ask_range(self, title, lo, hi=None, parent=None):
         """Ask for a numeric (min, max) pair; return it, or None on cancel.
 
         v1 的 BaseDialog 双输入框在 Qt 版用 _RangeDialog（两个 QDoubleSpinBox）；
@@ -4130,7 +4128,7 @@ class QtApp(QtWidgets.QMainWindow):
         """
         if hi is None and hasattr(lo, "__len__") and len(lo) == 2:
             lo, hi = float(lo[0]), float(lo[1])
-        dialog = _RangeDialog(self, title, float(lo), float(hi))
+        dialog = _RangeDialog(parent or self, title, float(lo), float(hi))
         self._polish_dialog(dialog)
         if dialog.exec() != QtWidgets.QDialog.Accepted:
             return None

@@ -95,7 +95,6 @@ class HeatPanel(QtWidgets.QFrame):
     interaction_finished = QtCore.Signal()           # 点选/拖拽结束（app 补全量重绘）
     scale_changed = QtCore.Signal(str)                # "linear" / "log"
     color_range_requested = QtCore.Signal()
-    color_center_zero_toggled = QtCore.Signal(bool)
     context_menu_requested = QtCore.Signal(object)   # global QPoint（B6 gap-ui）
     colorbar_context_menu_requested = QtCore.Signal(object)  # global QPoint on colorbar
     axis_range_requested = QtCore.Signal(str)        # "x" / "y"（B6 gap-ui）
@@ -257,17 +256,6 @@ class HeatPanel(QtWidgets.QFrame):
             self._navigation_buttons[mode] = button
         self._refresh_navigation_icons()
 
-        self.zero_center_btn = QtWidgets.QPushButton(self._navigation_bar)
-        self.zero_center_btn.setObjectName("heat_zero_center_btn")
-        self.zero_center_btn.setCheckable(True)
-        self.zero_center_btn.setChecked(self._color_center_zero)
-        self.zero_center_btn.setProperty("role", "range")
-        self.zero_center_btn.setFixedHeight(26)
-        self.zero_center_btn.setCursor(QtCore.Qt.PointingHandCursor)
-        self.zero_center_btn.clicked.connect(
-            lambda checked: self.color_center_zero_toggled.emit(bool(checked)))
-        layout.addWidget(self.zero_center_btn)
-
         self.scale_combo = QtWidgets.QComboBox(self._navigation_bar)
         self.scale_combo.setObjectName("heat_scale_combo")
         self.scale_combo.addItem("Lin", "linear")
@@ -294,11 +282,6 @@ class HeatPanel(QtWidgets.QFrame):
             tooltip = ui_text(lang, "heat_%s_tooltip" % mode)
             button.setToolTip(tooltip)
             button.setAccessibleName(tooltip)
-        zero_text = ui_text(lang, "heat_zero_center_btn")
-        zero_tip = ui_text(lang, "heat_zero_center_tooltip")
-        self.zero_center_btn.setText(zero_text)
-        self.zero_center_btn.setToolTip(zero_tip)
-        self.zero_center_btn.setAccessibleName(zero_tip)
         scale_label = ui_text(lang, "heat_scale_tooltip")
         self.scale_combo.setToolTip(scale_label)
         self.scale_combo.setAccessibleName(scale_label)
@@ -358,13 +341,6 @@ class HeatPanel(QtWidgets.QFrame):
             return 0.0
         return None
 
-    def _sync_zero_center_btn(self):
-        btn = getattr(self, "zero_center_btn", None)
-        if btn is not None:
-            blocker = QtCore.QSignalBlocker(btn)
-            btn.setChecked(bool(self._color_center_zero))
-            del blocker
-
     def _sync_colorbar_colormap(self):
         # Always render the full unwarped 256-entry LUT on the bar; when
         # two-slope zero-centering is active, HeatColorBarItem positions the
@@ -384,7 +360,6 @@ class HeatPanel(QtWidgets.QFrame):
         old_vcenter = self._effective_vcenter()
         self._color_center_zero = bool(
             getattr(state.ranges, "color_center_zero", True))
-        self._sync_zero_center_btn()
         if dataset is None:
             self.set_placeholder()
             return
@@ -654,7 +629,6 @@ class HeatPanel(QtWidgets.QFrame):
         """设置色标上下限并重上色（None 表示该项自动）。"""
         if center_zero is not None:
             self._color_center_zero = bool(center_zero)
-            self._sync_zero_center_btn()
         self._levels = self._resolve_levels_from(vmin, vmax)
         self.colorbar.setLevels(self._levels)
         if self._color_map is None:
@@ -668,7 +642,6 @@ class HeatPanel(QtWidgets.QFrame):
         enabled = bool(enabled)
         changed = (enabled != self._color_center_zero)
         self._color_center_zero = enabled
-        self._sync_zero_center_btn()
         if not changed and self._color_map is not None:
             return
         self.colorbar.setLevels(self._levels)

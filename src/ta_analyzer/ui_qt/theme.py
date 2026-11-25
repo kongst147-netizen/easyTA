@@ -420,11 +420,6 @@ QPushButton[role="range"]:focus {
 QPushButton[role="range"]:disabled {
     background: transparent;
 }
-QPushButton#heat_zero_center_btn {
-    padding: 1px 7px;
-    font-size: $AUX_PT;
-    font-weight: 600;
-}
 QPushButton[role="icon"] {
     background: transparent;
     border: none;

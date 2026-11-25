@@ -293,8 +293,6 @@ class Stage1ContractTests(unittest.TestCase):
             "cbar_center_zero_btn",
             "cbar_center_zero_one_sided_hint",
             "cbar_colormap",
-            "heat_zero_center_btn",
-            "heat_zero_center_tooltip",
             "cbar_dialog_title",
             "cbar_min",
             "cbar_max",
@@ -1418,12 +1416,12 @@ class OffscreenStage1Topic4Tests(_OffscreenAppMixin, unittest.TestCase):
         from ta_analyzer.ui_qt.dialogs.colorbar_range import ColorbarRangeDialog
         from ta_analyzer.ui_qt.plotting import cell_lut_indices as qt_cell_lut_indices
 
-        # Default color_center_zero is True on startup and after new_project.
+        # Default color_center_zero is True on startup and after new_project;
+        # no floating toolbar button on heatmap (controlled via dialog & colorbar menu).
         self.assertTrue(self.win.ranges.color_center_zero)
         heat = self.win.heat_panel
-        zero_btn = self.win.findChild(QtWidgets.QAbstractButton, "heat_zero_center_btn")
-        self.assertIsNotNone(zero_btn)
-        self.assertTrue(zero_btn.isChecked())
+        self.assertIsNone(
+            self.win.findChild(QtWidgets.QAbstractButton, "heat_zero_center_btn"))
 
         # ColorbarRangeDialog inline button + non-blocking one-sided hint.
         z_disp = heat.image_values()
@@ -1460,11 +1458,9 @@ class OffscreenStage1Topic4Tests(_OffscreenAppMixin, unittest.TestCase):
             res = self.win._edit_color_range()
         self.assertEqual(res, (-20.0, 5.0))
         self.assertFalse(self.win.ranges.color_center_zero)
-        self.assertFalse(zero_btn.isChecked())
         self.win.undo_workspace()
         self._pump()
         self.assertTrue(self.win.ranges.color_center_zero)
-        self.assertTrue(zero_btn.isChecked())
 
         # Scratch CSV session stays clean when toggling color_center_zero.
         self.win.new_project(confirm=False)
@@ -1492,26 +1488,7 @@ class OffscreenStage1Topic4Tests(_OffscreenAppMixin, unittest.TestCase):
         np.testing.assert_array_equal(img_centered[py, px], heat.lut_array()[expected_mid_idx])
         self.assertEqual(heat.colorbar_levels(), (-20.0, 5.0))
 
-        # Toggle via HeatPanel inline button -> updates pixels, colorbar menu action, keeps scratch clean.
-        zero_btn.click()
-        self._pump()
-        self.assertFalse(self.win.ranges.color_center_zero)
-        self.assertFalse(self.win.is_workspace_dirty())
-        img_linear = heat.image_item.image.copy()
-        np.testing.assert_array_equal(img_linear[py, px], heat.lut_array()[expected_lin_idx])
-        self.assertFalse(np.array_equal(img_centered[py, px], img_linear[py, px]))
-
-        menu = self.win._build_colorbar_menu()
-        act_center = menu.findChild(QtGui.QAction, "action_colorbar_center_zero")
-        self.assertIsNotNone(act_center)
-        self.assertFalse(act_center.isChecked())
-
-        # Toggle back ON and then OFF via right-click menu action; verify both directions!
-        act_center.trigger()
-        self._pump()
-        self.assertTrue(self.win.ranges.color_center_zero)
-        self.assertTrue(zero_btn.isChecked())
-
+        # Toggle OFF via right-click colorbar menu -> updates pixels, keeps scratch clean.
         menu_on = self.win._build_colorbar_menu()
         act_center_on = menu_on.findChild(QtGui.QAction, "action_colorbar_center_zero")
         self.assertIsNotNone(act_center_on)
@@ -1519,10 +1496,21 @@ class OffscreenStage1Topic4Tests(_OffscreenAppMixin, unittest.TestCase):
         act_center_on.trigger()
         self._pump()
         self.assertFalse(self.win.ranges.color_center_zero)
-        self.assertFalse(zero_btn.isChecked())
+        self.assertFalse(self.win.is_workspace_dirty())
+        img_linear = heat.image_item.image.copy()
+        np.testing.assert_array_equal(img_linear[py, px], heat.lut_array()[expected_lin_idx])
+        self.assertFalse(np.array_equal(img_centered[py, px], img_linear[py, px]))
 
-        # Re-enable and verify extreme asymmetric colorbar (-1, 10000) preserves full LUT & 0 at bar midpoint.
-        self.win.set_color_center_zero(True)
+        # Toggle back ON via right-click menu action; verify both directions!
+        menu_off = self.win._build_colorbar_menu()
+        act_center_off = menu_off.findChild(QtGui.QAction, "action_colorbar_center_zero")
+        self.assertIsNotNone(act_center_off)
+        self.assertFalse(act_center_off.isChecked())
+        act_center_off.trigger()
+        self._pump()
+        self.assertTrue(self.win.ranges.color_center_zero)
+
+        # Verify extreme asymmetric colorbar (-1, 10000) preserves full LUT & 0 at bar midpoint.
         self.win.set_color_levels(-1.0, 10000.0)
         self._pump()
         bar_qimg = heat.colorbar.bar.pixmap().toImage().convertToFormat(
@@ -1557,11 +1545,6 @@ class OffscreenStage1Topic4Tests(_OffscreenAppMixin, unittest.TestCase):
         self.assertFalse(self.win.ranges.color_center_zero)
         self.win.set_color_center_zero(True)
 
-        self.win.set_language("ZH")
-        self.assertEqual(zero_btn.text(), ui_text("ZH", "heat_zero_center_btn"))
-        self.win.set_language("EN")
-        self.assertEqual(zero_btn.text(), ui_text("EN", "heat_zero_center_btn"))
-
         # Preserved when switching datasets.
         self.win.set_color_center_zero(False)
         self.win.load_paths([SYNTHETIC_CSV], show_errors=False)
@@ -1591,16 +1574,13 @@ class OffscreenStage1Topic4Tests(_OffscreenAppMixin, unittest.TestCase):
         # Reopen False and True projects cleanly.
         self.win.open_project(tas_false, show_notes=False)
         self.assertFalse(self.win.ranges.color_center_zero)
-        self.assertFalse(zero_btn.isChecked())
         self.win.open_project(tas_true, show_notes=False)
         self.assertTrue(self.win.ranges.color_center_zero)
-        self.assertTrue(zero_btn.isChecked())
 
         # new_project resets color_center_zero to True.
         self.win.set_color_center_zero(False)
         self.win.new_project(confirm=False)
         self.assertTrue(self.win.ranges.color_center_zero)
-        self.assertTrue(zero_btn.isChecked())
 
 
 class ExportFigsTwoSlopeTests(unittest.TestCase):
