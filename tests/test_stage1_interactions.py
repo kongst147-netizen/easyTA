@@ -30,27 +30,53 @@ except Exception as _exc:  # pragma: no cover - depends on host Qt DLLs
 
 
 def _load_zoom_helpers():
-    """Load zoom_interval and wheel_zoom_axes directly or via AST fallback."""
+    """Load zoom/color helpers directly or via AST fallback."""
     if _QT_AVAILABLE:
         from ta_analyzer.ui_qt import plotting
 
-        return plotting.zoom_interval, plotting.wheel_zoom_axes
+        return (
+            plotting.zoom_interval,
+            plotting.wheel_zoom_axes,
+            plotting.cell_lut_indices,
+            plotting.two_slope_lut_positions,
+            plotting.two_slope_colorbar_ticks,
+        )
 
     with open(PLOTTING_PATH, "r", encoding="utf-8") as handle:
         src = handle.read()
     tree = ast.parse(src, filename=PLOTTING_PATH)
-    wanted = {"zoom_interval", "wheel_zoom_axes"}
+    wanted = {
+        "zoom_interval",
+        "wheel_zoom_axes",
+        "cell_lut_indices",
+        "two_slope_lut_positions",
+        "_nice_step",
+        "_fmt_colorbar_tick",
+        "two_slope_colorbar_ticks",
+    }
     nodes = [
         node for node in tree.body
         if isinstance(node, ast.FunctionDef) and node.name in wanted
     ]
     mod_ast = ast.Module(body=nodes, type_ignores=[])
-    ns = {"math": math}
+    ns = {"math": math, "np": np, "LUT_SIZE": 256}
     exec(compile(mod_ast, PLOTTING_PATH, "exec"), ns)
-    return ns["zoom_interval"], ns["wheel_zoom_axes"]
+    return (
+        ns["zoom_interval"],
+        ns["wheel_zoom_axes"],
+        ns["cell_lut_indices"],
+        ns["two_slope_lut_positions"],
+        ns["two_slope_colorbar_ticks"],
+    )
 
 
-zoom_interval, wheel_zoom_axes = _load_zoom_helpers()
+(
+    zoom_interval,
+    wheel_zoom_axes,
+    cell_lut_indices,
+    two_slope_lut_positions,
+    two_slope_colorbar_ticks,
+) = _load_zoom_helpers()
 
 
 class PrefsMruTests(unittest.TestCase):
@@ -154,6 +180,90 @@ class ZoomMathUnitTests(unittest.TestCase):
             wheel_zoom_axes(None, True, shift=True, ctrl=True), (True, True))
 
 
+class TwoSlopeColorMathTests(unittest.TestCase):
+    """Pure unit tests for TwoSlopeNorm LUT index and ColorMap stop positions."""
+
+    def test_cell_lut_indices_two_slope_and_fallbacks(self):
+        from ta_analyzer.ui_qt.normalization import resolve_color_levels
+
+        z = np.array([-20.0, -19.92, 0.0, 2.5, 4.023437499999999, 5.0, float("nan"), -30.0, 10.0])
+        idx = cell_lut_indices(z, (-20.0, 5.0), n_lut=256, vcenter=0.0)
+        self.assertEqual(int(idx[0]), 0)
+        # Exact Matplotlib TwoSlopeNorm + Colormap bin parity across boundary values.
+        self.assertEqual(int(idx[1]), 0)
+        self.assertEqual(int(idx[2]), 128)
+        self.assertEqual(int(idx[3]), 192)
+        self.assertEqual(int(idx[4]), 231)
+        self.assertEqual(int(idx[5]), 255)
+        self.assertEqual(int(idx[6]), -1)
+        self.assertEqual(int(idx[7]), 0)
+        self.assertEqual(int(idx[8]), 255)
+
+        # One-sided range (1.0, 10.0) falls back cleanly to linear mapping.
+        z_pos = np.array([1.0, 5.5, 10.0, float("nan")])
+        idx_one_sided = cell_lut_indices(z_pos, (1.0, 10.0), n_lut=256, vcenter=0.0)
+        idx_linear = cell_lut_indices(z_pos, (1.0, 10.0), n_lut=256, vcenter=None)
+        np.testing.assert_array_equal(idx_one_sided, idx_linear)
+
+        # Constant one-sided datasets (+0.25 and tiny +1e-13) stay strictly positive -> linear.
+        (lo_c, hi_c), vc_c = resolve_color_levels(
+            np.full((3, 3), 0.25), center_zero=True)
+        self.assertAlmostEqual(lo_c, 0.225, places=9)
+        self.assertAlmostEqual(hi_c, 0.275, places=9)
+        self.assertIsNone(vc_c)
+
+        (lo_tiny, hi_tiny), vc_tiny = resolve_color_levels(
+            np.full((3, 3), 1e-13), center_zero=True)
+        self.assertGreater(lo_tiny, 0.0)
+        self.assertGreater(hi_tiny, lo_tiny)
+        self.assertIsNone(vc_tiny)
+
+        # Constant 0.0 dataset pads symmetrically -> (-0.5, 0.5) with vcenter=0.0.
+        (lo_z, hi_z), vc_z = resolve_color_levels(
+            np.zeros((3, 3)), center_zero=True)
+        self.assertEqual((lo_z, hi_z), (-0.5, 0.5))
+        self.assertEqual(vc_z, 0.0)
+
+    def test_two_slope_colorbar_ticks_extreme_asymmetry(self):
+        ticks = two_slope_colorbar_ticks(-1.0, 10000.0, vcenter=0.0)
+        self.assertIsNotNone(ticks)
+        major = ticks[0]
+        zero_ticks = [pos for pos, lbl in major if lbl == "0"]
+        self.assertEqual(zero_ticks, [0.5])
+        neg_ticks = [(pos, lbl) for pos, lbl in major if pos < 0.5]
+        pos_ticks = [(pos, lbl) for pos, lbl in major if pos > 0.5]
+        self.assertTrue(len(neg_ticks) >= 1)
+        self.assertTrue(len(pos_ticks) >= 1)
+        self.assertIsNone(two_slope_colorbar_ticks(1.0, 10.0, vcenter=0.0))
+
+        # Tiny negative bound (-1e-13, 10) must label only u=0.5 as "0".
+        ticks_tiny = two_slope_colorbar_ticks(-1e-13, 10.0, vcenter=0.0)
+        self.assertIsNotNone(ticks_tiny)
+        zero_tiny = [pos for pos, lbl in ticks_tiny[0] if lbl == "0"]
+        self.assertEqual(zero_tiny, [0.5])
+
+    def test_two_slope_lut_positions_monotonic_straddle_and_extremes(self):
+        pos = two_slope_lut_positions(256, (-20.0, 5.0), vcenter=0.0)
+        self.assertEqual(pos.shape, (256,))
+        self.assertEqual(float(pos[0]), 0.0)
+        self.assertEqual(float(pos[-1]), 1.0)
+        self.assertTrue(np.all(np.diff(pos) >= 0.0))
+        # p0 = (0 - (-20)) / (5 - (-20)) = 0.8; indices 127 & 128 straddle p0.
+        self.assertLessEqual(float(pos[127]), 0.8)
+        self.assertGreaterEqual(float(pos[128]), 0.8)
+
+        # Extreme asymmetric bounds stay finite, clamped, and monotonic.
+        pos_ext = two_slope_lut_positions(256, (-1e-9, 1e6), vcenter=0.0)
+        self.assertTrue(np.all(np.isfinite(pos_ext)))
+        self.assertEqual(float(pos_ext[0]), 0.0)
+        self.assertEqual(float(pos_ext[-1]), 1.0)
+        self.assertTrue(np.all(np.diff(pos_ext) >= 0.0))
+
+        # One-sided falls back to uniform linspace.
+        pos_one = two_slope_lut_positions(256, (1.0, 10.0), vcenter=0.0)
+        np.testing.assert_allclose(pos_one, np.linspace(0.0, 1.0, 256))
+
+
 class Stage1ContractTests(unittest.TestCase):
     """Verify Topic 2 & 4 strings parity and pure helper edge behavior."""
 
@@ -179,7 +289,12 @@ class Stage1ContractTests(unittest.TestCase):
             "cbar_robust",
             "cbar_reset_auto",
             "cbar_edit_range",
+            "cbar_center_zero",
+            "cbar_center_zero_btn",
+            "cbar_center_zero_one_sided_hint",
             "cbar_colormap",
+            "heat_zero_center_btn",
+            "heat_zero_center_tooltip",
             "cbar_dialog_title",
             "cbar_min",
             "cbar_max",
@@ -333,6 +448,45 @@ class Stage1ContractTests(unittest.TestCase):
             self.assertIsNotNone(reopened)
             self.assertEqual(len(app.retained.spectra), 1)
             self.assertFalse(project_io.is_workspace_dirty(app))
+
+    def test_color_center_zero_undo_project_roundtrip_and_dirty_fingerprint(self):
+        from ta_analyzer.ui_qt import project_io
+        from tests.test_app_decoupling import _FakeApp
+
+        app = _FakeApp()
+        self.assertTrue(app.ranges.color_center_zero)
+
+        # Scratch CSV browsing stays clean when toggling color_center_zero.
+        app.load_paths([SYNTHETIC_CSV])
+        self.assertFalse(project_io.is_workspace_dirty(app))
+        app.ranges.color_center_zero = False
+        self.assertFalse(project_io.is_workspace_dirty(app))
+
+        # Undo/redo snapshot preserves color_center_zero.
+        app._push_undo("Toggle Colorbar Center at 0")
+        app.ranges.color_center_zero = True
+        app.undo_workspace()
+        self.assertFalse(app.ranges.color_center_zero)
+        app.redo_workspace()
+        self.assertTrue(app.ranges.color_center_zero)
+
+        # Saved .tas project round-trip & dirty detection.
+        with tempfile.TemporaryDirectory() as tmp:
+            tas_false = os.path.join(tmp, "center_false.tas")
+            app.ranges.color_center_zero = False
+            app.save_project(tas_false)
+            self.assertFalse(project_io.is_workspace_dirty(app))
+
+            app.ranges.color_center_zero = True
+            self.assertTrue(project_io.is_workspace_dirty(app))
+
+            app2 = _FakeApp()
+            app2.open_project(tas_false, show_notes=False)
+            self.assertFalse(app2.ranges.color_center_zero)
+            self.assertFalse(project_io.is_workspace_dirty(app2))
+
+            app2.new_project(confirm=False)
+            self.assertTrue(app2.ranges.color_center_zero)
 
 
 class _OffscreenAppMixin:
@@ -1257,6 +1411,266 @@ class OffscreenStage1Topic4Tests(_OffscreenAppMixin, unittest.TestCase):
         zh_texts = [a.text() for a in menu_zh.actions() if a.text()]
         self.assertIn(ui_text("ZH", "cbar_sym_max"), zh_texts)
         self.assertIn(ui_text("ZH", "cbar_edit_range"), zh_texts)
+        self.assertIn(ui_text("ZH", "cbar_center_zero"), zh_texts)
+
+    def test_color_center_zero_dialog_panel_menu_undo_and_persistence(self):
+        from ta_analyzer.ui_qt import project_io
+        from ta_analyzer.ui_qt.dialogs.colorbar_range import ColorbarRangeDialog
+        from ta_analyzer.ui_qt.plotting import cell_lut_indices as qt_cell_lut_indices
+
+        # Default color_center_zero is True on startup and after new_project.
+        self.assertTrue(self.win.ranges.color_center_zero)
+        heat = self.win.heat_panel
+        zero_btn = self.win.findChild(QtWidgets.QAbstractButton, "heat_zero_center_btn")
+        self.assertIsNotNone(zero_btn)
+        self.assertTrue(zero_btn.isChecked())
+
+        # ColorbarRangeDialog inline button + non-blocking one-sided hint.
+        z_disp = heat.image_values()
+        dlg = ColorbarRangeDialog(self.win, z_disp, -20.0, 5.0, lang="EN", center_zero=True)
+        self.addCleanup(dlg.close)
+        self.assertTrue(dlg.is_center_zero())
+        self.assertFalse(dlg.center_zero_hint.text())
+
+        # One-sided range shows non-blocking hint while still accepting OK.
+        dlg.min_edit.setText("1.0")
+        dlg.max_edit.setText("5.0")
+        self.assertTrue(bool(dlg.center_zero_hint.text()))
+        dlg.center_zero_btn.click()
+        self.assertFalse(dlg.is_center_zero())
+        self.assertFalse(dlg.center_zero_hint.text())
+        dlg.center_zero_btn.click()
+        self.assertTrue(dlg.is_center_zero())
+        self.assertTrue(bool(dlg.center_zero_hint.text()))
+        dlg._accept()
+        self.assertEqual(dlg.result(), QtWidgets.QDialog.Accepted)
+        self.assertEqual(dlg.result_range(), (1.0, 5.0, False))
+        self.assertTrue(dlg.is_center_zero())
+
+        # Apply through _edit_color_range + undo (Ctrl+Z).
+        def _accept_uncheck(dlg_inst):
+            dlg_inst.min_edit.setText("-20.0")
+            dlg_inst.max_edit.setText("5.0")
+            if dlg_inst.center_zero_btn.isChecked():
+                dlg_inst.center_zero_btn.click()
+            dlg_inst._accept()
+            return QtWidgets.QDialog.Accepted
+
+        with mock.patch.object(ColorbarRangeDialog, "exec", new=_accept_uncheck):
+            res = self.win._edit_color_range()
+        self.assertEqual(res, (-20.0, 5.0))
+        self.assertFalse(self.win.ranges.color_center_zero)
+        self.assertFalse(zero_btn.isChecked())
+        self.win.undo_workspace()
+        self._pump()
+        self.assertTrue(self.win.ranges.color_center_zero)
+        self.assertTrue(zero_btn.isChecked())
+
+        # Scratch CSV session stays clean when toggling color_center_zero.
+        self.win.new_project(confirm=False)
+        self.assertTrue(self.win.ranges.color_center_zero)
+        asymm_csv = os.path.join(self._tmp_dir.name, "asymm.csv")
+        # 3 wavelengths x 3 times; center cell (wl=550, t=2.0) is 0.0 OD, min=-0.02 OD (-20 mOD), max=+0.005 OD (+5 mOD).
+        with open(asymm_csv, "w", encoding="utf-8") as handle:
+            handle.write("nan,1.0,2.0,3.0\n")
+            handle.write("500.0,-0.02,0.001,0.005\n")
+            handle.write("550.0,-0.01,0.0,0.002\n")
+            handle.write("600.0,-0.005,0.003,0.004\n")
+        self.win.load_paths([asymm_csv], show_errors=False)
+        self.win.view.heatmap_time_scale = "linear"
+        self.win.redraw_heatmap()
+        self.win.set_color_levels(-20.0, 5.0)
+        self._pump()
+
+        self.assertFalse(self.win.is_workspace_dirty())
+        # Verify actual rendered RGBA pixel at z == 0 (center cell) matches TwoSlope midpoint LUT color.
+        img_centered = heat.image_item.image.copy()
+        py, px = img_centered.shape[0] // 2, img_centered.shape[1] // 2
+        expected_mid_idx = int(qt_cell_lut_indices(np.array([0.0]), (-20.0, 5.0), vcenter=0.0)[0])
+        expected_lin_idx = int(qt_cell_lut_indices(np.array([0.0]), (-20.0, 5.0), vcenter=None)[0])
+        self.assertNotEqual(expected_mid_idx, expected_lin_idx)
+        np.testing.assert_array_equal(img_centered[py, px], heat.lut_array()[expected_mid_idx])
+        self.assertEqual(heat.colorbar_levels(), (-20.0, 5.0))
+
+        # Toggle via HeatPanel inline button -> updates pixels, colorbar menu action, keeps scratch clean.
+        zero_btn.click()
+        self._pump()
+        self.assertFalse(self.win.ranges.color_center_zero)
+        self.assertFalse(self.win.is_workspace_dirty())
+        img_linear = heat.image_item.image.copy()
+        np.testing.assert_array_equal(img_linear[py, px], heat.lut_array()[expected_lin_idx])
+        self.assertFalse(np.array_equal(img_centered[py, px], img_linear[py, px]))
+
+        menu = self.win._build_colorbar_menu()
+        act_center = menu.findChild(QtGui.QAction, "action_colorbar_center_zero")
+        self.assertIsNotNone(act_center)
+        self.assertFalse(act_center.isChecked())
+
+        # Toggle back ON and then OFF via right-click menu action; verify both directions!
+        act_center.trigger()
+        self._pump()
+        self.assertTrue(self.win.ranges.color_center_zero)
+        self.assertTrue(zero_btn.isChecked())
+
+        menu_on = self.win._build_colorbar_menu()
+        act_center_on = menu_on.findChild(QtGui.QAction, "action_colorbar_center_zero")
+        self.assertIsNotNone(act_center_on)
+        self.assertTrue(act_center_on.isChecked())
+        act_center_on.trigger()
+        self._pump()
+        self.assertFalse(self.win.ranges.color_center_zero)
+        self.assertFalse(zero_btn.isChecked())
+
+        # Re-enable and verify extreme asymmetric colorbar (-1, 10000) preserves full LUT & 0 at bar midpoint.
+        self.win.set_color_center_zero(True)
+        self.win.set_color_levels(-1.0, 10000.0)
+        self._pump()
+        bar_qimg = heat.colorbar.bar.pixmap().toImage().convertToFormat(
+            QtGui.QImage.Format.Format_RGBA8888)
+        self.assertEqual(bar_qimg.height(), 256)
+        lut = heat.lut_array()
+        c_low = bar_qimg.pixelColor(0, 0)
+        c_mid = bar_qimg.pixelColor(0, 128)
+        c_hi = bar_qimg.pixelColor(0, 255)
+        self.assertEqual((c_low.red(), c_low.green(), c_low.blue()),
+                         tuple(int(v) for v in lut[0, :3]))
+        self.assertEqual((c_mid.red(), c_mid.green(), c_mid.blue()),
+                         tuple(int(v) for v in lut[128, :3]))
+        self.assertEqual((c_hi.red(), c_hi.green(), c_hi.blue()),
+                         tuple(int(v) for v in lut[255, :3]))
+        self.assertEqual(tuple(float(v) for v in heat.colorbar.axis.range), (0.0, 1.0))
+
+        # Accepting dialog with ONLY zero-centering toggled preserves automatic (None, None) limits.
+        self.win.clear_color_range()
+        self.assertIsNone(self.win.ranges.vmin)
+        self.assertIsNone(self.win.ranges.vmax)
+
+        def _accept_toggle_only(dlg_inst):
+            dlg_inst.center_zero_btn.click()
+            dlg_inst._accept()
+            return QtWidgets.QDialog.Accepted
+
+        with mock.patch.object(ColorbarRangeDialog, "exec", new=_accept_toggle_only):
+            self.win._edit_color_range()
+        self.assertIsNone(self.win.ranges.vmin)
+        self.assertIsNone(self.win.ranges.vmax)
+        self.assertFalse(self.win.ranges.color_center_zero)
+        self.win.set_color_center_zero(True)
+
+        self.win.set_language("ZH")
+        self.assertEqual(zero_btn.text(), ui_text("ZH", "heat_zero_center_btn"))
+        self.win.set_language("EN")
+        self.assertEqual(zero_btn.text(), ui_text("EN", "heat_zero_center_btn"))
+
+        # Preserved when switching datasets.
+        self.win.set_color_center_zero(False)
+        self.win.load_paths([SYNTHETIC_CSV], show_errors=False)
+        self.assertFalse(self.win.ranges.color_center_zero)
+        self.win.set_current(0)
+        self.assertFalse(self.win.ranges.color_center_zero)
+
+        # Saved .tas project round-trip, dirty marking, and undo/redo.
+        tas_false = os.path.join(self._tmp_dir.name, "center_false.tas")
+        self.win.save_project(tas_false)
+        self.assertFalse(self.win.is_workspace_dirty())
+
+        # Toggling in a saved .tas project marks dirty ('*') and supports undo/redo.
+        self.win.set_color_center_zero(True)
+        self.assertTrue(self.win.is_workspace_dirty())
+        self.assertTrue(self.win.windowTitle().endswith(" *"))
+        self.win.undo_workspace()
+        self.assertFalse(self.win.ranges.color_center_zero)
+        self.assertFalse(self.win.is_workspace_dirty())
+        self.win.redo_workspace()
+        self.assertTrue(self.win.ranges.color_center_zero)
+        self.assertTrue(self.win.is_workspace_dirty())
+
+        tas_true = os.path.join(self._tmp_dir.name, "center_true.tas")
+        self.win.save_project(tas_true)
+
+        # Reopen False and True projects cleanly.
+        self.win.open_project(tas_false, show_notes=False)
+        self.assertFalse(self.win.ranges.color_center_zero)
+        self.assertFalse(zero_btn.isChecked())
+        self.win.open_project(tas_true, show_notes=False)
+        self.assertTrue(self.win.ranges.color_center_zero)
+        self.assertTrue(zero_btn.isChecked())
+
+        # new_project resets color_center_zero to True.
+        self.win.set_color_center_zero(False)
+        self.win.new_project(confirm=False)
+        self.assertTrue(self.win.ranges.color_center_zero)
+        self.assertTrue(zero_btn.isChecked())
+
+
+class ExportFigsTwoSlopeTests(unittest.TestCase):
+    """Matplotlib headless export TwoSlopeNorm and one-sided fallback tests."""
+
+    def test_export_render_heat_two_slope_and_one_sided_fallback(self):
+        try:
+            from matplotlib.colors import TwoSlopeNorm
+            from ta_analyzer.core.data import Dataset
+            from ta_analyzer.ui_qt.export_figs import ExportState, render_heat
+        except Exception as exc:
+            self.skipTest(f"Matplotlib export unavailable: {exc}")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asymm_csv = os.path.join(tmp, "exp_asymm.csv")
+            with open(asymm_csv, "w", encoding="utf-8") as handle:
+                handle.write("nan,1.0,2.0\n")
+                handle.write("500.0,-0.02,0.005\n")
+                handle.write("600.0,0.0,0.002\n")
+            ds_asymm = Dataset(asymm_csv)
+
+            st_centered = ExportState(
+                dataset=ds_asymm, wl_idx=0, t_idx=0,
+                vmin=-20.0, vmax=5.0, color_center_zero=True,
+            )
+            fig1 = render_heat(st_centered)
+            norm1 = fig1.axes[0].collections[0].norm
+            self.assertIsInstance(norm1, TwoSlopeNorm)
+            self.assertEqual(float(norm1.vmin), -20.0)
+            self.assertEqual(float(norm1.vcenter), 0.0)
+            self.assertEqual(float(norm1.vmax), 5.0)
+
+            st_linear = ExportState(
+                dataset=ds_asymm, wl_idx=0, t_idx=0,
+                vmin=-20.0, vmax=5.0, color_center_zero=False,
+            )
+            fig2 = render_heat(st_linear)
+            norm2 = fig2.axes[0].collections[0].norm
+            self.assertNotIsInstance(norm2, TwoSlopeNorm)
+
+            pos_csv = os.path.join(tmp, "exp_pos.csv")
+            with open(pos_csv, "w", encoding="utf-8") as handle:
+                handle.write("nan,1.0,2.0\n")
+                handle.write("500.0,0.001,0.005\n")
+                handle.write("600.0,0.002,0.010\n")
+            ds_pos = Dataset(pos_csv)
+            st_pos = ExportState(
+                dataset=ds_pos, wl_idx=0, t_idx=0,
+                vmin=None, vmax=None, color_center_zero=True,
+            )
+            fig3 = render_heat(st_pos)
+            norm3 = fig3.axes[0].collections[0].norm
+            self.assertNotIsInstance(norm3, TwoSlopeNorm)
+
+            # One-sided constant dataset (+0.25 mOD -> +0.00025 OD) matches Qt linear range (0.225, 0.275).
+            const_csv = os.path.join(tmp, "exp_const.csv")
+            with open(const_csv, "w", encoding="utf-8") as handle:
+                handle.write("nan,1.0,2.0\n")
+                handle.write("500.0,0.00025,0.00025\n")
+                handle.write("600.0,0.00025,0.00025\n")
+            ds_const = Dataset(const_csv)
+            st_const = ExportState(
+                dataset=ds_const, wl_idx=0, t_idx=0,
+                vmin=None, vmax=None, color_center_zero=True,
+            )
+            fig4 = render_heat(st_const)
+            norm4 = fig4.axes[0].collections[0].norm
+            self.assertNotIsInstance(norm4, TwoSlopeNorm)
+            self.assertAlmostEqual(float(norm4.vmin), 0.225, places=6)
+            self.assertAlmostEqual(float(norm4.vmax), 0.275, places=6)
 
 
 if __name__ == "__main__":

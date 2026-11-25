@@ -62,6 +62,7 @@ class RangeState:
 
     vmin: object = None                              # 热图色标下限（None = 自动）
     vmax: object = None                              # 热图色标上限（None = 自动）
+    color_center_zero: bool = True                   # 中间色固定在 0（TwoSlopeNorm）
     tr_xlim: object = None                           # 动力学 X 范围（ps）
     tr_ylim: object = None                           # 动力学 Y 范围（当前单位）
     bl_xlim: object = None                           # 光谱 X 范围（nm，v1 口径）

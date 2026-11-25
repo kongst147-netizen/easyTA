@@ -69,6 +69,8 @@ def workspace_snapshot(app, label=""):
         "ranges": {
             "vmin": app.ranges.vmin,
             "vmax": app.ranges.vmax,
+            "color_center_zero": bool(
+                getattr(app.ranges, "color_center_zero", True)),
             "tr_xlim": app.ranges.tr_xlim,
             "tr_ylim": app.ranges.tr_ylim,
             "bl_xlim": app.ranges.bl_xlim,
@@ -138,6 +140,8 @@ def restore_workspace(app, snapshot):
                      "lock_all_bl", "auto_x_tr", "auto_x_bl",
                      "lock_all_x_tr", "lock_all_x_bl"):
             setattr(app.ranges, name, bool(ranges.get(name, False)))
+        app.ranges.color_center_zero = bool(
+            ranges.get("color_center_zero", True))
         dataset = snapshot.get("current")
         if dataset is not None and any(
                 item is dataset for item in app.data.files):

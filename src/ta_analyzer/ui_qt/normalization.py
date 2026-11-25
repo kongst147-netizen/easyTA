@@ -3,6 +3,8 @@
 
 调用方保持坐标范围不变。比例按应用时的信号单位保存，显示时按 unit_scale 换算。
 """
+import math
+
 import numpy as np
 
 from ..core.kernel import sample_curve_at
@@ -119,3 +121,41 @@ def sample_factor(values, axis, coordinate):
         return None
     factor = 1.0 / value
     return factor if np.isfinite(factor) else None
+
+
+def resolve_color_levels(z, vmin=None, vmax=None, *, center_zero=False):
+    """Resolve effective ``((lo, hi), vcenter)`` identically for Qt & Matplotlib export.
+
+    For constant non-zero data (e.g. all +0.25), pads by 10% so the range stays
+    strictly on its own side of 0 rather than crossing 0 and falsely triggering
+    two-slope zero-centering. Constant 0.0 pads symmetrically to (-0.5, 0.5).
+    """
+    arr = np.asarray(z, dtype=float)
+    finite = arr[np.isfinite(arr)]
+    if finite.size:
+        auto_lo = float(np.min(finite))
+        auto_hi = float(np.max(finite))
+    else:
+        auto_lo, auto_hi = -1.0, 1.0
+    lo = auto_lo if vmin is None else float(vmin)
+    hi = auto_hi if vmax is None else float(vmax)
+    if not (math.isfinite(lo) and math.isfinite(hi)):
+        lo, hi = auto_lo, auto_hi
+    if lo > hi:
+        lo, hi = hi, lo
+    if lo == hi:
+        if lo == 0.0:
+            pad = 0.5
+        else:
+            pad = abs(lo) * 0.1
+            if not (lo - pad < lo < hi + pad):
+                pad = max(abs(lo) * 0.5, math.ulp(lo))
+        lo -= pad
+        hi += pad
+    vcenter = (
+        0.0
+        if (bool(center_zero) and math.isfinite(lo) and math.isfinite(hi)
+            and lo < 0.0 < hi)
+        else None
+    )
+    return (lo, hi), vcenter

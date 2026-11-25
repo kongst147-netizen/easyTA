@@ -38,6 +38,7 @@ import matplotlib
 matplotlib.use("Agg")      # 本模块只做离屏导出；Qt 进程里也固定 Agg
 from matplotlib import font_manager, rcParams
 from matplotlib.backends.backend_agg import FigureCanvasAgg
+from matplotlib.colors import TwoSlopeNorm
 from matplotlib.figure import Figure
 from matplotlib.legend_handler import HandlerBase
 from matplotlib.lines import Line2D
@@ -47,7 +48,7 @@ import numpy as np
 from numpy import ma
 
 from .i18n import L
-from .normalization import current_spectrum_key
+from .normalization import current_spectrum_key, resolve_color_levels
 from .state import CURRENT_CURVE_KEY
 from .theme import PALETTES
 
@@ -112,6 +113,7 @@ class ExportState:
     cmap_name: str = "RdBu_r"
     vmin: object = None                     # 色标下限（None=自动）
     vmax: object = None                     # 色标上限（None=自动）
+    color_center_zero: bool = True          # 中间色固定在 0（TwoSlopeNorm）
     plot_theme: str = "Original Modern"     # Settings -> Plot Style
     lang: str = "EN"                        # "EN" / "ZH"
     retained: list = field(default_factory=list)     # [(t, raw_y, label)]
@@ -169,6 +171,8 @@ class ExportState:
             cmap_name=getattr(view, "cmap_name", "RdBu_r"),
             vmin=getattr(ranges, "vmin", None),
             vmax=getattr(ranges, "vmax", None),
+            color_center_zero=bool(
+                getattr(ranges, "color_center_zero", True)),
             lang=getattr(state, "lang", "EN"),
             theme=getattr(state, "theme", "light"),
             retained=list(getattr(retained, "curves", []) or []),
@@ -728,13 +732,23 @@ def render_heat(state):
         z = ma.masked_invalid(ind_data.T * state.unit_scale)
         x2d = np.broadcast_to(wl[None, :], z.shape)
         y2d = ind_times.T
-        pm = ax.pcolormesh(x2d, y2d, z, cmap=cm, vmin=state.vmin,
-                           vmax=state.vmax, shading="auto")
     else:
         z = ma.masked_invalid(np.asarray(state.dataset.data, dtype=float).T
                               * state.unit_scale)
-        pm = ax.pcolormesh(wl, t, z, cmap=cm, vmin=state.vmin,
-                           vmax=state.vmax, shading="auto")
+    pm_kwargs = {"cmap": cm, "shading": "auto"}
+    (lo, hi), vcenter = resolve_color_levels(
+        z.data, state.vmin, state.vmax,
+        center_zero=bool(getattr(state, "color_center_zero", True)),
+    )
+    if vcenter is not None:
+        pm_kwargs["norm"] = TwoSlopeNorm(vmin=lo, vcenter=vcenter, vmax=hi)
+    else:
+        pm_kwargs["vmin"] = lo
+        pm_kwargs["vmax"] = hi
+    if use_individual:
+        pm = ax.pcolormesh(x2d, y2d, z, **pm_kwargs)
+    else:
+        pm = ax.pcolormesh(wl, t, z, **pm_kwargs)
     ax.set_xlabel("Energy (eV)" if str(state.wl_mode).lower() == "ev"
                   else "Wavelength (nm)")
     ax.set_ylabel(L[state.lang]["time"])

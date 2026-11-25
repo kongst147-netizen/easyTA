@@ -393,6 +393,8 @@ class QtApp(QtWidgets.QMainWindow):
             self._on_heat_double_click_reset)
         self.heat_panel.scale_changed.connect(self._on_heatmap_scale_action)
         self.heat_panel.color_range_requested.connect(self._edit_color_range)
+        self.heat_panel.color_center_zero_toggled.connect(
+            self.set_color_center_zero)
         self.heat_panel.context_menu_requested.connect(
             lambda pos: self._show_plot_context_menu("heatmap", pos))
         self.heat_panel.colorbar_context_menu_requested.connect(
@@ -1563,6 +1565,8 @@ class QtApp(QtWidgets.QMainWindow):
         """热图 + 两条曲线 + 工具条 + 状态栏（v1 redraw_all）。"""
         if self.data.dataset is None:
             self.heat_panel.set_placeholder()
+            self.heat_panel.set_color_center_zero(
+                bool(self.ranges.color_center_zero))
             self.tr_panel.set_placeholder()
             self.tr_panel.set_current_source(None)
             self.tr_panel.render_fit_overlays((), self.state, self._plot_spec())
@@ -2055,6 +2059,9 @@ class QtApp(QtWidgets.QMainWindow):
         for action, scale in zip(self._heatmap_scale_actions,
                                  ("log", "linear")):
             action.setChecked(self.view.heatmap_time_scale == scale)
+        if hasattr(self, "heat_panel"):
+            self.heat_panel.set_color_center_zero(
+                bool(self.ranges.color_center_zero))
 
     # ------------------------------------------------------------------ #
     # 范围 / 自动缩放 / 色标范围
@@ -2218,9 +2225,22 @@ class QtApp(QtWidgets.QMainWindow):
         self.ranges.vmin = None if vmin is None else float(vmin)
         self.ranges.vmax = None if vmax is None else float(vmax)
         if self.data.dataset is not None:
-            self.heat_panel.set_color_levels(self.ranges.vmin,
-                                             self.ranges.vmax)
+            self.heat_panel.set_color_levels(
+                self.ranges.vmin, self.ranges.vmax,
+                center_zero=bool(self.ranges.color_center_zero))
         self._update_window_title()
+
+    def set_color_center_zero(self, enabled=True):
+        """切换色标中间色是否固定在 0，并刷新热图与标题状态。"""
+        enabled = bool(enabled)
+        if enabled == bool(self.ranges.color_center_zero):
+            self.heat_panel.set_color_center_zero(enabled)
+            return enabled
+        self._push_undo("Toggle Colorbar Center at 0")
+        self.ranges.color_center_zero = enabled
+        self.heat_panel.set_color_center_zero(enabled)
+        self._update_window_title()
+        return enabled
 
     def clear_color_range(self):
         """清除手动色标范围，回到自动（vmin/vmax = None）。"""
@@ -2243,18 +2263,24 @@ class QtApp(QtWidgets.QMainWindow):
                          * self.view.unit_scale)
         dialog = ColorbarRangeDialog(
             self, z_display, lo, hi,
-            unit_scale=self.view.unit_scale, lang=self.lang)
+            unit_scale=self.view.unit_scale, lang=self.lang,
+            center_zero=bool(self.ranges.color_center_zero),
+            is_auto=(self.ranges.vmin is None and self.ranges.vmax is None))
         self._polish_dialog(dialog)
         if dialog.exec() != QtWidgets.QDialog.Accepted:
             return None
         new_lo, new_hi, is_auto = dialog.result_range()
         self._push_undo("Set Colorbar Range")
+        self.ranges.color_center_zero = bool(dialog.is_center_zero())
         if is_auto:
             self.clear_color_range()
             return None
         if new_lo is not None and new_hi is not None and new_lo < new_hi:
             self.set_color_levels(new_lo, new_hi)
             return (new_lo, new_hi)
+        self.heat_panel.set_color_center_zero(
+            bool(self.ranges.color_center_zero))
+        self._update_window_title()
         return None
 
     def set_colorbar_symmetric(self):
@@ -2333,6 +2359,12 @@ class QtApp(QtWidgets.QMainWindow):
         menu.addSeparator()
         act_edit = menu.addAction(
             ui_text(self.lang, "cbar_edit_range"), self._edit_color_range)
+        act_center = menu.addAction(ui_text(self.lang, "cbar_center_zero"))
+        act_center.setObjectName("action_colorbar_center_zero")
+        act_center.setCheckable(True)
+        act_center.setChecked(bool(self.ranges.color_center_zero))
+        act_center.triggered.connect(
+            lambda checked: self.set_color_center_zero(bool(checked)))
         menu.addSeparator()
         cmap_menu = menu.addMenu(ui_text(self.lang, "cbar_colormap"))
         cmap_menu.setObjectName("colorbar_cmap_menu")

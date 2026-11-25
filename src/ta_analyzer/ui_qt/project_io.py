@@ -209,6 +209,8 @@ def workspace_dirty_fingerprint(app):
         "ranges": {
             "vmin": _norm_state_float(getattr(ranges, "vmin", None)),
             "vmax": _norm_state_float(getattr(ranges, "vmax", None)),
+            "color_center_zero": bool(
+                getattr(ranges, "color_center_zero", True)),
             "tr_xlim": _norm_state_pair(getattr(ranges, "tr_xlim", None)),
             "tr_ylim": None if auto_tr else _norm_state_pair(getattr(ranges, "tr_ylim", None)),
             "bl_xlim": _norm_state_pair(getattr(ranges, "bl_xlim", None)),
@@ -399,6 +401,8 @@ def project_payload(app, target_path=None):
             "heatmap_time_scale": app.view.heatmap_time_scale,
             "vmin": app.ranges.vmin,
             "vmax": app.ranges.vmax,
+            "color_center_zero": bool(
+                getattr(app.ranges, "color_center_zero", True)),
             "tr_xlim": as_range(app.ranges.tr_xlim),
             "tr_ylim": as_range(app.ranges.tr_ylim),
             "bl_xlim": as_range(app.ranges.bl_xlim),
@@ -482,6 +486,8 @@ def restore_project_views(app, settings):
 
     app.ranges.vmin = settings.get("vmin")
     app.ranges.vmax = settings.get("vmax")
+    app.ranges.color_center_zero = bool(
+        settings.get("color_center_zero", True))
     for name in ("vmin", "vmax"):
         value = getattr(app.ranges, name)
         if value is not None:
@@ -560,6 +566,7 @@ def new_project(app, confirm=True):
     app.view.show_crosshair = False
     app.ranges.vmin = None
     app.ranges.vmax = None
+    app.ranges.color_center_zero = True
     app.ranges.tr_xlim = None
     app.ranges.tr_ylim = None
     app.ranges.bl_xlim = None

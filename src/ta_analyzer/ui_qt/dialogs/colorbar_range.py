@@ -5,6 +5,7 @@ import math
 import numpy as np
 from PySide6 import QtCore, QtGui, QtWidgets
 
+from ..normalization import resolve_color_levels
 from ..plotting import robust_range, signal_label
 from ..strings import ui_text
 
@@ -26,14 +27,16 @@ class ColorbarRangeDialog(QtWidgets.QDialog):
     OBJECT_NAME = "colorbar_range_dialog"
 
     def __init__(self, parent, z_display, vmin, vmax, *,
-                 unit_scale=1000.0, lang="EN"):
+                 unit_scale=1000.0, lang="EN", center_zero=True,
+                 is_auto=False):
         super().__init__(parent)
         self.setObjectName(self.OBJECT_NAME)
         self.setModal(True)
         self._lang = str(lang or "EN")
         self._unit_scale = float(unit_scale)
         self._z = np.asarray(z_display, dtype=float)
-        self._auto_mode = False
+        self._auto_mode = bool(is_auto)
+        self._auto_explicit = False
         self._result = None
 
         self.setWindowTitle(ui_text(self._lang, "cbar_dialog_title"))
@@ -105,6 +108,23 @@ class ColorbarRangeDialog(QtWidgets.QDialog):
             chips.addWidget(btn)
         root.addLayout(chips)
 
+        self.center_zero_btn = QtWidgets.QPushButton(
+            ui_text(self._lang, "cbar_center_zero_btn"), self)
+        self.center_zero_btn.setObjectName("colorbar_center_zero_btn")
+        self.center_zero_btn.setCheckable(True)
+        self.center_zero_btn.setChecked(bool(center_zero))
+        self.center_zero_btn.setAutoDefault(False)
+        self.center_zero_btn.setCursor(QtCore.Qt.PointingHandCursor)
+        self.center_zero_btn.toggled.connect(self._on_center_zero_toggled)
+        root.addWidget(self.center_zero_btn)
+
+        self.center_zero_hint = QtWidgets.QLabel("", self)
+        self.center_zero_hint.setObjectName("colorbar_center_zero_hint")
+        self.center_zero_hint.setWordWrap(True)
+        self.center_zero_hint.setStyleSheet("color: #64748B; font-size: 9pt;")
+        self.center_zero_hint.setVisible(False)
+        root.addWidget(self.center_zero_hint)
+
         self.error_label = QtWidgets.QLabel("", self)
         self.error_label.setObjectName("colorbar_range_error")
         self.error_label.setWordWrap(True)
@@ -124,15 +144,38 @@ class ColorbarRangeDialog(QtWidgets.QDialog):
 
         self.min_edit.textEdited.connect(self._on_manual_edit)
         self.max_edit.textEdited.connect(self._on_manual_edit)
+        self.min_edit.textChanged.connect(self._update_center_zero_hint)
+        self.max_edit.textChanged.connect(self._update_center_zero_hint)
         self.min_edit.returnPressed.connect(self._accept)
         self.max_edit.returnPressed.connect(self._accept)
 
+        self._initial_texts = (self.min_edit.text(), self.max_edit.text())
+        self._update_center_zero_hint()
         self.setMinimumWidth(360)
         self.adjustSize()
 
     def _on_manual_edit(self, _text=""):
         self._auto_mode = False
+        self._auto_explicit = False
         self.error_label.setText("")
+        self._update_center_zero_hint()
+
+    def _on_center_zero_toggled(self, _checked=False):
+        self._update_center_zero_hint()
+
+    def _update_center_zero_hint(self, _text=""):
+        if not self.center_zero_btn.isChecked():
+            self.center_zero_hint.setText("")
+            self.center_zero_hint.setVisible(False)
+            return
+        parsed = self._parse_fields()
+        if parsed is not None and not (parsed[0] < 0.0 < parsed[1]):
+            self.center_zero_hint.setText(
+                ui_text(self._lang, "cbar_center_zero_one_sided_hint"))
+            self.center_zero_hint.setVisible(True)
+        else:
+            self.center_zero_hint.setText("")
+            self.center_zero_hint.setVisible(False)
 
     def _parse_fields(self):
         try:
@@ -172,17 +215,9 @@ class ColorbarRangeDialog(QtWidgets.QDialog):
         self.max_edit.setText(_fmt_bound(hi))
 
     def _fill_auto(self):
-        finite = self._finite_data()
-        if finite.size:
-            lo = float(np.min(finite))
-            hi = float(np.max(finite))
-            if lo == hi:
-                pad = max(abs(lo) * 0.05, 0.5)
-                lo -= pad
-                hi += pad
-        else:
-            lo, hi = -1.0, 1.0
+        (lo, hi), _vc = resolve_color_levels(self._z)
         self._auto_mode = True
+        self._auto_explicit = True
         self.error_label.setText("")
         self.min_edit.setText(_fmt_bound(lo))
         self.max_edit.setText(_fmt_bound(hi))
@@ -196,7 +231,12 @@ class ColorbarRangeDialog(QtWidgets.QDialog):
         if lo >= hi:
             self.error_label.setText(ui_text(self._lang, "cbar_invalid_order"))
             return
-        self._result = (float(lo), float(hi), bool(self._auto_mode))
+        auto_mode = bool(self._auto_mode)
+        if auto_mode and not self._auto_explicit:
+            if (self.min_edit.text(), self.max_edit.text()) != self._initial_texts:
+                auto_mode = False
+        self._auto_mode = auto_mode
+        self._result = (float(lo), float(hi), auto_mode)
         self.accept()
 
     def values(self):
@@ -206,6 +246,9 @@ class ColorbarRangeDialog(QtWidgets.QDialog):
 
     def is_auto(self):
         return bool(self._result[2]) if self._result is not None else bool(self._auto_mode)
+
+    def is_center_zero(self):
+        return bool(self.center_zero_btn.isChecked())
 
     def result_range(self):
         if self._result is not None:

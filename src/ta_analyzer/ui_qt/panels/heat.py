@@ -21,13 +21,15 @@ import pyqtgraph as pg
 
 from .. import icons
 from ..i18n import t
+from ..normalization import resolve_color_levels
 from ..plotting import (WavelengthAxisItem, apply_plot_style,
                         apply_wl_axis_mode, axis_band_at, cell_lut_indices,
                         clip_span, colorize_cells, data_to_plot_y, heat_edges,
                         heat_values, invalidate_scene_rects, log_tick_pairs,
                         make_color_map, make_lut, pixel_cell_maps,
                         plot_to_data_y, safe_axis_limits, set_axis_label,
-                        signal_label, transform_heat_y, ui_axis_label_font,
+                        signal_label, transform_heat_y,
+                        two_slope_colorbar_ticks, ui_axis_label_font,
                         ui_tick_font, wheel_zoom_axes, wl_axis_label,
                         zoom_interval)
 from ..strings import ui_text
@@ -39,7 +41,7 @@ DRAG_DEBOUNCE = 0.02             # v1 DRAG_DEBOUNCE
 
 
 class HeatColorBarItem(pg.ColorBarItem):
-    """色标：不带 pyqtgraph 自带右键菜单。
+    """色标：不带 pyqtgraph 自带右键菜单，支持两段零点居中色标轴。
 
     双击编辑上下限由 HeatPanel._on_axis_double_click 命中场景矩形后发
     color_range_requested（v3.3.4：ColorBarItem 是 PlotItem/GraphicsWidget，
@@ -47,6 +49,35 @@ class HeatColorBarItem(pg.ColorBarItem):
     """
 
     color_range_requested = QtCore.Signal()
+
+    def __init__(self, *args, **kwargs):
+        self._vcenter = None
+        super().__init__(*args, **kwargs)
+
+    def set_two_slope_center(self, vcenter):
+        self._vcenter = None if vcenter is None else float(vcenter)
+        self._sync_axis_scale()
+
+    def _sync_axis_scale(self):
+        lo, hi = float(self.values[0]), float(self.values[1])
+        vc = self._vcenter
+        if (vc is not None and np.isfinite(lo) and np.isfinite(hi)
+                and np.isfinite(vc) and lo < vc < hi):
+            ticks = two_slope_colorbar_ticks(lo, hi, vc)
+            self.axis.setRange(0.0, 1.0)
+            self.axis.setTicks(ticks)
+        else:
+            self.axis.setTicks(None)
+            self.axis.setRange(lo, hi)
+
+    def setLevels(self, values=None, low=None, high=None, update_items=True):
+        super().setLevels(values=values, low=low, high=high,
+                          update_items=update_items)
+        self._sync_axis_scale()
+
+    def _update_items(self, update_cmap=False):
+        super()._update_items(update_cmap=update_cmap)
+        self._sync_axis_scale()
 
 
 class HeatPanel(QtWidgets.QFrame):
@@ -64,6 +95,7 @@ class HeatPanel(QtWidgets.QFrame):
     interaction_finished = QtCore.Signal()           # 点选/拖拽结束（app 补全量重绘）
     scale_changed = QtCore.Signal(str)                # "linear" / "log"
     color_range_requested = QtCore.Signal()
+    color_center_zero_toggled = QtCore.Signal(bool)
     context_menu_requested = QtCore.Signal(object)   # global QPoint（B6 gap-ui）
     colorbar_context_menu_requested = QtCore.Signal(object)  # global QPoint on colorbar
     axis_range_requested = QtCore.Signal(str)        # "x" / "y"（B6 gap-ui）
@@ -85,6 +117,7 @@ class HeatPanel(QtWidgets.QFrame):
         self._zoom_limits = None
         self._image_rect = None
         self._levels = (-1.0, 1.0)
+        self._color_center_zero = True
         self._lut = make_lut("RdBu_r")
         self._cmap_name = None
         self._color_map = None
@@ -224,6 +257,17 @@ class HeatPanel(QtWidgets.QFrame):
             self._navigation_buttons[mode] = button
         self._refresh_navigation_icons()
 
+        self.zero_center_btn = QtWidgets.QPushButton(self._navigation_bar)
+        self.zero_center_btn.setObjectName("heat_zero_center_btn")
+        self.zero_center_btn.setCheckable(True)
+        self.zero_center_btn.setChecked(self._color_center_zero)
+        self.zero_center_btn.setProperty("role", "range")
+        self.zero_center_btn.setFixedHeight(26)
+        self.zero_center_btn.setCursor(QtCore.Qt.PointingHandCursor)
+        self.zero_center_btn.clicked.connect(
+            lambda checked: self.color_center_zero_toggled.emit(bool(checked)))
+        layout.addWidget(self.zero_center_btn)
+
         self.scale_combo = QtWidgets.QComboBox(self._navigation_bar)
         self.scale_combo.setObjectName("heat_scale_combo")
         self.scale_combo.addItem("Lin", "linear")
@@ -250,6 +294,11 @@ class HeatPanel(QtWidgets.QFrame):
             tooltip = ui_text(lang, "heat_%s_tooltip" % mode)
             button.setToolTip(tooltip)
             button.setAccessibleName(tooltip)
+        zero_text = ui_text(lang, "heat_zero_center_btn")
+        zero_tip = ui_text(lang, "heat_zero_center_tooltip")
+        self.zero_center_btn.setText(zero_text)
+        self.zero_center_btn.setToolTip(zero_tip)
+        self.zero_center_btn.setAccessibleName(zero_tip)
         scale_label = ui_text(lang, "heat_scale_tooltip")
         self.scale_combo.setToolTip(scale_label)
         self.scale_combo.setAccessibleName(scale_label)
@@ -300,6 +349,30 @@ class HeatPanel(QtWidgets.QFrame):
         except Exception:           # noqa: BLE001 - LabelItem 实现差异
             pass
 
+    def _effective_vcenter(self):
+        """Return 0.0 when zero-centering is active and levels cross 0, else None."""
+        if not self._color_center_zero:
+            return None
+        lo, hi = float(self._levels[0]), float(self._levels[1])
+        if np.isfinite(lo) and np.isfinite(hi) and lo < 0.0 < hi:
+            return 0.0
+        return None
+
+    def _sync_zero_center_btn(self):
+        btn = getattr(self, "zero_center_btn", None)
+        if btn is not None:
+            blocker = QtCore.QSignalBlocker(btn)
+            btn.setChecked(bool(self._color_center_zero))
+            del blocker
+
+    def _sync_colorbar_colormap(self):
+        # Always render the full unwarped 256-entry LUT on the bar; when
+        # two-slope zero-centering is active, HeatColorBarItem positions the
+        # axis ticks via the exact same two-slope transform as cell_lut_indices.
+        self._color_map = make_color_map(self._lut)
+        self.colorbar.setColorMap(self._color_map)
+        self.colorbar.set_two_slope_center(self._effective_vcenter())
+
     # ------------------------------------------------------------------ #
     # 全量渲染
     # ------------------------------------------------------------------ #
@@ -308,6 +381,10 @@ class HeatPanel(QtWidgets.QFrame):
         self._state = state
         self._spec = colors
         self._lang = state.lang
+        old_vcenter = self._effective_vcenter()
+        self._color_center_zero = bool(
+            getattr(state.ranges, "color_center_zero", True))
+        self._sync_zero_center_btn()
         if dataset is None:
             self.set_placeholder()
             return
@@ -325,15 +402,19 @@ class HeatPanel(QtWidgets.QFrame):
         self._use_individual = bool(use_individual)
         self._log = log
         self.scale_combo.setCurrentIndex(self.scale_combo.findData("log" if log else "linear"))
-        # ColorMap 构造（256×QColor）约 30 ms，只在色图真正变化时重建
-        if self._cmap_name != state.view.cmap_name or self._color_map is None:
+        cmap_changed = (self._cmap_name != state.view.cmap_name)
+        if cmap_changed:
             self._lut = make_lut(state.view.cmap_name)
-            self._color_map = make_color_map(self._lut)
-            self.colorbar.setColorMap(self._color_map)
             self._cmap_name = state.view.cmap_name
 
+        old_levels = self._levels
         self._levels = self._resolve_levels(self._z, state)
+        new_vcenter = self._effective_vcenter()
         self.colorbar.setLevels(self._levels)
+        if cmap_changed or self._color_map is None:
+            self._sync_colorbar_colormap()
+        elif self._levels != old_levels or new_vcenter != old_vcenter:
+            self.colorbar.set_two_slope_center(new_vcenter)
 
         self._x_edges, y_edges_data = heat_edges(self._x, y_axis, use_individual)
         self._y_edges_plot = transform_heat_y(
@@ -361,24 +442,11 @@ class HeatPanel(QtWidgets.QFrame):
         self._place_readout()
 
     def _resolve_levels(self, z, state):
-        """色标范围：vmin/vmax 优先；否则 = 有限值 min/max（同 v1 clim 自动范围）。"""
-        finite = z[np.isfinite(z)]
-        if finite.size:
-            auto_lo = float(np.min(finite))
-            auto_hi = float(np.max(finite))
-        else:
-            auto_lo, auto_hi = -1.0, 1.0
-        lo = auto_lo if state.ranges.vmin is None else float(state.ranges.vmin)
-        hi = auto_hi if state.ranges.vmax is None else float(state.ranges.vmax)
-        if not (np.isfinite(lo) and np.isfinite(hi)):
-            lo, hi = auto_lo, auto_hi
-        if lo > hi:
-            lo, hi = hi, lo
-        if lo == hi:
-            pad = max(abs(lo) * 0.05, 0.5)
-            lo -= pad
-            hi += pad
-        return (lo, hi)
+        """色标范围：vmin/vmax 优先；否则 = 有限值 min/max（与 export_figs 共享口径）。"""
+        levels, _vc = resolve_color_levels(
+            z, state.ranges.vmin, state.ranges.vmax,
+            center_zero=self._color_center_zero)
+        return levels
 
     def _visible_spans(self):
         """当前视图可见范围 ∩ 数据边界（绘图坐标；log 模式为 log10 值）。
@@ -516,7 +584,8 @@ class HeatPanel(QtWidgets.QFrame):
             self._pixel_size_cache = size
             self._span_cache = spans
             self._update_image_rect(spans)
-        cell_indices = cell_lut_indices(self._z, self._levels)
+        cell_indices = cell_lut_indices(
+            self._z, self._levels, vcenter=self._effective_vcenter())
         rgba = colorize_cells(cell_indices, self._row_map, self._col_map,
                               self._lut)
         self.image_item.setImage(rgba, autoLevels=False)
@@ -581,34 +650,46 @@ class HeatPanel(QtWidgets.QFrame):
     # ------------------------------------------------------------------ #
     # 色标范围 / 色图（app 调用）
     # ------------------------------------------------------------------ #
-    def set_color_levels(self, vmin, vmax):
+    def set_color_levels(self, vmin, vmax, center_zero=None):
         """设置色标上下限并重上色（None 表示该项自动）。"""
+        if center_zero is not None:
+            self._color_center_zero = bool(center_zero)
+            self._sync_zero_center_btn()
         self._levels = self._resolve_levels_from(vmin, vmax)
         self.colorbar.setLevels(self._levels)
+        if self._color_map is None:
+            self._sync_colorbar_colormap()
+        else:
+            self.colorbar.set_two_slope_center(self._effective_vcenter())
+        self._rebuild_pixels()
+
+    def set_color_center_zero(self, enabled):
+        """设置是否将中间色固定在 0，并刷新色标与图像。"""
+        enabled = bool(enabled)
+        changed = (enabled != self._color_center_zero)
+        self._color_center_zero = enabled
+        self._sync_zero_center_btn()
+        if not changed and self._color_map is not None:
+            return
+        self.colorbar.setLevels(self._levels)
+        if self._color_map is None:
+            self._sync_colorbar_colormap()
+        else:
+            self.colorbar.set_two_slope_center(self._effective_vcenter())
         self._rebuild_pixels()
 
     def _resolve_levels_from(self, vmin, vmax):
         if self._z is None:
             return (-1.0, 1.0)
-        finite = self._z[np.isfinite(self._z)]
-        auto_lo = float(np.min(finite)) if finite.size else -1.0
-        auto_hi = float(np.max(finite)) if finite.size else 1.0
-        lo = auto_lo if vmin is None else float(vmin)
-        hi = auto_hi if vmax is None else float(vmax)
-        if lo > hi:
-            lo, hi = hi, lo
-        if lo == hi:
-            pad = max(abs(lo) * 0.05, 0.5)
-            lo -= pad
-            hi += pad
-        return (lo, hi)
+        levels, _vc = resolve_color_levels(
+            self._z, vmin, vmax, center_zero=self._color_center_zero)
+        return levels
 
     def set_cmap(self, cmap_name):
         """切换色图：重建 LUT + 色标 + 图像。"""
         self._lut = make_lut(cmap_name)
-        self._color_map = make_color_map(self._lut)
         self._cmap_name = cmap_name
-        self.colorbar.setColorMap(self._color_map)
+        self._sync_colorbar_colormap()
         self._rebuild_pixels()
 
     # ------------------------------------------------------------------ #

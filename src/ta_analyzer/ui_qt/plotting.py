@@ -333,15 +333,27 @@ def transform_time_axes(times, time_scale):
 # --------------------------------------------------------------------------- #
 # 栅格化：非均匀网格 + NaN → 像素 RGBA（pcolormesh 语义，Agg 同款路径）
 # --------------------------------------------------------------------------- #
-def cell_lut_indices(z, levels, n_lut=LUT_SIZE):
+def cell_lut_indices(z, levels, n_lut=LUT_SIZE, vcenter=None):
     """把 Z 映射到 LUT 下标；非有限值记为 -1（显示时透明，同 v1 masked_invalid）。"""
     z = np.asarray(z, dtype=float)
     lo, hi = float(levels[0]), float(levels[1])
+    indices = np.full(z.shape, -1, dtype=np.int32)
+    finite = np.isfinite(z)
+    if vcenter is not None:
+        vc = float(vcenter)
+        if (math.isfinite(lo) and math.isfinite(hi) and math.isfinite(vc)
+                and lo < vc < hi):
+            zf = z[finite]
+            # Exact match to matplotlib.colors.TwoSlopeNorm.__call__ (np.interp)
+            # and Colormap.__call__ bin quantization (floor(u * n_lut)).
+            u = np.interp(zf, (lo, vc, hi), (0.0, 0.5, 1.0))
+            indices[finite] = np.clip(
+                np.floor(u * n_lut), 0, n_lut - 1
+            ).astype(np.int32)
+            return indices
     rng = hi - lo
     if not math.isfinite(rng) or rng == 0:
         rng = 1.0
-    indices = np.full(z.shape, -1, dtype=np.int32)
-    finite = np.isfinite(z)
     with np.errstate(invalid="ignore", over="ignore"):
         scaled = (z[finite] - lo) * ((n_lut - 1) / rng)
     indices[finite] = np.clip(np.rint(scaled), 0, n_lut - 1).astype(np.int32)
@@ -506,9 +518,9 @@ def colorize_cells(cell_indices, row_map, col_map, lut):
 
 
 def rasterize_heat(z, x_edges, y_edges, levels, lut, px_w, px_h,
-                   x_span=None, y_span=None):
+                   x_span=None, y_span=None, vcenter=None):
     """一步到位：Z → 像素 RGBA（供 HeatPanel 首次渲染/改尺寸时使用）。"""
-    cell_indices = cell_lut_indices(z, levels)
+    cell_indices = cell_lut_indices(z, levels, vcenter=vcenter)
     col_map, row_map = pixel_cell_maps(x_edges, y_edges, px_w, px_h,
                                        x_span=x_span, y_span=y_span)
     return colorize_cells(cell_indices, row_map, col_map, lut), col_map, row_map
@@ -553,9 +565,113 @@ def make_lut(cmap_name):
     return np.ascontiguousarray(rgba)
 
 
-def make_color_map(lut):
+def _nice_step(span, target_steps=3):
+    """Return a clean 1-2-5 tick spacing for a positive interval."""
+    span = float(span)
+    if not math.isfinite(span) or span <= 0.0:
+        return 1.0
+    raw = span / max(1.0, float(target_steps))
+    exp = math.floor(math.log10(raw))
+    base = 10.0 ** exp
+    frac = raw / base
+    for mult in (1.0, 2.0, 2.5, 5.0, 10.0):
+        if frac <= mult + 1e-12:
+            return mult * base
+    return 10.0 * base
+
+
+def _fmt_colorbar_tick(value, step=None):
+    val = float(value)
+    tol = 0.0 if step is None else abs(float(step)) * 1e-9
+    if val == 0.0 or (tol > 0.0 and abs(val) <= tol):
+        return "0"
+    return "%.6g" % val
+
+
+def two_slope_colorbar_ticks(lo, hi, vcenter=0.0):
+    """Build PyQtGraph ``AxisItem.setTicks`` pairs for a [0, 1] two-slope bar.
+
+    Maps ``[lo, vcenter]`` linearly onto ``[0.0, 0.5]`` and ``[vcenter, hi]``
+    linearly onto ``[0.5, 1.0]`` so the full unwarped LUT stays visible even
+    under extreme asymmetry (e.g. ``(-1, 10000)``), with ``vcenter`` pinned
+    at ``0.5``.
+    """
+    lo = float(lo)
+    hi = float(hi)
+    vc = 0.0 if vcenter is None else float(vcenter)
+    if not (math.isfinite(lo) and math.isfinite(hi) and math.isfinite(vc)
+            and lo < vc < hi):
+        return None
+    min_gap = 0.08
+    neg_span = vc - lo
+    pos_span = hi - vc
+    neg_step = _nice_step(neg_span, target_steps=2.5)
+    pos_step = _nice_step(pos_span, target_steps=2.5)
+
+    major = []
+    # Negative half [lo, vc) -> [0.0, 0.5)
+    k_start = math.ceil((lo - vc) / neg_step - 1e-9)
+    neg_vals = []
+    for k in range(int(k_start), 0):
+        val = vc + k * neg_step
+        if val < lo - 1e-9 * neg_span or val >= vc:
+            continue
+        u = 0.5 * (val - lo) / neg_span
+        if 0.5 - u >= min_gap:
+            neg_vals.append((u, val))
+    if not neg_vals or neg_vals[0][0] > min_gap:
+        neg_vals.insert(0, (0.0, lo))
+    for u, val in neg_vals:
+        major.append((float(u), _fmt_colorbar_tick(val, neg_step)))
+
+    # Center strictly at 0.5
+    major.append((0.5, _fmt_colorbar_tick(vc)))
+
+    # Positive half (vc, hi] -> (0.5, 1.0]
+    k_end = math.floor((hi - vc) / pos_step + 1e-9)
+    pos_vals = []
+    for k in range(1, int(k_end) + 1):
+        val = vc + k * pos_step
+        if val <= vc or val > hi + 1e-9 * pos_span:
+            continue
+        u = 0.5 + 0.5 * (val - vc) / pos_span
+        if u - 0.5 >= min_gap:
+            pos_vals.append((u, val))
+    if not pos_vals or 1.0 - pos_vals[-1][0] > min_gap:
+        pos_vals.append((1.0, hi))
+    for u, val in pos_vals:
+        major.append((float(u), _fmt_colorbar_tick(val, pos_step)))
+
+    return [major, []]
+
+
+def two_slope_lut_positions(n_lut, levels, vcenter=0.0):
+    """Return normalized [0, 1] stop positions pinning LUT midpoint to vcenter."""
+    n = max(2, int(n_lut))
+    lo, hi = float(levels[0]), float(levels[1])
+    vc = 0.0 if vcenter is None else float(vcenter)
+    if not (math.isfinite(lo) and math.isfinite(hi) and math.isfinite(vc)
+            and lo < vc < hi):
+        return np.linspace(0.0, 1.0, n)
+    p0 = float(np.clip((vc - lo) / (hi - lo), 1e-5, 1.0 - 1e-5))
+    t = np.linspace(0.0, 1.0, n)
+    pos = np.where(
+        t <= 0.5,
+        (t / 0.5) * p0,
+        p0 + ((t - 0.5) / 0.5) * (1.0 - p0),
+    )
+    pos[0] = 0.0
+    pos[-1] = 1.0
+    return np.maximum.accumulate(np.clip(pos, 0.0, 1.0))
+
+
+def make_color_map(lut, levels=None, vcenter=None):
     """numpy LUT → pyqtgraph ColorMap（ColorBarItem/CustomColorMap 用）。"""
-    return pg.ColorMap(np.linspace(0.0, 1.0, len(lut)), np.asarray(lut, dtype=np.uint8))
+    if levels is not None and vcenter is not None:
+        pos = two_slope_lut_positions(len(lut), levels, vcenter=vcenter)
+    else:
+        pos = np.linspace(0.0, 1.0, len(lut))
+    return pg.ColorMap(pos, np.asarray(lut, dtype=np.uint8))
 
 
 def retained_color(index):
