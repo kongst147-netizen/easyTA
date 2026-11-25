@@ -12,19 +12,19 @@
 
 ## 目录与总览矩阵
 
-| 需求编号 | 专题名称 | 核心涉及模块 | 性质 | 推荐阶段 |
-| --- | --- | --- | --- | --- |
-| **1** | 框选自动回弹、一键重置缩放与光标锚定滚轮缩放 | `panels/heat.py`、`panels/profile.py`、`app.py` | 交互体验 | 阶段一 |
-| **2** | 方向键逐帧扫谱、未保存防丢、`.tas` 拖放、最近文件与热键梳理 | `app.py`、`panels/*`、`io/prefs.py`、`strings.py` | 交互与防呆 | 阶段一 |
-| **3** | 图上拖拽阴影带实时预览区间平均与一键保留 | `panels/profile.py`、`core/averages.py`、`app.py` | 图上直观操作 | 阶段二 |
-| **4** | 色标单弹窗合并与右键快捷控制（`±Max` 对称 / `2%–98%` 抗噪） | `panels/heat.py`、`plotting.py`、`app.py` | 图上直观操作 | 阶段一 |
-| **5** | 修复“屏幕叠加 vs 导出图片”不一致、完善偏好记忆与双语收口 | `export_figs.py`、`io/prefs.py`、`strings.py`、`dialogs/*` | 一致性与本地化 | 阶段一 |
-| **6A** | 稳健负延迟背景扣除（按时间窗 + 中位数 / $3\sigma$ 抗毛刺 + 残差预览） | `core/ops/background.py`、`core/kernel.py`、`dialogs/background.py` | Pipeline 算子增强 | 阶段二 |
-| **6B** | 热图与动力学图同步的 **分段线性–对数轴（Lin-Log）** 及轴上交互标记 | `plotting.py`、`state.py`、`panels/heat.py`、`panels/kinetics.py`、`export_figs.py` | 核心视图升级 | 阶段二 |
-| **7** | 分析内核全面进阶（平均寿命、批量拟合表、SVD 判阶、串联 EADS、峰位移追踪） | `core/kinetics.py`、`core/global_kinetics.py`、`core/peak_tracking.py`（新）、`dialogs/*` | 分析内核进阶 | 阶段三 |
-| **8** | 大矩阵加载提速与源文件哈希缓存 | `core/data.py`、`io/sources.py` | 底层性能 | 阶段一 |
-| **9** | `.tas` 全局拟合存储瘦身（Schema v2 无损重建与共享输入去重） | `app.py` / `project_io.py`、`core/global_kinetics.py` | 存储性能 | 阶段三 |
-| **10** | `app.py` 模块化拆分（7,260+ 行解耦为单一职责子模块） | `ui_qt/app.py` 及新增 `ui_qt/*` 控制器模块 | 工程架构 | 穿插先导 + 收口 |
+| 需求编号 | 专题名称 | 核心涉及模块 | 性质 | 推荐阶段 | 状态 |
+| --- | --- | --- | --- | --- | --- |
+| **1** | 框选自动回弹、一键重置缩放与光标锚定滚轮缩放 | `panels/heat.py`、`panels/profile.py`、`app.py` | 交互体验 | 阶段一 | ⬜ 待开始 |
+| **2** | 方向键逐帧扫谱、未保存防丢、`.tas` 拖放、最近文件与热键梳理 | `app.py`、`panels/*`、`io/prefs.py`、`strings.py` | 交互与防呆 | 阶段一 | ⬜ 待开始 |
+| **3** | 图上拖拽阴影带实时预览区间平均与一键保留 | `panels/profile.py`、`core/averages.py`、`app.py` | 图上直观操作 | 阶段二 | ⬜ 待开始 |
+| **4** | 色标单弹窗合并与右键快捷控制（`±Max` 对称 / `2%–98%` 抗噪） | `panels/heat.py`、`plotting.py`、`app.py` | 图上直观操作 | 阶段一 | ⬜ 待开始 |
+| **5** | 修复“屏幕叠加 vs 导出图片”不一致、完善偏好记忆与双语收口 | `export_figs.py`、`io/prefs.py`、`strings.py`、`dialogs/*` | 一致性与本地化 | 阶段一 | ⬜ 待开始 |
+| **6A** | 稳健负延迟背景扣除（按时间窗 + 中位数 / $3\sigma$ 抗毛刺 + 残差预览） | `core/ops/background.py`、`core/kernel.py`、`dialogs/background.py` | Pipeline 算子增强 | 阶段二 | ⬜ 待开始 |
+| **6B** | 热图与动力学图同步的 **分段线性–对数轴（Lin-Log）** 及轴上交互标记 | `plotting.py`、`state.py`、`panels/heat.py`、`panels/kinetics.py`、`export_figs.py` | 核心视图升级 | 阶段二 | ⬜ 待开始 |
+| **7** | 分析内核全面进阶（平均寿命、批量拟合表、SVD 判阶、串联 EADS、峰位移追踪） | `core/kinetics.py`、`core/global_kinetics.py`、`core/peak_tracking.py`（新）、`dialogs/*` | 分析内核进阶 | 阶段三 | ⬜ 待开始 |
+| **8** | 大矩阵加载提速与源文件哈希缓存 | `core/data.py`、`io/sources.py` | 底层性能 | 阶段一 | ✅ 已完成（2026-11-25） |
+| **9** | `.tas` 全局拟合存储瘦身（Schema v2 无损重建与共享输入去重） | `app.py` / `project_io.py`、`core/global_kinetics.py` | 存储性能 | 阶段三 | ⬜ 待开始 |
+| **10** | `app.py` 模块化拆分（7,260+ 行解耦为单一职责子模块） | `ui_qt/app.py` 及新增 `ui_qt/*` 控制器模块 | 工程架构 | 穿插先导 + 收口 | 🚧 阶段零已完成（已抽离 `smoke_hooks` / `undo` / `export_actions` / `project_io`） |
 
 ---
 
@@ -490,9 +490,9 @@ flowchart TD
 
 为兼顾“尽快让日常看谱顺手”与“不在 7,200 行单文件上继续堆砌技术债”，推荐将模块拆分作为**先导微切分**穿插进四个可独立交付、独立回滚的迭代阶段：
 
-### 阶段零：先导解耦（为新功能腾出干净模块边界）
-- **交付内容**：从 `app.py` 先行无行为变更抽离 `smoke_hooks.py`、`undo.py`、`export_actions.py` 与 `project_io.py`（专题 10 前半部分）。
-- **验证标准**：现有全套 `unittest`、`.tas` 打开保存重放、PNG/PPT 导出冒烟 100% 绿灯，行为零变化。
+### 阶段零：先导解耦（为新功能腾出干净模块边界） — ✅ 已完成（2026-11-25）
+- **交付内容**：从 `app.py` 先行无行为变更抽离 `smoke_hooks.py`（203 行）、`undo.py`（232 行）、`export_actions.py`（592 行）与 `project_io.py`（580 行），`ui_qt/app.py` 由 7,263 行缩减至 5,832 行（保留完整对外契约与薄委托方法；专题 10 前半部分）。
+- **验证标准**：现有全套 `unittest`（31/31 通过，0 跳过）、`.tas` 打开保存重放、PNG/PPT 导出与 `TA_QT_EXPORT_SMOKE` / `TA_QT_ORIGIN_SMOKE=selftest` 离屏冒烟 100% 绿灯，行为零变化。
 
 ### 阶段一：高频交互快赢、导出修复、偏好记忆与加载提速（专题 1、2、4、5、8）
 - **交付内容**：
@@ -500,7 +500,7 @@ flowchart TD
   2. 方向键 `←/→/↑/↓`（`+Shift`）逐点扫谱、关闭未保存提醒、拖放 `.tas` 打开、`File → Open Recent`、热键梳理 `Ctrl+Shift+S` / `Delete`（专题 2 + 抽离 `menus_shortcuts.py`）；
   3. 色标单弹窗编辑 + 右键 `±Max` 零点对称与 `2%–98%` 抗噪范围（专题 4）；
   4. 导出图片/PPT 补画主图拟合叠加线、`prefs.py` 偏好记忆扩展、`strings.py` 中英文双语全面收口（专题 5）；
-  5. `parse_csv` 向量化提速 + `sources.py` `(size, mtime_ns)` SHA-256 缓存（专题 8）。
+  5. ✅ **[已完成，2026-11-25]** `parse_csv` 向量化提速 + `sources.py` SHA-256 缓存（专题 8；采用含 inode/birthtime 的 `os.stat` 键，`.tas` 重开校验强制 `use_cache=False`，`tests.test_data_io` 13 项单测与 `examples/background-subtraction.tas` CLI 冒烟通过）。
 - **验证标准**：
   - 数值回归：逗号/制表符/引号单元格/UTF-8 BOM/尾部注释 CSV 的 `parse_csv` 输出与旧实现逐值严格相等；大矩阵基准耗时显著下降；文件修改后 SHA-256 缓存自动失效重算。
   - 离屏 Qt 回归：验证框选自动弹起、滚轮缩放光标锚点不漂移、方向键边界夹紧、脏状态三态拦截、导出 PNG 中包含已开启 `Overlay` 的拟合曲线、切换中文后菜单与对话框无残留硬编码英文。
