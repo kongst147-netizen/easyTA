@@ -15,7 +15,6 @@
 菜单、框选缩放、导出/项目读写仍走 B3/B4；这些动作继续只提示不弹窗。
 """
 import importlib.util
-import io
 import json
 import os
 import pickle
@@ -27,7 +26,6 @@ import threading
 import time
 import traceback
 import warnings
-from datetime import datetime
 from functools import partial
 
 import numpy as np
@@ -45,11 +43,14 @@ from ..core.kernel import (CHIRP_HIGH_ORDER_DEFAULTS, PIPELINE_OP_LABELS,
                            sample_curve_at)
 from ..core.ops import run_pipeline_op
 from ..core.pipeline import apply_pipeline_steps, dataset_from_op_result
-from ..export.pptx import _ppt_append_slide, _ppt_write_new
-from ..io.sources import _relative_or_absolute, source_file_record
+from ..io.sources import source_file_record
+from . import export_actions
 from . import normalization as normalization_mod
 from . import origin_export
 from . import pipeline as pipeline_helpers
+from . import project_io
+from . import smoke_hooks
+from . import undo as undo_mod
 from .i18n import L
 from .panels.controls import ControlsPanel
 from .panels.heat import HeatPanel
@@ -190,9 +191,7 @@ class QtApp(QtWidgets.QMainWindow):
         if load_paths:
             self.load_paths(list(load_paths), show_errors=False)
         self._sync_plot_style_actions()
-        self._maybe_schedule_export_smoke()
-        self._maybe_schedule_origin_smoke()
-        self._maybe_schedule_difference_smoke()
+        smoke_hooks.attach(self)
 
     # ------------------------------------------------------------------ #
     # 组装：四象限 / 菜单 / 状态栏
@@ -3362,224 +3361,29 @@ class QtApp(QtWidgets.QMainWindow):
         self._refresh_pipeline_panel()
         return record
 
-    # ---- 撤销 / 重做（v3.4.7：pipeline / 保留曲线 / 归一化 / 视图步）----
-    UNDO_LIMIT = 30
+    # ---- 撤销 / 重做（v3.4.7：pipeline / 保留曲线 / 归一化 / 视图步；实现见 ui_qt/undo.py）----
+    UNDO_LIMIT = undo_mod.UNDO_LIMIT
 
     def _reset_undo_history(self):
-        """Drop undo/redo history (new project / open project / load datasets)."""
-        self._undo_stack = []
-        self._redo_stack = []
-        self._sync_undo_actions()
+        return undo_mod.reset_undo_history(self)
 
     def _sync_undo_actions(self):
-        """Undo/Redo 菜单项按栈深度启用/禁用。"""
-        undo_action = getattr(self, "_undo_action", None)
-        if undo_action is not None:
-            undo_action.setEnabled(bool(getattr(self, "_undo_stack", None)))
-        redo_action = getattr(self, "_redo_action", None)
-        if redo_action is not None:
-            redo_action.setEnabled(bool(getattr(self, "_redo_stack", None)))
+        return undo_mod.sync_undo_actions(self)
 
     def _workspace_snapshot(self, label=""):
-        """Undo 快照：pipeline / 文件列表 / 保留曲线 / 归一化 / 视图步状态。
-
-        数据集只存引用（派生数据集本来就在 data.files 里，撤销/重做只是换回
-        旧列表，不复制大数组）；pipeline 记录与归一化状态深拷贝；保留曲线数组
-        保存副本，避免后续操作原地改到快照。
-        """
-        return {
-            "label": str(label or ""),
-            "files": list(self.data.files),
-            "current": self.data.dataset,
-            "pipeline": json.loads(json.dumps(json_safe(self.pipeline))),
-            "node_ids": set(self._node_ids),
-            "wl_idx": self.data.wl_idx,
-            "t_idx": self.data.t_idx,
-            "tr_dataset": self.data.tr_dataset,
-            "tr_wl_idx": self.data.tr_wl_idx,
-            "tr_t_idx": self.data.tr_t_idx,
-            "retained_curves": [
-                (np.array(x, dtype=float, copy=True),
-                 np.array(y, dtype=float, copy=True), str(name))
-                for x, y, name in self.retained.curves],
-            "retained_spectra": [
-                (np.array(x, dtype=float, copy=True),
-                 np.array(y, dtype=float, copy=True), str(name))
-                for x, y, name in self.retained.spectra],
-            "tr_origins": dict(self.retained.tr_origins),
-            "bl_origins": dict(self.retained.bl_origins),
-            "curve_recipes": json_safe(self.retained.recipes),
-            "tr_selected": set(self.retained.tr_selected),
-            "tr_hidden": set(self.retained.tr_hidden),
-            "bl_selected": set(self.retained.bl_selected),
-            "bl_hidden": set(self.retained.bl_hidden),
-            "kinetics_norm": normalization_mod.copy_state(self.kinetics_norm),
-            "kinetics_fits": list(self.state.kinetics_fits),
-            "global_kinetics_fits": list(self.state.global_kinetics_fits),
-            "spectrum_norm": normalization_mod.copy_state(self.spectrum_norm),
-            "chirp_kinetics_mode": self.chirp_kinetics_mode,
-            "view": {
-                "show_crosshair": bool(self.view.show_crosshair),
-                "show_current_tr": bool(self.view.show_current_tr),
-                "show_current_bl": bool(self.view.show_current_bl),
-                "heatmap_mode": str(self.view.heatmap_mode),
-            },
-            "ranges": {
-                "vmin": self.ranges.vmin,
-                "vmax": self.ranges.vmax,
-                "tr_xlim": self.ranges.tr_xlim,
-                "tr_ylim": self.ranges.tr_ylim,
-                "bl_xlim": self.ranges.bl_xlim,
-                "bl_ylim": self.ranges.bl_ylim,
-                "auto_lock_tr": bool(self.ranges.auto_lock_tr),
-                "auto_lock_bl": bool(self.ranges.auto_lock_bl),
-                "lock_all_tr": bool(self.ranges.lock_all_tr),
-                "lock_all_bl": bool(self.ranges.lock_all_bl),
-                "auto_x_tr": bool(self.ranges.auto_x_tr),
-                "auto_x_bl": bool(self.ranges.auto_x_bl),
-                "lock_all_x_tr": bool(self.ranges.lock_all_x_tr),
-                "lock_all_x_bl": bool(self.ranges.lock_all_x_bl),
-            },
-        }
+        return undo_mod.workspace_snapshot(self, label=label)
 
     def _restore_workspace(self, snapshot):
-        """恢复一个 undo 快照（纯内存换回，不写盘、不重新解析源文件）。"""
-        self._restoring_undo = True
-        try:
-            self.data.files = list(snapshot.get("files") or [])
-            tr_dataset = snapshot.get("tr_dataset")
-            self.data.tr_dataset = (
-                tr_dataset if any(item is tr_dataset
-                                  for item in self.data.files) else None)
-            self.data.tr_wl_idx = snapshot.get("tr_wl_idx")
-            self.data.tr_t_idx = snapshot.get("tr_t_idx")
-            self.pipeline = json.loads(json.dumps(snapshot.get("pipeline") or []))
-            # The operation journal survives undo, so its node ids stay reserved.
-            self._seed_node_ids(snapshot.get("node_ids") or ())
-            self.retained.curves = [
-                (np.array(x, dtype=float, copy=True),
-                 np.array(y, dtype=float, copy=True), str(name))
-                for x, y, name in (snapshot.get("retained_curves") or [])]
-            self.retained.spectra = [
-                (np.array(x, dtype=float, copy=True),
-                 np.array(y, dtype=float, copy=True), str(name))
-                for x, y, name in (snapshot.get("retained_spectra") or [])]
-            self.retained.tr_origins = dict(snapshot.get("tr_origins") or {})
-            self.retained.bl_origins = dict(snapshot.get("bl_origins") or {})
-            self.retained.recipes = json_safe(
-                snapshot.get("curve_recipes") or {"tr": {}, "bl": {}})
-            self.retained.tr_selected = set(snapshot.get("tr_selected") or ())
-            self.retained.tr_hidden = set(snapshot.get("tr_hidden") or ())
-            self.retained.bl_selected = set(snapshot.get("bl_selected") or ())
-            self.retained.bl_hidden = set(snapshot.get("bl_hidden") or ())
-            self.kinetics_norm = normalization_mod.copy_state(
-                snapshot.get("kinetics_norm"))
-            self.state.kinetics_fits = list(snapshot.get("kinetics_fits") or ())
-            self.state.global_kinetics_fits = list(snapshot.get("global_kinetics_fits") or ())
-            self.spectrum_norm = normalization_mod.copy_state(
-                snapshot.get("spectrum_norm"))
-            view = snapshot.get("view") or {}
-            self.view.show_crosshair = bool(view.get("show_crosshair", False))
-            self.view.show_current_tr = bool(view.get("show_current_tr", True))
-            self.view.show_current_bl = bool(view.get("show_current_bl", True))
-            self.view.heatmap_mode = str(
-                view.get("heatmap_mode") or "common")
-            self.chirp_kinetics_mode = str(
-                snapshot.get("chirp_kinetics_mode") or "common")
-            ranges = snapshot.get("ranges") or {}
-            for name in ("vmin", "vmax", "tr_xlim", "tr_ylim",
-                         "bl_xlim", "bl_ylim"):
-                setattr(self.ranges, name, ranges.get(name))
-            for name in ("auto_lock_tr", "auto_lock_bl", "lock_all_tr",
-                         "lock_all_bl", "auto_x_tr", "auto_x_bl",
-                         "lock_all_x_tr", "lock_all_x_bl"):
-                setattr(self.ranges, name, bool(ranges.get(name, False)))
-            dataset = snapshot.get("current")
-            if dataset is not None and any(
-                    item is dataset for item in self.data.files):
-                self.data.dataset = dataset
-            else:
-                self.data.dataset = (self.data.files[-1]
-                                     if self.data.files else None)
-            wl_idx = snapshot.get("wl_idx")
-            t_idx = snapshot.get("t_idx")
-            if self.data.dataset is not None:
-                n_wl = np.asarray(self.data.dataset.wavelengths, dtype=float).size
-                n_t = np.asarray(self.data.dataset.times, dtype=float).size
-                try:
-                    wl_ok = 0 <= int(wl_idx) < n_wl
-                except (TypeError, ValueError):
-                    wl_ok = False
-                try:
-                    t_ok = 0 <= int(t_idx) < n_t
-                except (TypeError, ValueError):
-                    t_ok = False
-                self.data.wl_idx = (int(wl_idx) if wl_ok
-                                    else min(max(int(wl_idx or 0), 0),
-                                             max(n_wl - 1, 0)))
-                self.data.t_idx = (int(t_idx) if t_ok
-                                   else min(max(int(t_idx or 0), 0),
-                                            max(n_t - 1, 0)))
-            else:
-                self.data.wl_idx = None
-                self.data.t_idx = None
-            self._sync_file_list()
-            self._sync_heatmap_actions()
-            self._sync_toolbars()
-            if self.data.dataset is not None:
-                self._sync_sel_entries()
-            self.redraw_all()
-            self._sync_global_kinetics_fit()
-            self._refresh_pipeline_panel()
-            self._update_status()
-        finally:
-            self._restoring_undo = False
+        return undo_mod.restore_workspace(self, snapshot)
 
     def _push_undo(self, label):
-        """在改变可撤销状态前压栈（操作被取消时不会走到这里）。"""
-        if getattr(self, "_restoring_undo", False):
-            return
-        self._undo_stack.append(self._workspace_snapshot(label))
-        if len(self._undo_stack) > self.UNDO_LIMIT:
-            self._undo_stack.pop(0)
-        self._redo_stack = []
-        self._sync_undo_actions()
+        return undo_mod.push_undo(self, label)
 
     def undo_workspace(self, _checked=False):
-        """Ctrl+Z：回退最后一次可撤销操作。"""
-        if not getattr(self, "_undo_stack", None):
-            self.show_toast("Nothing to undo.")
-            return None
-        snapshot = self._undo_stack.pop()
-        self._redo_stack.append(
-            self._workspace_snapshot(snapshot.get("label", "")))
-        if len(self._redo_stack) > self.UNDO_LIMIT:
-            self._redo_stack.pop(0)
-        self._restore_workspace(snapshot)
-        self._sync_undo_actions()
-        label = snapshot.get("label") or ""
-        self._journal("undo", "undo", "Undo: %s" % (label or "operation"),
-                      {"label": label})
-        self.show_toast(("Undo: %s" % label) if label else "Undone.")
-        return snapshot
+        return undo_mod.undo_workspace(self, _checked=_checked)
 
     def redo_workspace(self, _checked=False):
-        """Ctrl+Y：重做被撤销的操作。"""
-        if not getattr(self, "_redo_stack", None):
-            self.show_toast("Nothing to redo.")
-            return None
-        snapshot = self._redo_stack.pop()
-        self._undo_stack.append(
-            self._workspace_snapshot(snapshot.get("label", "")))
-        if len(self._undo_stack) > self.UNDO_LIMIT:
-            self._undo_stack.pop(0)
-        self._restore_workspace(snapshot)
-        self._sync_undo_actions()
-        label = snapshot.get("label") or ""
-        self._journal("undo", "redo", "Redo: %s" % (label or "operation"),
-                      {"label": label})
-        self.show_toast(("Redo: %s" % label) if label else "Redone.")
-        return snapshot
+        return undo_mod.redo_workspace(self, _checked=_checked)
 
     def _recorded_view_state(self):
         return pipeline_helpers.recorded_view_state(self.pipeline)
@@ -4565,25 +4369,16 @@ class QtApp(QtWidgets.QMainWindow):
     # ================================================================== #
     # B4：导出（CSV / PNG / PPTX / Origin）与项目 .tas（b4-plan §2.2/§2.3）
     # ================================================================== #
-    # ---- 通用：文件名 / 文件对话框（与 v1 filedialog 参数逐字一致）----
+    # ---- 通用：文件名 / 文件对话框（与 v1 filedialog 参数逐字一致；实现见 ui_qt/export_actions.py）----
     def _default_dataset_stem(self):
-        if self.data.dataset is None:
-            return "TA_export"
-        return os.path.splitext(self.data.dataset.name)[0]
+        return export_actions.default_dataset_stem(self)
 
     def _ask_save_path(self, title, default_name, filters, default_suffix):
-        path, _selected = QtWidgets.QFileDialog.getSaveFileName(
-            self, title, default_name, filters)
-        if not path:
-            return None
-        if default_suffix and not os.path.splitext(path)[1]:
-            path += default_suffix
-        return path
+        return export_actions.ask_save_path(
+            self, title, default_name, filters, default_suffix)
 
     def _ask_open_path(self, title, filters):
-        path, _selected = QtWidgets.QFileDialog.getOpenFileName(
-            self, title, "", filters)
-        return path or None
+        return export_actions.ask_open_path(self, title, filters)
 
     # ---- 数据选择记录（v1 _record_data_selection；导出/保留会写进日志）----
     def _record_data_selection(self, which, source, curve_label=None):
@@ -4639,516 +4434,73 @@ class QtApp(QtWidgets.QMainWindow):
                                                     "name", "")}])
         return record
 
-    # ---- 操作日志（v1 _operation_log_text / _write_operation_log / _toast_saved）----
+    # ---- 操作日志与导出（实现见 ui_qt/export_actions.py）----
     def _operation_log_text(self, output_path=None):
-        """Human-readable record of everything that was done to the data."""
-        table = L.get(self.lang) or L["EN"]
-        lines = [table["log_title"], "=" * 40, ""]
-        lines.append("%s: %s" % (table["log_time"],
-                                 datetime.now().strftime("%Y-%m-%d %H:%M:%S")))
-        if output_path:
-            lines.append("%s: %s" % (table["log_output"],
-                                     os.path.abspath(output_path)))
-        lines.append("")
-        lines.append(table["log_sources"])
-        sources = [item for item in self.data.files
-                   if not getattr(item, "is_derived", False)]
-        if not sources:
-            lines.append("  " + table["log_none"])
-        for index, item in enumerate(sources, 1):
-            lines.append("  [%d] %s" % (index, item.name))
-            path = getattr(item, "path", None)
-            if not path:
-                continue
-            try:
-                record = source_file_record(path)
-            except Exception:       # noqa: BLE001 - 源文件不可读时仍写日志
-                record = {"path": os.path.abspath(path)}
-            lines.append("      path  : %s" % record.get("path", path))
-            if record.get("size") is not None:
-                lines.append("      size  : %s bytes" % record["size"])
-            if record.get("mtime") is not None:
-                try:
-                    stamp = datetime.fromtimestamp(
-                        float(record["mtime"])).strftime("%Y-%m-%d %H:%M:%S")
-                    lines.append("      mtime : %s" % stamp)
-                except (TypeError, ValueError, OSError):
-                    pass
-            if record.get("sha256"):
-                lines.append("      sha256: %s" % record["sha256"])
-        lines.append("")
-        if self.data.dataset is not None:
-            lines.append("%s: %s   (%d wavelengths x %d delays)" % (
-                table["log_dataset"], self.data.dataset.name,
-                np.asarray(self.data.dataset.wavelengths).size,
-                np.asarray(self.data.dataset.times).size))
-            lines.append("")
-        view_ops = tuple(VIEW_OPS)
-        data_steps = [step for step in self.pipeline
-                      if step.get("op") not in view_ops]
-        view_steps = [step for step in self.pipeline
-                      if step.get("op") in view_ops]
-        lines.append("%s (%d)" % (table["log_steps"], len(data_steps)))
-        if not data_steps:
-            lines.append("  " + table["log_none"])
-        for index, step in enumerate(data_steps, 1):
-            params = (step.get("params")
-                      if isinstance(step.get("params"), dict) else {})
-            lines.append("  [%d] %s (%s)" % (
-                index, PIPELINE_OP_LABELS.get(step.get("op"), step.get("op")),
-                step.get("id")))
-            lines.append("      summary: %s"
-                         % pipeline_helpers.step_summary(step))
-            lines.append("      inputs : %s" % ", ".join(
-                str(value) for value in (step.get("inputs") or [])))
-            lines.append("      params : %s" % json.dumps(
-                params, ensure_ascii=False, sort_keys=True))
-            verify = step.get("verify") or {}
-            if verify.get("sha256"):
-                lines.append("      sha256 : %s" % verify["sha256"])
-        lines.append("")
-        lines.append("%s (%d)" % (table["log_views"], len(view_steps)))
-        if not view_steps:
-            lines.append("  " + table["log_none"])
-        for index, step in enumerate(view_steps, 1):
-            params = (step.get("params")
-                      if isinstance(step.get("params"), dict) else {})
-            lines.append("  [%d] %s (%s)  %s" % (
-                index, PIPELINE_OP_LABELS.get(step.get("op"), step.get("op")),
-                step.get("id"),
-                json.dumps(params, ensure_ascii=False, sort_keys=True)))
-        lines.append("")
-        lines.append(table["log_replay"])
-        lines.append("  " + table["log_replay_hint"])
-        lines.append("  " + table["log_source_note"])
-        # v3.7.0：新增的批处理 / 操作日志区块附加在 v1 日志末尾，
-        # 旧日志的 v1 oracle 前缀保持不变。
-        batches = [record for record in self.state.pipeline.batches
-                   if isinstance(record, dict)]
-        lines.append("")
-        lines.append("BATCH RUNS (%d)" % len(batches))
-        if not batches:
-            lines.append("  " + table["log_none"])
-        for record in batches[-10:]:
-            lines.append("  [%s] %s  %s" % (
-                str(record.get("created_at") or ""),
-                record.get("id") or "?",
-                batch_core.summarize_batch_record(record)))
-            for row in (record.get("rows") or [])[:40]:
-                options = record.get("options") or {}
-                target = row.get("target")
-                if not target and not options.get("write_csv"):
-                    target = "workspace"
-                lines.append("      %s  bg=%s  chirp=%s  -> %s  %s" % (
-                    os.path.basename(str(row.get("data") or "?")),
-                    batch_core.background_summary(row, self.pipeline),
-                    row.get("chirp") if row.get("chirp") is not None
-                    else "recorded",
-                    target or "-",
-                    "ok" if row.get("ok")
-                    else ("FAILED: %s" % (row.get("error") or ""))))
-        lines.append("")
-        recent = self.state.journal[-200:]
-        heading = "OPERATION JOURNAL"
-        if len(self.state.journal) > len(recent):
-            heading += " (last %d of %d entries)" % (
-                len(recent), len(self.state.journal))
-        lines.append(journal_core.journal_text(recent, heading=heading))
-        return "\n".join(lines) + "\n"
+        return export_actions.operation_log_text(self, output_path=output_path)
 
     def _write_operation_log(self, output_path):
-        """Write the processing log next to a saved file; never raise."""
-        try:
-            stem, _ext = os.path.splitext(output_path)
-            log_path = stem + "_log.txt"
-            with open(log_path, "w", encoding="utf-8") as handle:
-                handle.write(self._operation_log_text(output_path))
-            return log_path
-        except Exception:       # noqa: BLE001 - 日志失败不能破坏成功保存
-            return None
+        return export_actions.write_operation_log(self, output_path)
 
     def _toast_saved(self, message, path=None, duration=2500):
-        """成功保存提示：顺带写一份处理日志，并把它显示在提示里（v1 同）。"""
-        log_path = self._write_operation_log(path) if path else None
-        if log_path:
-            table = L.get(self.lang) or L["EN"]
-            message += "\n" + table["toast_log_saved"].format(path=log_path)
-            duration = max(duration, 4000)
-        self.show_toast(message, duration=duration)
-        return log_path
+        return export_actions.toast_saved(
+            self, message, path=path, duration=duration)
 
-    # ---- CSV 导出（v1 export_spectrum / export_kinetics / export_full_dataset）----
     @staticmethod
     def _write_recorded_curve(path, dataset, recipe):
-        x, y = pipeline_helpers.rebuild_curve(dataset, recipe)
-        axis = "time_ps" if recipe["profile"] == "tr" else "wavelength_nm"
-        value = "normalized" if recipe.get("factor") is not None else "deltaA"
-        np.savetxt(str(path), np.column_stack([x, y]), delimiter=",",
-                   header="%s,%s" % (axis, value), comments="", fmt="%.8g")
+        return export_actions.write_recorded_curve(path, dataset, recipe)
 
     def export_recorded_curve(self, entry):
-        params = entry.get("params") or {}
-        recipe = params.get("extraction") or {}
-        dataset = next((item for item in self.data.files
-                        if item.node_id == recipe.get("target")), None)
-        if dataset is None:
-            self.show_toast("The recorded input is unavailable in this project.")
-            return None
-        default_name = os.path.splitext(
-            os.path.basename(params.get("path") or "recorded_curve.csv"))[0]
-        path = self._ask_save_path("Export Recorded Curve",
-                                   default_name + "_rebuilt.csv",
-                                   self.CSV_FILTER, ".csv")
-        if not path:
-            return None
-        try:
-            ensure_not_source_file(path, [item.path for item in self.data.files
-                                          if not item.is_derived and item.path])
-            self._write_recorded_curve(path, dataset, recipe)
-        except (IndexError, KeyError, OSError, TypeError, ValueError) as exc:
-            QtWidgets.QMessageBox.warning(self, "Export Recorded Curve", str(exc))
-            return None
-        self._journal("export", "export_recorded_curve", "Exported recorded curve",
-                      {"path": os.path.abspath(str(path)), "extraction": recipe},
-                      targets=self._file_targets([path]))
-        return str(path)
+        return export_actions.export_recorded_curve(self, entry)
 
     def export_spectrum(self, path=None):
-        """导出当前光谱。只有该曲线参与归一化时才使用 normalized 列。"""
-        if self.data.dataset is None:
-            self.show_toast("Export Current Spectrum: open a CSV file first.")
-            return None
-        dataset = self.data.dataset
-        wavelengths = np.asarray(dataset.wavelengths, dtype=float)
-        time_value = float(np.asarray(dataset.times, dtype=float)[self.data.t_idx])
-        default_name = ("%s_spectrum_t%.2fps.csv"
-                        % (os.path.splitext(dataset.name)[0], time_value))
-        if path is None:
-            path = self._ask_save_path(
-                "Export Current Spectrum", default_name,
-                self.CSV_FILTER, ".csv")
-        if not path:
-            return None
-        recipe = self._curve_recipe_with_factor(self._current_curve_recipe("bl"))
-        self._write_recorded_curve(path, dataset, recipe)
-        self._push_undo("Export Spectrum")
-        self._record_data_selection("bl", "exported")
-        self._journal("export", "export_spectrum", "Exported current spectrum",
-                      {"path": os.path.abspath(str(path)),
-                       "time_ps": time_value,
-                       "extraction": recipe,
-                       "points": int(wavelengths.size)},
-                      targets=self._file_targets([path]))
-        return str(path)
+        return export_actions.export_spectrum(self, path=path)
 
     def export_kinetics(self, path=None):
-        """当前波长的动力学 CSV（time_ps,deltaA；%.8g）。"""
-        if self.data.dataset is None:
-            self.show_toast("Export Current Kinetics: open a CSV file first.")
-            return None
-        dataset = self._tr_view_dataset() or self.data.dataset
-        default_name = "%s_kinetics.csv" % os.path.splitext(dataset.name)[0]
-        if path is None:
-            path = self._ask_save_path(
-                "Export Current Kinetics", default_name,
-                self.CSV_FILTER, ".csv")
-        if not path:
-            return None
-        times = self._current_tr_times()
-        recipe = self._curve_recipe_with_factor(self._current_curve_recipe("tr"))
-        self._write_recorded_curve(path, dataset, recipe)
-        self._push_undo("Export Kinetics")
-        self._record_data_selection("tr", "exported")
-        wavelength = float(np.asarray(dataset.wavelengths, dtype=float)[
-            int(self._tr_wl_index() or 0)])
-        self._journal("export", "export_kinetics", "Exported current kinetics",
-                      {"path": os.path.abspath(str(path)),
-                       "wavelength_nm": wavelength,
-                       "extraction": recipe,
-                       "points": int(np.asarray(times).size)},
-                      targets=self._file_targets([path]))
-        return str(path)
+        return export_actions.export_kinetics(self, path=path)
 
     def export_full_dataset(self, path=None):
-        """当前完整数据矩阵 CSV + 同目录处理日志（v1 同）。"""
-        if self.data.dataset is None:
-            self.show_toast("Export Full Dataset: open a CSV file first.")
-            return None
-        dataset = self.data.dataset
-        default_name = "%s_full.csv" % os.path.splitext(dataset.name)[0]
-        if path is None:
-            path = self._ask_save_path(
-                "Export Full Dataset", default_name, self.CSV_FILTER, ".csv")
-        if not path:
-            return None
-        write_dataset_csv(str(path), dataset)
-        self._toast_saved("Exported full dataset: " + str(path), path=str(path))
-        self._journal("export", "export_full_dataset",
-                      "Exported full dataset",
-                      {"path": os.path.abspath(str(path)),
-                       "target": dataset.node_id,
-                       "shape": [int(np.asarray(dataset.wavelengths).size),
-                                 int(np.asarray(dataset.times).size)]},
-                      targets=self._file_targets([path]))
-        return str(path)
+        return export_actions.export_full_dataset(self, path=path)
 
-    # ---- PNG / PPTX：懒加载 ui_qt.export_figs（b4-render-dev 并行交付）----
     def _export_state(self):
-        """Build the pure-data ExportState consumed by ui_qt.export_figs."""
-        from . import export_figs
-
-        state_cls = getattr(export_figs, "ExportState", None)
-        if state_cls is None:
-            raise RuntimeError("ui_qt.export_figs.ExportState is not available")
-        # export_figs 提供 from_app_state：字段名与 AppState 分组对齐，这里只补
-        # Qt 侧独有/派生字段（Plot Style 占位、chirp 动力学模式）。
-        from_app_state = getattr(state_cls, "from_app_state", None)
-        if callable(from_app_state):
-            return from_app_state(
-                self.state,
-                plot_theme=self.plot_style,
-                chirp_kinetics_mode=self.chirp_kinetics_mode,
-                kinetics_norm=normalization_mod.copy_state(self.kinetics_norm),
-                spectrum_norm=normalization_mod.copy_state(self.spectrum_norm))
-        values = {
-            "dataset": self.data.dataset,
-            "wl_idx": self.data.wl_idx or 0,
-            "t_idx": self.data.t_idx or 0,
-            "unit_scale": self.view.unit_scale,
-            "wl_mode": self.view.wl_mode,
-            "cmap_name": self.view.cmap_name,
-            "vmin": self.ranges.vmin,
-            "vmax": self.ranges.vmax,
-            "plot_theme": self.plot_style,
-            "lang": self.lang,
-            "retained": list(self.retained.curves),
-            "retained_bl": list(self.retained.spectra),
-            "tr_scale": self.view.tr_scale,
-            "tr_plot_style": self.view.tr_plot_style,
-            "tr_hidden": set(self.retained.tr_hidden),
-            "bl_hidden": set(self.retained.bl_hidden),
-            "tr_selected": set(self.retained.tr_selected),
-            "bl_selected": set(self.retained.bl_selected),
-            "show_current_tr": bool(self.view.show_current_tr),
-            "show_current_bl": bool(self.view.show_current_bl),
-            "spectrum_norm": normalization_mod.copy_state(self.spectrum_norm),
-        }
-        fields = getattr(state_cls, "__dataclass_fields__", None)
-        if fields:
-            values = {key: value for key, value in values.items()
-                      if key in fields}
-        return state_cls(**values)
+        return export_actions.export_state(self)
 
     def _export_figures(self):
-        """Return {'heat': Figure, 'tr': Figure, 'bl': Figure} from export_figs."""
-        from . import export_figs
-
-        state = self._export_state()
-        render_all = getattr(export_figs, "render_all", None)
-        if render_all is None:
-            raise RuntimeError("ui_qt.export_figs.render_all is not available")
-        return render_all(state)
+        return export_actions.export_figures(self)
 
     @staticmethod
     def _figure_from_map(figures, plot_key):
-        candidates = {
-            "heatmap": ("heat", "heatmap"),
-            "kinetics": ("tr", "kinetics"),
-            "spectrum": ("bl", "spectrum"),
-        }.get(plot_key, (plot_key,))
-        for key in candidates:
-            if key in figures:
-                return figures[key]
-        return None
+        return export_actions.figure_from_map(figures, plot_key)
 
     @staticmethod
     def _figure_png_bytes(figure, dpi=180):
-        """One figure -> PNG bytes exactly like v1 _plot_png_bytes."""
-        from . import export_figs
-
-        renderer = getattr(export_figs, "figure_png_bytes", None)
-        if callable(renderer):
-            return renderer(figure, dpi=dpi)
-        buffer = io.BytesIO()
-        figure.savefig(buffer, format="png", dpi=dpi,
-                       bbox_inches="tight",
-                       facecolor=figure.get_facecolor())
-        return buffer.getvalue()
+        return export_actions.figure_png_bytes(figure, dpi=dpi)
 
     def _plot_png_bytes(self, plot_key):
-        """Render one plot to PNG bytes without interactive locator overlays."""
-        if self.data.dataset is None:
-            return None
-        figures = self._export_figures()
-        figure = self._figure_from_map(figures, plot_key)
-        if figure is None:
-            return None
-        return self._figure_png_bytes(figure, dpi=180)
+        return export_actions.plot_png_bytes(self, plot_key)
 
     def _collect_plot_pngs(self):
-        """Return the three current quadrant plots in PPT column order."""
-        images = [self._plot_png_bytes(key)
-                  for key in ("heatmap", "kinetics", "spectrum")]
-        return [image for image in images if image]
+        return export_actions.collect_plot_pngs(self)
 
     def _render_plot_view(self, plot_key):
-        """Render the visible axes of one panel using the image export style."""
-        from . import export_figs
-
-        panel, render = {
-            "heatmap": (self.heat_panel, export_figs.render_heat),
-            "kinetics": (self.tr_panel, export_figs.render_tr),
-            "spectrum": (self.bl_panel, export_figs.render_bl),
-        }[plot_key]
-        xlim, ylim = panel.view_box.viewRange()
-        # Qt uses log10 coordinates on logarithmic axes; Matplotlib takes ps.
-        if plot_key == "heatmap":
-            ylim = plot_to_data_y(ylim, self.view.heatmap_time_scale)
-        elif plot_key == "kinetics":
-            xlim = plot_to_data_y(xlim, self.view.tr_scale)
-        figure = render(self._export_state())
-        axes = figure.axes[0]
-        axes.set_xlim(*xlim)
-        axes.set_ylim(*ylim)
-        return figure
+        return export_actions.render_plot_view(self, plot_key)
 
     def _save_plot_image(self, plot_key, png_only=True, path=None, *,
                          current_view=False):
-        """Save one plot (v1 _save_plot_image；PNG/PDF/SVG)。"""
-        if self.data.dataset is None:
-            self.show_toast("Save Image: open a CSV file first.")
-            return None
-        suffixes = {"heatmap": "heatmap", "kinetics": "kinetics",
-                    "spectrum": "spectrum"}
-        if plot_key not in suffixes:
-            return None
-        suffix = suffixes[plot_key]
-        default_name = "%s_%s.png" % (self._default_dataset_stem(), suffix)
-        if path is None:
-            filters = (self.PNG_FILTER if png_only else self.IMAGE_FILTER)
-            path = self._ask_save_path("Save %s Image" % suffix.title(),
-                                       default_name, filters, ".png")
-        if not path:
-            return None
-        try:
-            if current_view:
-                figure = self._render_plot_view(plot_key)
-            else:
-                figure = self._figure_from_map(self._export_figures(), plot_key)
-            if figure is None:
-                raise RuntimeError("plot renderer is not available")
-            extension = os.path.splitext(str(path))[1].lower()
-            if extension in ("", ".png"):
-                from . import export_figs
-
-                dpi = getattr(export_figs, "HEATMAP_PNG_DPI", 300)
-                png = self._figure_png_bytes(figure, dpi=dpi)
-                with open(str(path), "wb") as handle:
-                    handle.write(png)
-            else:
-                figure.savefig(str(path), dpi=300, bbox_inches="tight",
-                               facecolor=figure.get_facecolor())
-            table = L.get(self.lang) or L["EN"]
-            self._toast_saved(
-                table["toast_image_saved"].format(path=str(path)),
-                path=str(path))
-            self._journal("export", "save_image", "Saved %s image" % suffix,
-                          {"path": os.path.abspath(str(path)),
-                           "plot": plot_key},
-                          targets=self._file_targets([path]))
-            return str(path)
-        except Exception as exc:        # noqa: BLE001 - 用户可见的错误
-            QtWidgets.QMessageBox.critical(
-                self, "Save Image", "Unable to save image:\n%s" % exc)
-            return None
+        return export_actions.save_plot_image(
+            self, plot_key, png_only=png_only, path=path,
+            current_view=current_view)
 
     def _copy_plot_image(self, plot_key):
-        if self.data.dataset is None:
-            return
-        try:
-            from .export_figs import HEATMAP_PNG_DPI
-
-            figure = self._render_plot_view(plot_key)
-            png = self._figure_png_bytes(figure, dpi=HEATMAP_PNG_DPI)
-            image = QtGui.QImage.fromData(png)
-            if image.isNull():
-                raise ValueError("PNG decoding failed")
-            QtWidgets.QApplication.clipboard().setImage(image)
-        except Exception as exc:        # noqa: BLE001 - 用户可见的错误
-            QtWidgets.QMessageBox.critical(
-                self, ui_text(self.lang, "copy_plot_image"),
-                ui_text(self.lang, "copy_plot_image_error").format(error=exc))
-        else:
-            self.show_toast(ui_text(self.lang, "toast_plot_image_copied"))
+        return export_actions.copy_plot_image(self, plot_key)
 
     def save_heatmap_image(self, path=None):
-        return self._save_plot_image("heatmap", png_only=False, path=path)
+        return export_actions.save_heatmap_image(self, path=path)
 
     def export_plots_to_new_ppt(self, path=None):
-        """Create a new presentation containing the three current plots."""
-        if self.data.dataset is None:
-            self.show_toast("Export PPT: open a CSV file before exporting plots.")
-            return None
-        default_name = "%s_plots.pptx" % self._default_dataset_stem()
-        if path is None:
-            path = self._ask_save_path(
-                "Export Plots to New PowerPoint", default_name,
-                self.PPTX_FILTER, ".pptx")
-        if not path:
-            return None
-        if not str(path).lower().endswith(".pptx"):
-            path = str(path) + ".pptx"
-        try:
-            images = self._collect_plot_pngs()
-            if len(images) != 3:
-                raise RuntimeError(
-                    "The three plot panels are not available yet.")
-            _ppt_write_new(str(path), images)
-            table = L.get(self.lang) or L["EN"]
-            self._toast_saved(
-                table["toast_ppt_new"].format(path=str(path)),
-                path=str(path))
-            self._journal("export", "export_ppt_new",
-                          "Created PowerPoint with 3 plots",
-                          {"path": os.path.abspath(str(path))},
-                          targets=self._file_targets([path]))
-            return str(path)
-        except Exception as exc:        # noqa: BLE001
-            QtWidgets.QMessageBox.critical(
-                self, "Export PPT",
-                "Unable to create presentation:\n%s" % exc)
-            return None
+        return export_actions.export_plots_to_new_ppt(self, path=path)
 
     def export_plots_to_existing_ppt(self, path=None):
-        """Append a slide containing the three current plots to a PPTX."""
-        if self.data.dataset is None:
-            self.show_toast("Export PPT: open a CSV file before exporting plots.")
-            return None
-        if path is None:
-            path = self._ask_open_path("Append Plots to Existing PowerPoint",
-                                       self.PPTX_FILTER)
-        if not path:
-            return None
-        try:
-            images = self._collect_plot_pngs()
-            if len(images) != 3:
-                raise RuntimeError(
-                    "The three plot panels are not available yet.")
-            _ppt_append_slide(str(path), images)
-            table = L.get(self.lang) or L["EN"]
-            self._toast_saved(
-                table["toast_ppt_added"].format(path=str(path)),
-                path=str(path))
-            self._journal("export", "export_ppt_append",
-                          "Appended a plot slide to PowerPoint",
-                          {"path": os.path.abspath(str(path))},
-                          targets=self._file_targets([path]))
-            return str(path)
-        except Exception as exc:        # noqa: BLE001
-            QtWidgets.QMessageBox.critical(
-                self, "Export PPT",
-                "Unable to append presentation:\n%s" % exc)
-            return None
+        return export_actions.export_plots_to_existing_ppt(self, path=path)
 
     # ---- Origin 导出（不可用环境降级为状态栏提示，v1 4665-4726）----
     # 列名/写表实现 v3.3.9 迁到 ui_qt/origin_export.py（helper 子进程共用）；
@@ -6036,105 +5388,25 @@ class QtApp(QtWidgets.QMainWindow):
         return (float(xlo), float(xhi), float(ylo), float(yhi))
 
     # ================================================================== #
-    # B6 gap-ui：TA_QT_EXPORT_SMOKE 打包导出冒烟钩子
+    # B6 gap-ui：冒烟钩子（实现见 ui_qt/smoke_hooks.py）
     # ================================================================== #
     def _export_smoke_target(self):
-        raw = os.environ.get("TA_QT_EXPORT_SMOKE")
-        if not raw:
-            return None
-        target = str(raw)
-        if not target.lower().endswith(".png"):
-            target = os.path.join(target, "export_smoke_heatmap.png")
-        return target
+        return smoke_hooks.export_smoke_target()
 
     def _export_smoke_once(self, target=None):
-        """导出一次 heatmap PNG（供打包冒烟）；返回 PNG 路径或 None。"""
-        target = target or self._export_smoke_target()
-        if not target:
-            return None
-        csv_path = os.environ.get("TA_QT_EXPORT_SMOKE_CSV")
-        if (self.data.dataset is None and csv_path
-                and os.path.isfile(csv_path)):
-            self.load_paths([csv_path], show_errors=False)
-        if self.data.dataset is None:
-            self._export_smoke_result = False
-            return None
-        directory = os.path.dirname(os.path.abspath(target))
-        if directory:
-            os.makedirs(directory, exist_ok=True)
-        path = self._save_plot_image("heatmap", png_only=False, path=target)
-        self._export_smoke_result = path is not None
-        return path
+        return smoke_hooks.export_smoke_once(self, target=target)
 
     def _run_export_smoke(self):
-        self._export_smoke_once()
-        # PNG 已写完；测试钩子直接 os._exit，绕过解释器退出阶段 Qt/matplotlib
-        # teardown 的偶发 access violation（0xC0000005，源码/打包均可复现；
-        # 正常 GUI 关闭路径不变）。与 TA_QT_ORIGIN_SMOKE 的处理一致。
-        try:
-            sys.stdout.flush()
-            sys.stderr.flush()
-        except Exception:               # noqa: BLE001
-            pass
-        os._exit(0 if self._export_smoke_result else 1)
+        return smoke_hooks.run_export_smoke(self)
 
     def _maybe_schedule_export_smoke(self):
-        if os.environ.get("TA_QT_EXPORT_SMOKE"):
-            QtCore.QTimer.singleShot(0, self._run_export_smoke)
+        return smoke_hooks.maybe_schedule_export_smoke(self)
 
-    # ---- TA_QT_DIFFERENCE_SMOKE（打包 exe 相减对话框冒烟；仅测试用）----
     def _run_difference_smoke(self):
-        """Open the scaled-difference dialog from two env paths, report JSON."""
-        raw = (os.environ.get("TA_QT_DIFFERENCE_SMOKE") or "").strip()
-        out_path = os.environ.get("TA_QT_DIFFERENCE_SMOKE_OUT")
-        payload = {"ok": False, "error": None}
-        try:
-            paths = [part for part in raw.split(os.pathsep) if part]
-            if len(paths) != 2:
-                raise ValueError(
-                    "TA_QT_DIFFERENCE_SMOKE needs two paths separated by %r"
-                    % os.pathsep)
-            self.load_paths(paths, show_errors=False)
-            opened = [item for item in self.data.files
-                      if getattr(item, "path", None)]
-            if len(opened) < 2:
-                raise RuntimeError("loading the smoke files failed")
-            dialog = self.open_scaled_difference(datasets=opened[-2:])
-            if dialog is None:
-                raise RuntimeError("the scaled-difference dialog did not open")
-            dialog.set_scales(2.0, 0.0)
-            difference = dialog.update_difference()
-            QtWidgets.QApplication.processEvents()
-            payload = {
-                "ok": difference is not None,
-                "error": None,
-                "rows": int(difference.shape[0]) if difference is not None else 0,
-                "cols": int(difference.shape[1]) if difference is not None else 0,
-                "finite": int(np.isfinite(difference).sum())
-                if difference is not None else 0,
-                "title": dialog.difference_title.text(),
-                "scale_a": dialog.scale_a_edit.text(),
-                "scale_b": dialog.scale_b_edit.text(),
-            }
-            dialog.close()
-        except Exception as exc:        # noqa: BLE001 - smoke must never hang
-            payload = {"ok": False, "error": str(exc)}
-        if out_path:
-            try:
-                with open(out_path, "w", encoding="utf-8") as handle:
-                    json.dump(payload, handle, ensure_ascii=False)
-            except Exception:           # noqa: BLE001
-                pass
-        try:
-            sys.stdout.flush()
-            sys.stderr.flush()
-        except Exception:               # noqa: BLE001
-            pass
-        os._exit(0 if payload.get("ok") else 1)
+        return smoke_hooks.run_difference_smoke(self)
 
     def _maybe_schedule_difference_smoke(self):
-        if os.environ.get("TA_QT_DIFFERENCE_SMOKE"):
-            QtCore.QTimer.singleShot(0, self._run_difference_smoke)
+        return smoke_hooks.maybe_schedule_difference_smoke(self)
 
 
     def _prepare_origin_export(self, plot_key):
@@ -6585,617 +5857,62 @@ class QtApp(QtWidgets.QMainWindow):
                       detail="background export started")
         return True
 
-    # ---- TA_QT_ORIGIN_SMOKE（打包 exe Origin 导出冒烟；仅测试用）----
+    # ---- TA_QT_ORIGIN_SMOKE（打包 exe Origin 导出冒烟；实现见 ui_qt/smoke_hooks.py）----
     def _origin_smoke_keys(self):
-        raw = (os.environ.get("TA_QT_ORIGIN_SMOKE") or "").strip()
-        if not raw:
-            return []
-        if raw.lower() in ("auto", "all", "auto_three", "1", "yes"):
-            return ["spectrum", "kinetics", "heatmap"]
-        return [raw]
+        return smoke_hooks.origin_smoke_keys()
 
     def _finish_origin_smoke(self, code):
-        # 仅测试钩子：导出/JSON 已完成，直接 os._exit 规避 OriginExt 在
-        # 解释器退出阶段 Detach 的 COM 偶发 access violation（Windows）。
-        try:
-            sys.stdout.flush()
-            sys.stderr.flush()
-        except Exception:       # noqa: BLE001
-            pass
-        os._exit(int(code))
+        return smoke_hooks.finish_origin_smoke(code)
 
     def _write_origin_smoke_payload(self, out_path, payload):
-        """把冒烟结果 JSON 写盘（失败只记日志，不改变退出码）。"""
-        if not out_path:
-            out_path = os.path.join(tempfile.gettempdir(),
-                                    "ta_origin_smoke.json")
-        try:
-            directory = os.path.dirname(os.path.abspath(out_path))
-            if directory:
-                os.makedirs(directory, exist_ok=True)
-            with open(out_path, "w", encoding="utf-8") as handle:
-                json.dump(payload, handle, ensure_ascii=False, indent=2)
-        except Exception as exc:        # noqa: BLE001
-            self._origin_log("origin smoke JSON write failed: %s" % exc)
-        return out_path
+        return smoke_hooks.write_origin_smoke_payload(self, out_path, payload)
 
     def _run_origin_smoke(self):
-        """自动导出一次/三条并把诊断 JSON 写盘，然后退出（打包实测用）。
-
-        v3.3.9 起走隔离 runner（GUI 进程不调用 COM）；`selftest` 模式不触碰
-        COM/Origin，只验证打包 exe 的 helper 启动/回传链路。
-        """
-        raw = (os.environ.get("TA_QT_ORIGIN_SMOKE") or "").strip()
-        out_path = os.environ.get("TA_QT_ORIGIN_SMOKE_OUT")
-        if raw.lower() == "selftest":
-            result = self._origin_helper_selftest_sync()
-            ok = bool(result.get("ok"))
-            payload = {"ok": ok, "mode": "selftest", "selftest": True,
-                       "result": result}
-            payload.update(result)
-            self._write_origin_smoke_payload(out_path, payload)
-            self._finish_origin_smoke(0 if ok else 1)
-            return
-        keys = self._origin_smoke_keys()
-        if not keys:
-            return
-        csv_path = os.environ.get("TA_QT_ORIGIN_SMOKE_CSV")
-        if (self.data.dataset is None and csv_path
-                and os.path.isfile(csv_path)):
-            self.load_paths([csv_path], show_errors=False)
-        results = []
-        for key in keys:
-            results.append(self._origin_export_isolated_sync(key))
-        ok = bool(results) and all(item.get("ok") for item in results)
-        payload = {"ok": ok, "mode": os.environ.get("TA_QT_ORIGIN_SMOKE"),
-                   "results": results}
-        if len(results) == 1:
-            payload.update(results[0])
-            payload["key"] = keys[0]
-        self._write_origin_smoke_payload(out_path, payload)
-        self._finish_origin_smoke(0 if ok else 1)
+        return smoke_hooks.run_origin_smoke(self)
 
     def _maybe_schedule_origin_smoke(self):
-        if os.environ.get("TA_QT_ORIGIN_SMOKE"):
-            QtCore.QTimer.singleShot(0, self._run_origin_smoke)
+        return smoke_hooks.maybe_schedule_origin_smoke(self)
 
     # ================================================================== #
-    # B4：项目 .tas（v1 3047-3444 的 Qt 版）
+    # B4：项目 .tas（实现见 ui_qt/project_io.py）
     # ================================================================== #
     def _window_title_default(self):
-        return "TA Data Viewer"
+        return project_io.window_title_default()
 
     def _set_window_title_for_project(self, path):
-        if path:
-            self.setWindowTitle("TA Data Viewer — %s" % os.path.basename(path))
-        else:
-            self.setWindowTitle(self._window_title_default())
+        return project_io.set_window_title_for_project(self, path)
 
     def _project_payload(self, target_path=None):
-        """Build a portable snapshot for the project JSON writer."""
-        target = (target_path or self.project_path
-                  or os.path.join(os.getcwd(), "project.tas"))
-        base_dir = os.path.dirname(os.path.abspath(target))
-
-        def as_range(value):
-            if value is None:
-                return None
-            try:
-                return [float(value[0]), float(value[1])]
-            except (TypeError, ValueError, IndexError):
-                return None
-
-        def curve_data(items, which, origins):
-            result = []
-            for x, y, label in items:
-                x_arr = np.asarray(x, dtype=float).ravel()
-                y_arr = np.asarray(y, dtype=float).ravel()
-                result.append({
-                    "x": [float(v) if np.isfinite(v) else None
-                          for v in x_arr],
-                    "y": [float(v) if np.isfinite(v) else None
-                          for v in y_arr],
-                    "label": str(label),
-                })
-                if origins and origins.get(label):
-                    result[-1]["origin"] = origins[label]
-                recipe = self.retained.recipes[which].get(label)
-                if recipe is not None:
-                    result[-1]["extraction"] = recipe
-            return result
-
-        source_files = [item for item in self.data.files
-                        if not getattr(item, "is_derived", False)]
-        sources = []
-        for item in source_files:
-            path = getattr(item, "path", None)
-            if not path:
-                continue
-            node_id = self._ensure_node_id(item)
-            record = getattr(item, "source_record", None) or source_file_record(path)
-            sources.append({
-                "id": node_id,
-                "name": item.name,
-                "path": record["path"],
-                "rel_path": _relative_or_absolute(record["path"], base_dir),
-                "size": record["size"],
-                "mtime": record["mtime"],
-                "sha256": record["sha256"],
-            })
-        current_node = None
-        if self.data.dataset is not None:
-            current_node = (getattr(self.data.dataset, "node_id", None)
-                            or self._ensure_node_id(self.data.dataset))
-        current_index = None
-        if (self.data.dataset is not None
-                and not getattr(self.data.dataset, "is_derived", False)):
-            current_index = next(
-                (i for i, item in enumerate(source_files)
-                 if item is self.data.dataset), None)
-        payload = {
-            "format": "TA Analyzer Project",
-            "version": "2.1",
-            "created_at": datetime.now().isoformat(timespec="seconds"),
-            "files": [entry["rel_path"] for entry in sources],
-            "sources": sources,
-            "current_node": current_node,
-            "current_index": current_index,
-            "pipeline": self.pipeline,
-            "journal": journal_core.entries_from_payload(self.state.journal),
-            "batches": self.state.pipeline.batches,
-            "kinetics_fits": self.state.kinetics_fits,
-            "global_kinetics_fits": self.state.global_kinetics_fits,
-            "batch_options": batch_core.normalize_options(
-                self.state.pipeline.batch_options),
-            "retained_kinetics": curve_data(
-                self.retained.curves, "tr", self.retained.tr_origins),
-            "retained_spectra": curve_data(
-                self.retained.spectra, "bl", self.retained.bl_origins),
-            "settings": {
-                "cmap_name": self.view.cmap_name,
-                "unit_scale": self.view.unit_scale,
-                "wl_mode": self.view.wl_mode,
-                "plot_theme": self.plot_style,
-                "tr_scale": self.view.tr_scale,
-                "tr_plot_style": self.view.tr_plot_style,
-                "chirp_kinetics_mode": self.chirp_kinetics_mode,
-                "heatmap_mode": self.view.heatmap_mode,
-                "heatmap_time_scale": self.view.heatmap_time_scale,
-                "vmin": self.ranges.vmin,
-                "vmax": self.ranges.vmax,
-                "tr_xlim": as_range(self.ranges.tr_xlim),
-                "tr_ylim": as_range(self.ranges.tr_ylim),
-                "bl_xlim": as_range(self.ranges.bl_xlim),
-                "bl_ylim": as_range(self.ranges.bl_ylim),
-                "show_current_kinetics": bool(self.view.show_current_tr),
-                "show_current_spectrum": bool(self.view.show_current_bl),
-            },
-        }
-        # 普通点选不写流水线，保存实际视图的采样点以便正确恢复比例。
-        if self.data.dataset is not None and self._norm_active("bl"):
-            payload["settings"]["spectrum_selection"] = {
-                "wl_idx": int(self.data.wl_idx), "t_idx": int(self.data.t_idx),
-            }
-        if (self._norm_active("tr")
-                or self._tr_view_dataset() is not self.data.dataset):
-            payload["settings"]["kinetics_selection"] = self._kinetics_selection()
-        return payload
+        return project_io.project_payload(self, target_path=target_path)
 
     def _set_project_settings(self, settings):
-        """Apply saved display settings and synchronize the Qt widgets."""
-        settings = settings if isinstance(settings, dict) else {}
-        from .theme import CMAP_CHOICES
-
-        cmap_name = settings.get("cmap_name")
-        if cmap_name:
-            try:
-                import matplotlib
-
-                if cmap_name in matplotlib.colormaps:
-                    self.view.cmap_name = str(cmap_name)
-            except Exception:       # noqa: BLE001 - matplotlib 不可用就走白名单
-                if cmap_name in CMAP_CHOICES:
-                    self.view.cmap_name = str(cmap_name)
-        if settings.get("unit_scale") in (UNIT_OD, UNIT_MOD):
-            self.view.unit_scale = float(settings["unit_scale"])
-        if settings.get("wl_mode") in ("nm", "eV"):
-            self.view.wl_mode = settings["wl_mode"]
-        if settings.get("plot_theme") in (
-                "Original Modern", "Nature Classic", "Nature Bright",
-                "Nature Muted"):
-            self.plot_style = settings["plot_theme"]
-            self._sync_plot_style_actions()
-        if settings.get("tr_scale") in ("linear", "log"):
-            self.view.tr_scale = settings["tr_scale"]
-        if settings.get("tr_plot_style") in ("line", "line_marker", "marker"):
-            self.view.tr_plot_style = settings["tr_plot_style"]
-        if settings.get("chirp_kinetics_mode") in ("common", "individual"):
-            self.chirp_kinetics_mode = settings["chirp_kinetics_mode"]
-        if settings.get("heatmap_mode") in ("common", "individual"):
-            self.view.heatmap_mode = settings["heatmap_mode"]
-        if settings.get("heatmap_time_scale") in ("log", "linear"):
-            self.view.heatmap_time_scale = settings["heatmap_time_scale"]
-        # Qt 项目可携带（v1 payload 不含）主题/语言扩展键；缺省不改变当前值。
-        theme = settings.get("theme")
-        if theme in ("light", "dark"):
-            self.set_theme(theme, persist=False)
-        lang = settings.get("lang")
-        if lang in ("EN", "ZH"):
-            self.set_language(lang)
-        self.view.show_current_tr = bool(
-            settings.get("show_current_kinetics", True))
-        self.view.show_current_bl = bool(
-            settings.get("show_current_spectrum", True))
-        self.controls_panel.set_cmap(self.view.cmap_name)
-        self._sync_toolbars()
-        self._update_status()
+        return project_io.set_project_settings(self, settings)
 
     def _restore_project_views(self, settings):
-        settings = settings if isinstance(settings, dict) else {}
-
-        def valid_range(value):
-            try:
-                pair = (float(value[0]), float(value[1]))
-                return (pair if np.isfinite(pair).all() and pair[0] < pair[1]
-                        else None)
-            except (TypeError, ValueError, IndexError):
-                return None
-
-        self.ranges.vmin = settings.get("vmin")
-        self.ranges.vmax = settings.get("vmax")
-        for name in ("vmin", "vmax"):
-            value = getattr(self.ranges, name)
-            if value is not None:
-                try:
-                    finite = bool(np.isfinite(float(value)))
-                except (TypeError, ValueError):
-                    finite = False
-                if not finite:
-                    setattr(self.ranges, name, None)
-        self.ranges.tr_xlim = valid_range(settings.get("tr_xlim"))
-        self.ranges.tr_ylim = valid_range(settings.get("tr_ylim"))
-        self.ranges.bl_xlim = valid_range(settings.get("bl_xlim"))
-        self.ranges.bl_ylim = valid_range(settings.get("bl_ylim"))
-        # 显式 Y 范围是用户保存的视图，恢复后关闭「自动跟随当前曲线」，
-        # 否则紧随其后的 redraw_all 会立刻把它覆盖掉（v1 的 latent quirk）。
-        if self.ranges.tr_ylim is not None:
-            self.ranges.auto_lock_tr = False
-            self.ranges.lock_all_tr = False
-        if self.ranges.bl_ylim is not None:
-            self.ranges.auto_lock_bl = False
-            self.ranges.lock_all_bl = False
+        return project_io.restore_project_views(self, settings)
 
     def _write_project(self, path):
-        with open(path, "w", encoding="utf-8") as handle:
-            json.dump(self._project_payload(path), handle, ensure_ascii=False,
-                      indent=2, allow_nan=False, default=json_safe)
-        self.project_path = os.path.abspath(path)
-        self._set_window_title_for_project(self.project_path)
-        self._journal("project", "save_project",
-                      "Saved project %s" % os.path.basename(str(path)),
-                      {"path": self.project_path,
-                       "files": len(self.data.files),
-                       "steps": len(self.pipeline),
-                       "journal": len(self.state.journal),
-                       "batches": len(self.state.pipeline.batches)},
-                      targets=self._file_targets([path]))
+        return project_io.write_project(self, path)
 
     def new_project(self, confirm=True):
-        """Clear current files/record and start from scratch（v1 new_project）。"""
-        if ((self.data.files or self.state.kinetics_fits or self.state.global_kinetics_fits) and confirm
-                and QtWidgets.QMessageBox.question(
-                    self, "New Project",
-                    "Clear the current files and start a new project?")
-                != QtWidgets.QMessageBox.Yes):
-            return None
-        self._close_kinetics_fit_dialog()
-        self._close_global_kinetics_fit_dialog()
-        self.state.kinetics_fits = []
-        self.state.global_kinetics_fits = []
-        self.data.files = []
-        self.data.dataset = None
-        self.data.wl_idx = None
-        self.data.t_idx = None
-        self.data.tr_dataset = None
-        self.data.tr_wl_idx = None
-        self.data.tr_t_idx = None
-        self.retained.curves = []
-        self.retained.spectra = []
-        self.retained.tr_origins = {}
-        self.retained.bl_origins = {}
-        self.retained.recipes = {"tr": {}, "bl": {}}
-        self.retained.tr_selected.clear()
-        self.retained.tr_hidden.clear()
-        self.retained.bl_selected.clear()
-        self.retained.bl_hidden.clear()
-        self.project_path = None
-        self._reset_pipeline_state()
-        self.state.journal = []
-        self.state.pipeline.batches = []
-        self.state.pipeline.batch_options = {}
-        self._reset_undo_history()
-        self.view.show_crosshair = False
-        self.ranges.vmin = None
-        self.ranges.vmax = None
-        self.ranges.tr_xlim = None
-        self.ranges.tr_ylim = None
-        self.ranges.bl_xlim = None
-        self.ranges.bl_ylim = None
-        self._sync_file_list()
-        self.redraw_all()
-        self._set_window_title_for_project(None)
-        panel = getattr(self, "_pipeline_dialog", None)
-        reset = getattr(panel, "reset_project_state", None)
-        if callable(reset):
-            try:
-                reset()
-            except Exception:       # noqa: BLE001 - panel may be closing
-                pass
-        self._journal("project", "new_project", "New project started")
-        self._refresh_pipeline_history()
-        return None
+        return project_io.new_project(self, confirm=confirm)
 
     def save_project(self, path=None):
-        """Save to the current project path（无路径时转 Save As）。"""
-        if path is None and self.project_path is None:
-            return self.save_project_as()
-        target = path or self.project_path
-        try:
-            self._write_project(target)
-            table = L.get(self.lang) or L["EN"]
-            self._toast_saved(
-                table["toast_project_saved"].format(path=target),
-                path=target)
-            return target
-        except Exception as exc:        # noqa: BLE001
-            QtWidgets.QMessageBox.critical(
-                self, "Project", "Unable to save project:\n%s" % exc)
-            return None
+        return project_io.save_project(self, path=path)
 
     def save_project_as(self, path=None):
-        if path is None:
-            default_name = "TA_project.tas"
-            if self.data.dataset is not None:
-                default_name = ("%s_project.tas"
-                                % self._default_dataset_stem())
-            path = self._ask_save_path(
-                "Save TA Project", default_name,
-                self.PROJECT_SAVE_FILTER, ".tas")
-        if not path:
-            return None
-        if not os.path.splitext(path)[1]:
-            path += ".tas"
-        return self.save_project(path)
+        return project_io.save_project_as(self, path=path)
 
     def open_project(self, path=None, show_notes=True):
-        """Open a .tas project (v1 open_project 的 Qt 版）。"""
-        if path is None:
-            path = self._ask_open_path("Open TA Project",
-                                       self.PROJECT_OPEN_FILTER)
-        if not path:
-            return None
-        try:
-            with open(path, "r", encoding="utf-8") as handle:
-                payload = json.load(handle)
-            if payload.get("format") != "TA Analyzer Project":
-                raise ValueError("This file is not a TA Analyzer project.")
-        except Exception as exc:        # noqa: BLE001
-            QtWidgets.QMessageBox.critical(
-                self, "Project", "Unable to open project:\n%s" % exc)
-            return None
-        return self._open_project_payload(payload, path,
-                                          show_notes=show_notes)
+        return project_io.open_project(self, path=path, show_notes=show_notes)
 
     def _open_project_payload(self, payload, path, show_notes=True):
-        """Restore files/pipeline/views/retained/settings from a payload."""
-        self._close_kinetics_fit_dialog()
-        self._close_global_kinetics_fit_dialog()
-        base_dir = os.path.dirname(os.path.abspath(path))
-        self._reset_pipeline_state()
-        self._reset_undo_history()
-        pipeline = [step for step in (payload.get("pipeline") or [])
-                    if isinstance(step, dict)]
-        source_meta = [entry for entry in (payload.get("sources") or [])
-                       if isinstance(entry, dict)]
-        self._seed_node_ids([step.get("id") for step in pipeline])
-        self._seed_node_ids([entry.get("id") for entry in source_meta])
-        self.state.kinetics_fits = self._read_kinetics_fit_records(
-            payload.get("kinetics_fits"))
-        self.state.global_kinetics_fits = self._read_global_kinetics_fit_records(
-            payload.get("global_kinetics_fits"))
-        self._seed_node_ids(record["source"].get("node") for records in
-                            (self.state.kinetics_fits, self.state.global_kinetics_fits)
-                            for record in records)
-
-        loaded, missing, changed = [], [], []
-        if source_meta:
-            for entry in source_meta:
-                csv_path = self._resolve_source_path(entry, base_dir)
-                try:
-                    dataset = Dataset(csv_path)
-                except Exception:       # noqa: BLE001 - 文件缺失/损坏要可读
-                    missing.append(csv_path)
-                    continue
-                dataset.node_id = entry.get("id") or self._new_node_id("s")
-                dataset.source_record = source_file_record(
-                    csv_path, use_cache=False)
-                self._node_ids.add(dataset.node_id)
-                loaded.append(dataset)
-                recorded_hash = entry.get("sha256")
-                if recorded_hash and dataset.source_record["sha256"] != recorded_hash:
-                    changed.append(os.path.basename(csv_path))
-        else:
-            for saved_path in payload.get("files", []):
-                csv_path = (saved_path if os.path.isabs(saved_path)
-                            else os.path.join(base_dir, saved_path))
-                csv_path = os.path.abspath(csv_path)
-                try:
-                    dataset = Dataset(csv_path)
-                except Exception:       # noqa: BLE001
-                    missing.append(csv_path)
-                    continue
-                dataset.node_id = self._new_node_id("s")
-                dataset.source_record = source_file_record(csv_path)
-                loaded.append(dataset)
-
-        self.data.files = loaded
-        self.data.dataset = None
-        self.retained.recipes = {"tr": {}, "bl": {}}
-        for which, key, attribute in (
-                ("tr", "retained_kinetics", "curves"),
-                ("bl", "retained_spectra", "spectra")):
-            curves, metadata = [], []
-            for item in payload.get(key) or []:
-                if not isinstance(item, dict):
-                    continue
-                try:
-                    curves.append((np.asarray(item["x"], dtype=float),
-                                   np.asarray(item["y"], dtype=float),
-                                   str(item.get("label", "retained"))))
-                except (KeyError, TypeError, ValueError):
-                    continue
-                metadata.append(item)
-            curves = self._dedupe_retained_labels(curves)
-            setattr(self.retained, attribute, curves)
-            origins = {}
-            for (_x, _y, label), item in zip(curves, metadata):
-                if item.get("origin"):
-                    origins[label] = str(item["origin"])
-                recipe = item.get("extraction")
-                if isinstance(recipe, dict) and recipe.get("profile") == which:
-                    self.retained.recipes[which][label] = recipe
-            setattr(self.retained, which + "_origins", origins)
-        self.retained.bl_selected.clear()
-        self.retained.bl_hidden.clear()
-
-        self.pipeline = list(pipeline)
-        # v3.7.0：操作日志 / 批处理记录随项目保存和恢复（旧项目缺失时为空）。
-        self.state.journal = journal_core.entries_from_payload(
-            payload.get("journal"))
-        self._seed_node_ids(
-            target["ref"] for entry in self.state.journal
-            for target in entry["targets"] if target["kind"] in ("dataset", "node"))
-        self._seed_node_ids(
-            recipe.get("target") for recipes in self.retained.recipes.values()
-            for recipe in recipes.values())
-        self.state.pipeline.batches = [
-            record for record in (payload.get("batches") or [])
-            if isinstance(record, dict)]
-        self.state.pipeline.batch_options = batch_core.normalize_options(
-            payload.get("batch_options"))
-        stale_panel = getattr(self, "_pipeline_dialog", None)
-        if stale_panel is not None and hasattr(stale_panel, "_options_loaded"):
-            stale_panel.reset_project_state()
-        replay_report, replay_error = [], None
-        if self.pipeline:
-            node_map = {item.node_id: item for item in loaded if item.node_id}
-            try:
-                created, replay_report = apply_pipeline_steps(
-                    node_map, self.pipeline, skip_missing=bool(missing))
-                self.data.files = loaded + created
-            except Exception as exc:    # noqa: BLE001
-                replay_error = str(exc)
-
-        settings = payload.get("settings", {})
-        unavailable_curves = self._rebuild_retained_curves()
-        if self.data.files:
-            index = len(self.data.files) - 1
-            target_id = payload.get("current_node")
-            if target_id:
-                found = next(
-                    (i for i, item in enumerate(self.data.files)
-                     if getattr(item, "node_id", None) == target_id), None)
-                if found is not None:
-                    index = found
-            elif payload.get("current_index") is not None:
-                try:
-                    index = int(payload.get("current_index"))
-                except (TypeError, ValueError):
-                    index = len(self.data.files) - 1
-                index = max(0, min(index, len(self.data.files) - 1))
-            self.set_current(index)
-            self._set_project_settings(settings)
-            spectrum_selection = None
-            if (isinstance(settings, dict) and target_id
-                    and target_id == self.data.dataset.node_id):
-                spectrum_selection = settings.get("spectrum_selection")
-            kinetics_selection = (settings.get("kinetics_selection")
-                                  if isinstance(settings, dict) else None)
-            self._restore_recorded_view_state(spectrum_selection, kinetics_selection)
-            self._restore_project_views(settings)
-            self.redraw_all()
-        else:
-            self._set_project_settings(settings)
-            self._sync_file_list()
-            self.redraw_all()
-
-        self.project_path = os.path.abspath(path)
-        self._set_window_title_for_project(self.project_path)
-        self._refresh_pipeline_panel()
-
-        notes = []
-        if unavailable_curves:
-            notes.append("%d retained curve(s) kept from saved values; their "
-                         "recorded input is unavailable." % len(unavailable_curves))
-        if missing:
-            notes.append("%d CSV file(s) were not found." % len(missing))
-            notes.extend("  " + str(item) for item in missing[:5])
-        if changed:
-            notes.append("Source file(s) changed since the recording:\n  "
-                         + "\n  ".join(changed[:5]))
-        if replay_error:
-            notes.append("The recorded pipeline could not be replayed:\n%s"
-                         % replay_error)
-        elif replay_report:
-            differing = [item for item in replay_report
-                         if item["status"] in ("differs", "shape-differs")]
-            if differing:
-                notes.append(
-                    "%d of %d pipeline step(s) replayed to a different "
-                    "result: %s" % (
-                        len(differing), len(replay_report),
-                        ", ".join("%s(%s)" % (item["id"], item["status"])
-                                  for item in differing)))
-        if notes and show_notes:
-            QtWidgets.QMessageBox.warning(
-                self, "Project",
-                "Project opened with notes:\n\n" + "\n\n".join(notes))
-        self._journal(
-            "project", "open_project",
-            "Opened project %s" % os.path.basename(str(path)),
-            {"path": os.path.abspath(str(path)), "files": len(loaded),
-             "missing": len(missing), "changed": len(changed),
-             "replay_error": replay_error},
-            status="ok" if not missing and not replay_error else "skipped",
-            detail="; ".join(str(item) for item in notes[:3]))
-        self._refresh_pipeline_history()
-        return {
-            "path": os.path.abspath(path),
-            "missing": missing,
-            "changed": changed,
-            "replay_error": replay_error,
-            "replay_report": replay_report,
-            "notes": notes,
-        }
+        return project_io.open_project_payload(
+            self, payload, path, show_notes=show_notes)
 
     @staticmethod
     def _resolve_source_path(entry, base_dir):
-        """Prefer the recorded absolute path, fall back to the relative one."""
-        absolute = entry.get("path")
-        relative = entry.get("rel_path")
-        candidates = []
-        if absolute:
-            candidates.append(absolute)
-        if relative:
-            candidates.append(os.path.join(base_dir, relative))
-        for candidate in candidates:
-            if candidate and os.path.isfile(candidate):
-                return os.path.abspath(candidate)
-        if absolute:
-            return os.path.abspath(absolute)
-        if relative:
-            return os.path.abspath(os.path.join(base_dir, relative))
-        return ""
+        return project_io.resolve_source_path(entry, base_dir)
 
 class _RangeDialog(QtWidgets.QDialog):
     """v1 _ask_range 的 Qt 版：两个 QDoubleSpinBox + OK/Cancel（模态）。"""
