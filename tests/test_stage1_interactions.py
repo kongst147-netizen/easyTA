@@ -772,21 +772,40 @@ class OffscreenStage1Topic2Tests(_OffscreenAppMixin, unittest.TestCase):
         self.win.data.wl_idx = 3
         self.win._update_selection_views()
 
+        # Left/Right control wavelength axis; Shift steps by 5.
         ev_right = QtGui.QKeyEvent(
             QtCore.QEvent.KeyPress, QtCore.Qt.Key_Right, QtCore.Qt.NoModifier)
         self.assertTrue(menus_shortcuts.handle_key_press(self.win, ev_right, watched=self.win.heat_panel.plot))
-        self.assertEqual(self.win.data.t_idx, 3)
+        self.assertEqual(self.win.data.wl_idx, 4)
+        self.assertEqual(self.win.data.t_idx, 2)
 
         ev_shift_right = QtGui.QKeyEvent(
             QtCore.QEvent.KeyPress, QtCore.Qt.Key_Right, QtCore.Qt.ShiftModifier)
         self.assertTrue(menus_shortcuts.handle_key_press(self.win, ev_shift_right, watched=self.win.heat_panel.plot))
-        self.assertEqual(self.win.data.t_idx, min(8, len(ds.times) - 1))
+        self.assertEqual(self.win.data.wl_idx, min(9, len(ds.wavelengths) - 1))
 
-        # Clamp at lower bound.
-        self.win.data.t_idx = 1
+        # Clamp wavelength at lower bound with Shift+Left.
+        self.win.data.wl_idx = 1
         ev_shift_left = QtGui.QKeyEvent(
             QtCore.QEvent.KeyPress, QtCore.Qt.Key_Left, QtCore.Qt.ShiftModifier)
         menus_shortcuts.handle_key_press(self.win, ev_shift_left, watched=self.win.heat_panel.plot)
+        self.assertEqual(self.win.data.wl_idx, 0)
+
+        # Up/Down control time axis; Shift steps by 5 and clamps at lower bound.
+        ev_up = QtGui.QKeyEvent(
+            QtCore.QEvent.KeyPress, QtCore.Qt.Key_Up, QtCore.Qt.NoModifier)
+        self.assertTrue(menus_shortcuts.handle_key_press(self.win, ev_up, watched=self.win.heat_panel.plot))
+        self.assertEqual(self.win.data.t_idx, 3)
+
+        ev_shift_up = QtGui.QKeyEvent(
+            QtCore.QEvent.KeyPress, QtCore.Qt.Key_Up, QtCore.Qt.ShiftModifier)
+        self.assertTrue(menus_shortcuts.handle_key_press(self.win, ev_shift_up, watched=self.win.heat_panel.plot))
+        self.assertEqual(self.win.data.t_idx, min(8, len(ds.times) - 1))
+
+        self.win.data.t_idx = 1
+        ev_shift_down = QtGui.QKeyEvent(
+            QtCore.QEvent.KeyPress, QtCore.Qt.Key_Down, QtCore.Qt.ShiftModifier)
+        menus_shortcuts.handle_key_press(self.win, ev_shift_down, watched=self.win.heat_panel.plot)
         self.assertEqual(self.win.data.t_idx, 0)
 
         # Repeat scan sets _key_scanning and release flushes cleanly.
@@ -805,15 +824,18 @@ class OffscreenStage1Topic2Tests(_OffscreenAppMixin, unittest.TestCase):
         self._pump()
         with mock.patch.object(QtWidgets.QApplication, "focusWidget", return_value=wl_edit):
             self.assertTrue(menus_shortcuts.is_text_input_focused())
+            wl_before = self.win.data.wl_idx
             t_before = self.win.data.t_idx
             ev_right2 = QtGui.QKeyEvent(
                 QtCore.QEvent.KeyPress, QtCore.Qt.Key_Right, QtCore.Qt.NoModifier)
             self.assertFalse(menus_shortcuts.handle_key_press(self.win, ev_right2, watched=wl_edit))
+            self.assertEqual(self.win.data.wl_idx, wl_before)
             self.assertEqual(self.win.data.t_idx, t_before)
 
     def test_consecutive_key_events_and_independent_tr_stepping(self):
         heat = self.win.heat_panel
         self.win.data.t_idx = 0
+        self.win.data.wl_idx = 0
         self.win._update_selection_views()
         self.win.tr_panel.sel_entry.clearFocus()
 
@@ -823,21 +845,21 @@ class OffscreenStage1Topic2Tests(_OffscreenAppMixin, unittest.TestCase):
             ) as spy_finish:
                 for _ in range(5):
                     ev = QtGui.QKeyEvent(
-                        QtCore.QEvent.KeyPress, QtCore.Qt.Key_Right,
+                        QtCore.QEvent.KeyPress, QtCore.Qt.Key_Up,
                         QtCore.Qt.NoModifier, autorep=False)
                     self.assertTrue(QtCore.QCoreApplication.sendEvent(heat.plot, ev))
                 self.assertEqual(self.win.data.t_idx, 5)
 
                 for _ in range(5):
                     ev_rep = QtGui.QKeyEvent(
-                        QtCore.QEvent.KeyPress, QtCore.Qt.Key_Right,
+                        QtCore.QEvent.KeyPress, QtCore.Qt.Key_Up,
                         QtCore.Qt.NoModifier, autorep=True)
                     self.assertTrue(QtCore.QCoreApplication.sendEvent(heat.plot, ev_rep))
                 self.assertEqual(self.win.data.t_idx, 10)
                 self.assertTrue(self.win._key_scanning)
 
                 ev_rel = QtGui.QKeyEvent(
-                    QtCore.QEvent.KeyRelease, QtCore.Qt.Key_Right,
+                    QtCore.QEvent.KeyRelease, QtCore.Qt.Key_Up,
                     QtCore.Qt.NoModifier, autorep=False)
                 self.assertTrue(QtCore.QCoreApplication.sendEvent(heat.plot, ev_rel))
                 self.assertFalse(self.win._key_scanning)
@@ -854,22 +876,24 @@ class OffscreenStage1Topic2Tests(_OffscreenAppMixin, unittest.TestCase):
         self.win.data.wl_idx = 4
         self.win._update_selection_views()
 
+        # Left/Right on independently bound TR steps only TR wavelength.
         with mock.patch.object(
             QtWidgets.QApplication, "focusWidget", return_value=self.win.tr_panel.plot
         ):
-            ev_up = QtGui.QKeyEvent(
-                QtCore.QEvent.KeyPress, QtCore.Qt.Key_Up, QtCore.Qt.NoModifier)
-            self.assertTrue(QtCore.QCoreApplication.sendEvent(self.win.tr_panel.plot, ev_up))
+            ev_right = QtGui.QKeyEvent(
+                QtCore.QEvent.KeyPress, QtCore.Qt.Key_Right, QtCore.Qt.NoModifier)
+            self.assertTrue(QtCore.QCoreApplication.sendEvent(self.win.tr_panel.plot, ev_right))
         self.assertEqual(self.win.data.tr_wl_idx, 3)
         self.assertEqual(self.win.data.wl_idx, 4)
         self.assertIs(self.win.data.tr_dataset, files[0])
 
+        # Left/Right outside TR steps main wavelength and jointly re-pins TR.
         with mock.patch.object(
             QtWidgets.QApplication, "focusWidget", return_value=heat.plot
         ):
-            ev_up2 = QtGui.QKeyEvent(
-                QtCore.QEvent.KeyPress, QtCore.Qt.Key_Up, QtCore.Qt.NoModifier)
-            self.assertTrue(QtCore.QCoreApplication.sendEvent(heat.plot, ev_up2))
+            ev_right2 = QtGui.QKeyEvent(
+                QtCore.QEvent.KeyPress, QtCore.Qt.Key_Right, QtCore.Qt.NoModifier)
+            self.assertTrue(QtCore.QCoreApplication.sendEvent(heat.plot, ev_right2))
         self.assertEqual(self.win.data.wl_idx, 5)
         self.assertIs(self.win.data.tr_dataset, files[1])
         self.assertEqual(self.win.data.tr_wl_idx, self.win.data.wl_idx)
@@ -958,7 +982,7 @@ class OffscreenStage1Topic2Tests(_OffscreenAppMixin, unittest.TestCase):
         self.assertTrue(self.win.is_workspace_dirty())
         self.assertTrue(self.win.windowTitle().endswith(" *"))
 
-        # With TR independently bound in a saved project, a real Qt Up event marks dirty + '*'.
+        # With TR independently bound in a saved project, a real Qt Right event marks dirty + '*'.
         self.win.open_project(BGSUB_RECIPE, show_notes=False)
         self._pump()
         self.win.data.tr_dataset = self.win.data.files[0]
@@ -968,11 +992,11 @@ class OffscreenStage1Topic2Tests(_OffscreenAppMixin, unittest.TestCase):
         self.assertFalse(self.win.windowTitle().endswith(" *"))
         self.win.tr_panel.plot.setFocus()
         self._pump()
-        ev_up = QtGui.QKeyEvent(
-            QtCore.QEvent.KeyPress, QtCore.Qt.Key_Up, QtCore.Qt.NoModifier)
-        QtCore.QCoreApplication.sendEvent(self.win.tr_panel.plot, ev_up)
+        ev_right = QtGui.QKeyEvent(
+            QtCore.QEvent.KeyPress, QtCore.Qt.Key_Right, QtCore.Qt.NoModifier)
+        QtCore.QCoreApplication.sendEvent(self.win.tr_panel.plot, ev_right)
         self._pump()
-        self.assertTrue(ev_up.isAccepted())
+        self.assertTrue(ev_right.isAccepted())
         self.assertTrue(self.win.is_workspace_dirty())
         self.assertTrue(self.win.windowTitle().endswith(" *"))
 

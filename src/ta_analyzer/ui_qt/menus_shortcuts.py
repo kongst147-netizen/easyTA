@@ -683,13 +683,13 @@ def handle_key_press(app, event, watched=None):
         return False
     step = 5 if (mods & QtCore.Qt.ShiftModifier) else 1
     if key == QtCore.Qt.Key_Left:
-        return step_crosshair(app, "t", -step, auto_repeat=event.isAutoRepeat(), watched=watched)
-    if key == QtCore.Qt.Key_Right:
-        return step_crosshair(app, "t", step, auto_repeat=event.isAutoRepeat(), watched=watched)
-    if key == QtCore.Qt.Key_Down:
         return step_crosshair(app, "wl", -step, auto_repeat=event.isAutoRepeat(), watched=watched)
-    if key == QtCore.Qt.Key_Up:
+    if key == QtCore.Qt.Key_Right:
         return step_crosshair(app, "wl", step, auto_repeat=event.isAutoRepeat(), watched=watched)
+    if key == QtCore.Qt.Key_Down:
+        return step_crosshair(app, "t", -step, auto_repeat=event.isAutoRepeat(), watched=watched)
+    if key == QtCore.Qt.Key_Up:
+        return step_crosshair(app, "t", step, auto_repeat=event.isAutoRepeat(), watched=watched)
     return False
 
 
