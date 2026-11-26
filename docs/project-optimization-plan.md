@@ -16,15 +16,15 @@
 | --- | --- | --- | --- | --- | --- |
 | **1** | 框选自动回弹、一键重置缩放与光标锚定滚轮缩放 | `panels/heat.py`、`panels/profile.py`、`plotting.py`、`app.py` | 交互体验 | 阶段一 | ✅ 已完成（2026-11-25） |
 | **2** | 方向键逐帧扫谱、未保存防丢、`.tas` 拖放、最近文件与热键梳理 | `menus_shortcuts.py`、`project_io.py`、`app.py`、`io/prefs.py`、`strings.py` | 交互与防呆 | 阶段一 | ✅ 已完成（2026-11-25） |
-| **3** | 图上拖拽阴影带实时预览区间平均与一键保留 | `panels/profile.py`、`core/averages.py`、`app.py` | 图上直观操作 | 阶段二 | ⬜ 待开始 |
+| **3** | 图上拖拽阴影带实时预览区间平均与一键保留 | `panels/profile.py`、`panels/heat.py`、`retained_ops.py`、`core/averages.py`、`app.py` | 图上直观操作 | 阶段二 | ✅ 已完成（2026-11-26） |
 | **4** | 色标单弹窗合并与右键快捷控制（`±Max` 对称 / `2%–98%` 抗噪） | `dialogs/colorbar_range.py`、`panels/heat.py`、`plotting.py`、`app.py` | 图上直观操作 | 阶段一 | ✅ 已完成（2026-11-25） |
 | **5** | 修复“屏幕叠加 vs 导出图片”不一致、完善偏好记忆与双语收口 | `export_figs.py`、`io/prefs.py`、`strings.py`、`dialogs/*` | 一致性与本地化 | 阶段一 | ✅ 已完成（2026-11-26） |
-| **6A** | 稳健负延迟背景扣除（按时间窗 + 中位数 / $3\sigma$ 抗毛刺 + 残差预览） | `core/ops/background.py`、`core/kernel.py`、`dialogs/background.py` | Pipeline 算子增强 | 阶段二 | ⬜ 待开始 |
+| **6A** | 稳健负延迟背景扣除（按时间窗 + 中位数 / $3\sigma$ 抗毛刺 + 残差预览） | `core/ops/background.py`、`core/kernel.py`、`core/batch.py`、`dialogs/background.py` | Pipeline 算子增强 | 阶段二 | ✅ 已完成（2026-11-26） |
 | **6B** | 热图与动力学图同步的 **分段线性–对数轴（Lin-Log）** 及轴上交互标记 | `plotting.py`、`state.py`、`panels/heat.py`、`panels/kinetics.py`、`export_figs.py` | 核心视图升级 | 阶段二 | ⬜ 待开始 |
 | **7** | 分析内核全面进阶（平均寿命、批量拟合表、SVD 判阶、串联 EADS、峰位移追踪） | `core/kinetics.py`、`core/global_kinetics.py`、`core/peak_tracking.py`（新）、`dialogs/*` | 分析内核进阶 | 阶段三 | ⬜ 待开始 |
 | **8** | 大矩阵加载提速与源文件哈希缓存 | `core/data.py`、`io/sources.py` | 底层性能 | 阶段一 | ✅ 已完成（2026-11-25） |
 | **9** | `.tas` 全局拟合存储瘦身（Schema v2 无损重建与共享输入去重） | `app.py` / `project_io.py`、`core/global_kinetics.py` | 存储性能 | 阶段三 | ⬜ 待开始 |
-| **10** | `app.py` 模块化拆分（7,260+ 行解耦为单一职责子模块） | `ui_qt/app.py` 及新增 `ui_qt/*` 控制器模块 | 工程架构 | 穿插先导 + 收口 | 🚧 进行中（已抽离 `smoke_hooks` / `undo` / `export_actions` / `project_io` / `menus_shortcuts`） |
+| **10** | `app.py` 模块化拆分（7,260+ 行解耦为单一职责子模块） | `ui_qt/app.py` 及新增 `ui_qt/*` 控制器模块 | 工程架构 | 穿插先导 + 收口 | 🚧 进行中（已抽离 `smoke_hooks` / `undo` / `export_actions` / `project_io` / `menus_shortcuts` / `retained_ops`） |
 
 ---
 
@@ -505,14 +505,14 @@ flowchart TD
   - 数值回归：逗号/制表符/引号单元格/UTF-8 BOM/尾部注释 CSV 的 `parse_csv` 输出与旧实现逐值严格相等；大矩阵基准耗时显著下降；文件修改后 SHA-256 缓存自动失效重算。
   - 离屏 Qt 回归：已补齐 `tests/test_stage1_interactions.py` 与 `tests/test_stage1_topic5.py`，全套 `unittest discover` **74/74 通过（0 失败，0 错误，0 跳过）**，`TA_QT_ORIGIN_SMOKE=selftest`（GUI 主进程 COM 模块为空）与 `TA_QT_EXPORT_SMOKE`（1625×1260 PNG）均退出码 0，冻结 `i18n.py` 保持 0 diff（本机真实 Origin COM 写入未实测）。
 
-### 阶段二：图上区间平均、稳健背景扣除与同步分段 Lin-Log 时间轴（专题 3、6A、6B）
+### 阶段二：图上区间平均、稳健背景扣除与同步分段 Lin-Log 时间轴（专题 3、6A、6B） — 🚧 进行中（已完成专题 3、6A）
 - **交付内容**：
-  1. 光谱/动力学图 `Avg` 阴影带拖拽实时跨图预览与一键保留（专题 3 + 抽离 `retained_ops.py`）；
-  2. 负延迟背景扣除支持 `time_window`（如 `t ≤ -0.5 ps`）与 `median` / `trimmed_3sigma` 统计量及上下双图残差对比预览（专题 6A）；
-  3. 热图与动力学图同步 **分段线性–对数轴（Lin-Log）**、轴上可拖拽/可双击分段标记、`.tas` 保存恢复与 `export_figs.py` `FuncScale` 导出对齐（专题 6B）。
+  1. ✅ **[已完成，2026-11-26]** 光谱/动力学图 `Avg` 阴影带拖拽实时跨图预览、热图双虚线导引、自适应浮动微控制条（单端保精度编辑、`Enter` 一键保留与 `Esc` 优先退出、`linear`/`log` 与 `nm`/`eV` 同步）并同步从 `app.py` 抽离 `ui_qt/retained_ops.py`（专题 3 + 专题 10 增量解耦，`app.py` 缩减 430+ 行）；
+  2. ✅ **[已完成，2026-11-26]** 负延迟背景扣除支持 `time_window`（如 `t ≤ -0.5 ps` 与有界 `[t_min, t_max]`，零帧抛错绝不静默回退）与 `median` / `trimmed_3sigma`（MAD 抗毛刺 + $K < 5$ 自动回退中位数 + 非有限值过滤）、上下双联背景/残差诊断预览及跨网格批处理适配，同时保持旧配方 `examples/background-subtraction.tas` 与 `first_n`+`mean` 重放逐字节不变（专题 6A）；
+  3. ⬜ **[待开始]** 热图与动力学图同步 **分段线性–对数轴（Lin-Log）**、轴上可拖拽/可双击分段标记、`.tas` 保存恢复与 `export_figs.py` `FuncScale` 导出对齐（专题 6B）。
 - **验证标准**：
-  - 数值与兼容性：旧配方 `examples/background-subtraction.tas` 重放结果逐字节不变；注入人工单帧尖峰毛刺的合成数据下，`median` 与 `trimmed_3sigma` 背景误差显著低于 `mean`；`Lin-Log` 正逆变换在全实数域满足 $f^{-1}(f(t)) = t$（误差 $< 10^{-13}$）且 $t = t_{\text{lin}}$ 处一阶导数连续。
-  - 离屏 Qt 回归：拖动动力学图分段标记时热图 Y 轴分段标记与栅格同步更新，双击标记修改 `linlog_threshold_ps` 生效，导出 PNG 与屏幕分段刻度一致。
+  - 数值与兼容性：已补齐 `tests/test_background_robust.py`（13 项，验证旧配方 `examples/background-subtraction.tas` 重放逐字节一致、注入单帧毛刺与非有限值样本下 `median` 与 `trimmed_3sigma` 精度、跨网格批处理及 `ChirpDialog` 关闭后背景回调安全）；待专题 6B 补齐 `Lin-Log` 正逆变换与一阶导数连续单测。
+  - 离屏 Qt 回归：已补齐 `tests/test_stage2_topic3_retained.py`（9 项，覆盖 `bl`/`tr` 阴影带拖拽防抖即时保留、0 点区间防护、1040 px 窗口不裁切、数据集切换与 `undo`/`redo` 状态同步）；八模块全套离屏 Qt 回归（`test_stage2_topic3_retained`、`test_background_robust`、`test_app_decoupling`、`test_data_io`、`test_stage1_interactions`、`test_stage1_topic5`、`test_kinetics`、`test_global_kinetics`）**89/89 通过（0 失败，0 错误，0 跳过）**，冻结 `i18n.py` 保持 0 diff。待专题 6B 补齐 Lin-Log 离屏联动与导出回归。
 
 ### 阶段三：分析内核全面进阶、`.tas` 存储瘦身与模块化收口（专题 7、9、10 收尾）
 - **交付内容**：
