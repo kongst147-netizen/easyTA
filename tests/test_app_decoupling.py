@@ -21,12 +21,17 @@ from ta_analyzer.core import journal as journal_core
 from ta_analyzer.core import kernel as core_kernel
 from ta_analyzer.ui_qt import (
     export_actions,
+    fit_controller,
     normalization as normalization_mod,
+    origin_controller,
     pipeline as pipeline_helpers,
+    pipeline_controller,
+    plot_actions,
     project_io,
     retained_ops,
     smoke_hooks,
     undo as undo_mod,
+    view_controller,
 )
 from ta_analyzer.ui_qt.state import AppState
 
@@ -249,7 +254,12 @@ def _undefined_module_globals(tree):
 
 class AppDecouplingContractTests(unittest.TestCase):
     def test_app_py_contracts_and_delegates(self):
-        _, tree = _parse_ast(APP_PATH)
+        app_source, tree = _parse_ast(APP_PATH)
+        self.assertLessEqual(
+            len(app_source.splitlines()),
+            2200,
+            f"app.py exceeded 2200-line shell budget ({len(app_source.splitlines())} lines)",
+        )
         top_defs = {
             node.name: node
             for node in tree.body
@@ -267,13 +277,25 @@ class AppDecouplingContractTests(unittest.TestCase):
                         assign_names.add(t.id)
         self.assertIn("OriginNotReadyError", assign_names)
 
-        # Verify static imports of the 4 decoupled modules for PyInstaller collection
+        # Verify static imports of all decoupled modules for PyInstaller collection
         static_imports = set()
         for node in tree.body:
             if isinstance(node, ast.ImportFrom) and node.level == 1 and node.module is None:
                 for alias in node.names:
                     static_imports.add(alias.name)
-        for mod_name in ("export_actions", "menus_shortcuts", "project_io", "retained_ops", "smoke_hooks", "undo"):
+        for mod_name in (
+            "export_actions",
+            "fit_controller",
+            "menus_shortcuts",
+            "origin_controller",
+            "pipeline_controller",
+            "plot_actions",
+            "project_io",
+            "retained_ops",
+            "smoke_hooks",
+            "undo",
+            "view_controller",
+        ):
             self.assertIn(mod_name, static_imports)
 
         qt_app = top_defs["QtApp"]
@@ -295,6 +317,16 @@ class AppDecouplingContractTests(unittest.TestCase):
             "PPTX_FILTER",
             "PROJECT_SAVE_FILTER",
             "PROJECT_OPEN_FILTER",
+            "_ORIGIN_TRANSIENT_HRESULTS",
+            "_ORIGIN_RETRY_DELAYS",
+            "_ORIGIN_MAX_ATTEMPTS",
+            "_ORIGIN_READY_TIMEOUT",
+            "_ORIGIN_READY_INTERVAL",
+            "_ORIGIN_HELPER_TIMEOUT",
+            "_ORIGIN_HELPER_ENV",
+            "_ORIGIN_REQUEST_ENV",
+            "_ORIGIN_RESULT_ENV",
+            "_ORIGIN_LOG_ENV",
         ):
             self.assertIn(const_name, class_consts)
 
@@ -418,6 +450,67 @@ class AppDecouplingContractTests(unittest.TestCase):
             "retain_avg_band": (["self"], [], False),
             "is_avg_band_active": (["self", "which"], [], False),
             "_on_avg_band_changed": (["self", "which", "lo", "hi"], [], False),
+            # fit_controller (32)
+            "_visible_kinetics_fit_curves": (["self"], [], False),
+            "_fit_processing_steps": (["self", "node"], [], False),
+            "_kinetics_fit_candidates": (["self", "curve_key"], [], False),
+            "_kinetics_fit_overlay": (["self", "record", "curves"], [], False),
+            "_active_kinetics_fit_overlays": (["self"], [], False),
+            "_render_kinetics_fit_overlays": (["self", "colors"], [], False),
+            "_kinetics_fit_history": (["self"], [], False),
+            "_sync_kinetics_fit_history": (["self"], [], False),
+            "_kinetics_fit_enabled": (["self"], [], False),
+            "_sync_kinetics_fit_actions": (["self"], [], False),
+            "open_kinetics_fit_dialog": (["self", "_checked"], ["curve_key", "candidate"], False),
+            "_forget_kinetics_fit_dialog": (["self", "dialog"], [], False),
+            "_close_kinetics_fit_dialog": (["self"], [], False),
+            "_add_kinetics_fits": (["self", "records"], [], False),
+            "_remove_kinetics_fit": (["self", "key"], [], False),
+            "_toggle_kinetics_fit_overlay": (["self", "record"], [], False),
+            "_read_kinetics_fit_records": (["records"], [], True),
+            "_global_kinetics_fit_enabled": (["self"], [], False),
+            "_global_kinetics_fit_source": (["self"], [], False),
+            "open_global_kinetics_fit_dialog": (["self", "_checked"], [], False),
+            "_forget_global_kinetics_fit_dialog": (["self", "dialog"], [], False),
+            "_close_global_kinetics_fit_dialog": (["self"], [], False),
+            "_sync_global_kinetics_fit": (["self"], [], False),
+            "_add_global_kinetics_fits": (["self", "records"], [], False),
+            "_remove_global_kinetics_fit": (["self", "key"], [], False),
+            "_read_global_kinetics_fit_records": (["records", "global_fit_inputs", "node_map"], [], True),
+            "_peak_tracking_enabled": (["self"], [], False),
+            "_peak_tracking_source": (["self"], [], False),
+            "open_peak_tracking_dialog": (["self", "_checked"], [], False),
+            "_forget_peak_tracking_dialog": (["self", "dialog"], [], False),
+            "_close_peak_tracking_dialog": (["self"], [], False),
+            "_sync_peak_tracking_dialog": (["self"], [], False),
+            # origin_controller (27 static/instance methods + classmethod _origin_is_transient)
+            "_origin_unique_labels": (["labels"], [], True),
+            "_origin_write_columns": (["self", "op", "title", "columns", "labels", "units", "axes"], [], False),
+            "_origin_same_axis": (["curves"], [], True),
+            "_origin_curve_columns": (["self", "curves", "axis_name"], [], False),
+            "_prepare_origin_export": (["self", "plot_key"], [], False),
+            "_origin_log_path": (["self"], [], False),
+            "_origin_log": (["self", "text"], [], False),
+            "_origin_error_details": (["exc"], [], True),
+            "_origin_probe_ready": (["self", "op"], [], False),
+            "_origin_wait_until_ready": (["self", "op", "timeout", "interval"], [], False),
+            "_origin_run_with_retry": (["self", "action", "label"], [], False),
+            "_origin_ensure_application": (["self", "op"], [], False),
+            "_origin_write_with_launch": (["self", "op", "payload"], [], False),
+            "_origin_export_sync": (["self", "plot_key", "payload"], [], False),
+            "_origin_release": (["self", "label"], [], False),
+            "_origin_helper_source_dir": ([], [], True),
+            "_origin_helper_command": (["self"], [], False),
+            "_origin_helper_environment": (["self", "request_path", "result_path"], [], False),
+            "_origin_helper_exit_text": (["code"], [], True),
+            "_origin_default_result": (["log_path"], [], True),
+            "_origin_run_helper": (["self", "request", "timeout"], [], False),
+            "_origin_export_isolated_sync": (["self", "plot_key", "payload", "selftest"], [], False),
+            "_origin_helper_selftest_sync": (["self"], [], False),
+            "_origin_export_finished": (["self", "result"], [], False),
+            "_origin_payload_column_count": (["payload"], [], True),
+            "export_origin_payload": (["self", "plot_key", "payload"], ["log_label"], False),
+            "_export_data_to_origin": (["self", "plot_key"], [], False),
         }
 
         for name, (exp_args, exp_kwonly, exp_static) in expected_methods.items():
@@ -429,6 +522,11 @@ class AppDecouplingContractTests(unittest.TestCase):
                 decs = [ast.unparse(d) for d in fn.decorator_list]
                 self.assertEqual("staticmethod" in decs, exp_static)
 
+        self.assertIn("_origin_is_transient", methods)
+        transient_fn = methods["_origin_is_transient"]
+        self.assertEqual([a.arg for a in transient_fn.args.args], ["cls", "exc"])
+        self.assertIn("classmethod", [ast.unparse(d) for d in transient_fn.decorator_list])
+
         # Verify keyword-only default on _save_plot_image(..., *, current_view=False)
         save_fn = methods["_save_plot_image"]
         self.assertEqual(ast.unparse(save_fn.args.kw_defaults[0]), "False")
@@ -438,7 +536,19 @@ class AppDecouplingContractTests(unittest.TestCase):
         self.assertEqual(unresolved, [], f"Undefined globals in app.py: {unresolved}")
 
     def test_dag_and_lazy_qt_boundaries(self):
-        for name in ("smoke_hooks.py", "undo.py", "export_actions.py", "project_io.py", "menus_shortcuts.py", "retained_ops.py"):
+        for name in (
+            "smoke_hooks.py",
+            "undo.py",
+            "export_actions.py",
+            "project_io.py",
+            "menus_shortcuts.py",
+            "retained_ops.py",
+            "fit_controller.py",
+            "origin_controller.py",
+            "pipeline_controller.py",
+            "view_controller.py",
+            "plot_actions.py",
+        ):
             mod_path = os.path.join(UI_QT_DIR, name)
             with self.subTest(module=name):
                 source, tree = _parse_ast(mod_path)
@@ -494,6 +604,11 @@ class _FakeApp:
     PPTX_FILTER = export_actions.PPTX_FILTER
     PROJECT_SAVE_FILTER = project_io.PROJECT_SAVE_FILTER
     PROJECT_OPEN_FILTER = project_io.PROJECT_OPEN_FILTER
+    _ORIGIN_HELPER_TIMEOUT = origin_controller.ORIGIN_HELPER_TIMEOUT
+    _ORIGIN_HELPER_ENV = origin_controller.ORIGIN_HELPER_ENV
+    _ORIGIN_REQUEST_ENV = origin_controller.ORIGIN_REQUEST_ENV
+    _ORIGIN_RESULT_ENV = origin_controller.ORIGIN_RESULT_ENV
+    _ORIGIN_LOG_ENV = origin_controller.ORIGIN_LOG_ENV
 
     def __init__(self):
         self.state = AppState()
@@ -751,6 +866,18 @@ class _FakeApp:
     def _open_project_payload(self, payload, path, show_notes=True): return project_io.open_project_payload(self, payload, path, show_notes=show_notes)
     @staticmethod
     def _resolve_source_path(entry, base_dir): return project_io.resolve_source_path(entry, base_dir)
+
+    def _fit_processing_steps(self, node): return fit_controller.fit_processing_steps(self, node)
+    @staticmethod
+    def _dataset_source_tip(dataset): return retained_ops.dataset_source_tip(dataset)
+    @staticmethod
+    def _origin_unique_labels(labels): return origin_controller.origin_unique_labels(labels)
+    @staticmethod
+    def _origin_same_axis(curves): return origin_controller.origin_same_axis(curves)
+    def _origin_curve_columns(self, curves, axis_name): return origin_controller.origin_curve_columns(self, curves, axis_name)
+    def _origin_log_path(self): return origin_controller.origin_log_path()
+    @staticmethod
+    def _origin_helper_source_dir(): return origin_controller.origin_helper_source_dir()
 
 
 class DecoupledControllersUnitTests(unittest.TestCase):
@@ -1073,6 +1200,203 @@ class DecoupledControllersUnitTests(unittest.TestCase):
         self.assertEqual(app.pipeline, [])
         self.assertEqual(app.state.journal[-1]["op"], "new_project")
 
+    def test_fit_controller_records_and_peak_tracking_source(self):
+        from ta_analyzer.core.global_kinetics import input_matrix_sha256
+        from ta_analyzer.core.peak_tracking import build_peak_kinetics_candidate, track_peak_evolution
+
+        # Single-curve kinetics fit record reader (accepts valid v1, rejects invalid/duplicates)
+        times = np.geomspace(0.2, 50.0, 40)
+        comp = 0.5 * np.exp(-times / 5.0)
+        vals = comp + 0.01
+        kres = {
+            "converged": True,
+            "predicted": vals.tolist(),
+            "residuals": np.zeros_like(vals).tolist(),
+            "mask": np.ones(times.shape, dtype=bool).tolist(),
+            "components": [comp.tolist()],
+            "parameters": [
+                {"name": "tau1", "value": 5.0, "stderr": 0.1},
+                {"name": "A1", "value": 0.5, "stderr": 0.01},
+                {"name": "C", "value": 0.01, "stderr": 0.001},
+            ],
+        }
+        valid_k = {
+            "version": 1,
+            "id": "k1",
+            "source": {"legend_key": "__current__", "extraction": {}, "node": "s1"},
+            "input": {"times": times.tolist(), "values": vals.tolist()},
+            "settings": {"components": 1},
+            "result": kres,
+        }
+        bad_shape = {**valid_k, "id": "k-bad", "input": {"times": [1.0, 2.0], "values": [1.0]}}
+        dup_k = {**valid_k}
+        parsed_k = fit_controller.read_kinetics_fit_records([valid_k, bad_shape, dup_k, {"version": 99}])
+        self.assertEqual([r["id"] for r in parsed_k], ["k1"])
+
+        # Global kinetics fit record reader (v1 + v2 node_map + v2 pool + SHA-256 verification)
+        g_times = np.geomspace(0.2, 40.0, 25)
+        g_wl = np.array([500.0, 520.0, 540.0, 560.0])
+        dads = np.array([[1.0, 0.8, 0.4, -0.2]])
+        g_mat = np.outer(dads[0], np.exp(-g_times / 6.0))
+        g_mask = np.ones(g_mat.shape, dtype=bool)
+        g_settings = {
+            "components": 1,
+            "background": False,
+            "irf": False,
+            "range_ps": [float(g_times[0]), float(g_times[-1])],
+            "range_nm": [500.0, 560.0],
+        }
+        gres = {
+            "converged": True,
+            "n_points": int(g_mat.size),
+            "n_free": 1,
+            "warnings": [],
+            "rmse": 0.0,
+            "aic": -100.0,
+            "bic": -95.0,
+            "dads": dads,
+            "background_spectrum": None,
+            "parameters": [{"name": "tau1", "value": 6.0, "stderr": 0.05}],
+            "predicted": g_mat.copy(),
+            "residuals": np.zeros_like(g_mat),
+            "mask": g_mask,
+        }
+        ds = core_data.Dataset.derived(g_times, g_wl, g_mat, "synth.csv", node_id="s1")
+        sha = input_matrix_sha256(g_times, g_wl, g_mat)
+        compact_result = {k: v for k, v in gres.items() if k not in ("predicted", "residuals", "mask")}
+
+        v1_rec = {
+            "version": 1,
+            "id": "g-v1",
+            "source": {"node": "s1"},
+            "input": {"times": g_times, "wavelengths": g_wl, "values": g_mat},
+            "settings": g_settings,
+            "result": gres,
+        }
+        v2_node_rec = {
+            "version": 2,
+            "id": "g-v2-node",
+            "source": {"node": "s1"},
+            "input_ref": {"kind": "node", "node": "s1", "sha256": sha},
+            "settings": g_settings,
+            "result": compact_result,
+        }
+        v2_pool_rec = {
+            "version": 2,
+            "id": "g-v2-pool",
+            "source": {"node": "missing"},
+            "input_id": "pool-1",
+            "settings": g_settings,
+            "result": compact_result,
+        }
+        v2_tampered = {
+            **v2_pool_rec,
+            "id": "g-v2-bad-sha",
+            "input_id": "pool-bad",
+        }
+        pool = {
+            "pool-1": {"times": g_times, "wavelengths": g_wl, "values": g_mat, "sha256": sha},
+            "pool-bad": {"times": g_times, "wavelengths": g_wl, "values": g_mat, "sha256": "0" * 64},
+        }
+
+        def _pure_numpy_reconstruct(t_arr, wl_arr, v_arr, _cfg, res_dict):
+            tau1 = float(res_dict["parameters"][0]["value"])
+            pred = np.outer(np.asarray(res_dict["dads"], dtype=float)[0], np.exp(-np.asarray(t_arr, dtype=float) / tau1))
+            mask = np.ones((np.asarray(wl_arr).size, np.asarray(t_arr).size), dtype=bool)
+            return {**res_dict, "predicted": pred, "residuals": np.asarray(v_arr, dtype=float) - pred, "mask": mask}
+
+        with mock.patch.object(fit_controller, "reconstruct_global_fit", side_effect=_pure_numpy_reconstruct):
+            parsed_g = fit_controller.read_global_kinetics_fit_records(
+                [v1_rec, v2_node_rec, v2_pool_rec, v2_tampered],
+                global_fit_inputs=pool,
+                node_map={"s1": ds},
+            )
+        self.assertEqual([r["id"] for r in parsed_g], ["g-v1", "g-v2-node", "g-v2-pool"])
+        for rec in parsed_g:
+            self.assertTrue(np.allclose(rec["result"]["predicted"], gres["predicted"], rtol=1e-10, atol=1e-12))
+
+        # Peak tracking source & candidate flow
+        empty_app = _FakeApp()
+        self.assertFalse(fit_controller.peak_tracking_enabled(empty_app))
+        self.assertIsNone(fit_controller.peak_tracking_source(empty_app))
+
+        app = self.app
+        self.assertTrue(fit_controller.peak_tracking_enabled(app))
+        src = fit_controller.peak_tracking_source(app)
+        self.assertEqual(src["unit_scale"], app.view.unit_scale)
+        self.assertEqual(src["wl_mode"], app.view.wl_mode)
+        self.assertEqual(src["source"]["node"], app.data.dataset.node_id)
+        track_res = track_peak_evolution(src["times"], src["wavelengths"], src["values"])
+        cand = build_peak_kinetics_candidate(
+            track_res,
+            observable="peak_wl_nm",
+            dataset_name=src["source"]["dataset"],
+            node_id=src["source"]["node"],
+            processing=src["source"]["processing"],
+            source_origin=src["source"]["origin"],
+        )
+        self.assertEqual(cand["source"]["kind"], "peak_tracking")
+
+    def test_origin_controller_helpers_environment_and_columns(self):
+        self.assertEqual(origin_controller.origin_helper_exit_text(None), "unknown")
+        self.assertEqual(origin_controller.origin_helper_exit_text(0), "0")
+        self.assertEqual(origin_controller.origin_helper_exit_text(1), "1")
+        self.assertEqual(origin_controller.origin_helper_exit_text(-1073741819), "0xC0000005")
+        self.assertEqual(origin_controller.origin_helper_exit_text(0xC0000005), "0xC0000005")
+
+        self.assertEqual(origin_controller.origin_payload_column_count(None), 0)
+        self.assertEqual(origin_controller.origin_payload_column_count(("T", [[1], [2], [3]], [], [], [])), 3)
+        self.assertEqual(origin_controller.origin_payload_column_count({"columns": [[1], [2]]}), 2)
+        self.assertEqual(
+            origin_controller.origin_payload_column_count({"sheets": [{"columns": [[1], [2]]}, {"columns": [[3]]}]}),
+            3,
+        )
+
+        src_dir = origin_controller.origin_helper_source_dir()
+        self.assertTrue(os.path.isfile(os.path.join(src_dir, "ta_analyzer", "__init__.py")))
+
+        with mock.patch.dict(
+            os.environ,
+            {"TA_QT_EXPORT_SMOKE": "1", "TA_ORIGIN_HELPER": "old"},
+            clear=False,
+        ):
+            env = origin_controller.origin_helper_environment(self.app, "/tmp/req.pkl", "/tmp/res.json")
+        self.assertNotIn("TA_QT_EXPORT_SMOKE", env)
+        self.assertEqual(env["MPLBACKEND"], "Agg")
+        self.assertEqual(env[origin_controller.ORIGIN_HELPER_ENV], "1")
+        self.assertEqual(env[origin_controller.ORIGIN_REQUEST_ENV], "/tmp/req.pkl")
+        self.assertEqual(env[origin_controller.ORIGIN_RESULT_ENV], "/tmp/res.json")
+        self.assertIn(origin_controller.ORIGIN_LOG_ENV, env)
+        self.assertTrue(env["PYTHONPATH"].startswith(src_dir))
+
+        # Shared axis vs distinct axis column building
+        t_shared = np.array([1.0, 2.0, 3.0])
+        cols, names, units, axes = origin_controller.origin_curve_columns(
+            self.app,
+            [
+                (t_shared, np.array([0.1, 0.2, 0.3]), "500 nm", "mOD"),
+                (t_shared, np.array([0.4, 0.5, 0.6]), "500 nm", "mOD"),
+            ],
+            "Time",
+        )
+        self.assertEqual(len(cols), 3)
+        self.assertEqual(names, ["Time", "500 nm", "500 nm (2)"])
+        self.assertEqual(units, ["ps", "mOD", "mOD"])
+        self.assertEqual(axes, ["x", "y", "y"])
+
+        cols2, names2, units2, axes2 = origin_controller.origin_curve_columns(
+            self.app,
+            [
+                (np.array([1.0, 2.0]), np.array([0.1, 0.2]), "500 nm", "mOD"),
+                (np.array([1.0, 2.0, 3.0]), np.array([0.3, 0.4, 0.5]), "550 nm", "mOD"),
+            ],
+            "Time",
+        )
+        self.assertEqual(len(cols2), 4)
+        self.assertEqual(names2, ["Time (500 nm)", "500 nm", "Time (550 nm)", "550 nm"])
+        self.assertEqual(units2, ["ps", "mOD", "ps", "mOD"])
+        self.assertEqual(axes2, ["x", "y", "x", "y"])
+
 
 @unittest.skipUnless(_QT_AVAILABLE, _QT_SKIP_REASON)
 class OffscreenQtAppIntegrationTests(unittest.TestCase):
@@ -1082,7 +1406,7 @@ class OffscreenQtAppIntegrationTests(unittest.TestCase):
         from ta_analyzer.ui_qt.app import create_app
 
         self.qt_app, self.window = create_app(theme_mode="light", lang="EN")
-        self.tmpdir = tempfile.TemporaryDirectory()
+        self.tmpdir = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
 
     def tearDown(self):
         try:

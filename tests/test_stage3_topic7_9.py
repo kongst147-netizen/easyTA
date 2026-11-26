@@ -280,7 +280,7 @@ class Topic9SchemaV2StorageTests(unittest.TestCase):
         # Build Compare 1-3 records directly with fast fixed/free fits
         pass
 
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             csv_path = os.path.join(tmp, "matrix500x300.csv")
             ds_orig = Dataset.derived(times, wavelengths, values, "matrix500x300.csv", node_id="s1")
             write_dataset_csv(csv_path, ds_orig)

@@ -744,6 +744,9 @@ def new_project(app, confirm=True):
         cancel_avg()
     app._close_kinetics_fit_dialog()
     app._close_global_kinetics_fit_dialog()
+    close_peak = getattr(app, "_close_peak_tracking_dialog", None)
+    if callable(close_peak):
+        close_peak()
     app.state.kinetics_fits = []
     app.state.global_kinetics_fits = []
     app.data.files = []
@@ -778,6 +781,11 @@ def new_project(app, confirm=True):
     app.ranges.tr_ylim = None
     app.ranges.bl_xlim = None
     app.ranges.bl_ylim = None
+    for panel_attr in ("tr_panel", "bl_panel"):
+        panel = getattr(app, panel_attr, None)
+        reset_dismissed = getattr(panel, "reset_legend_dismissed", None)
+        if callable(reset_dismissed):
+            reset_dismissed()
     app._sync_file_list()
     app.redraw_all()
     mark_workspace_clean(app)
@@ -870,6 +878,9 @@ def open_project_payload(app, payload, path, show_notes=True):
         cancel_avg()
     app._close_kinetics_fit_dialog()
     app._close_global_kinetics_fit_dialog()
+    close_peak = getattr(app, "_close_peak_tracking_dialog", None)
+    if callable(close_peak):
+        close_peak()
     base_dir = os.path.dirname(os.path.abspath(path))
     app._reset_pipeline_state()
     app._reset_undo_history()
@@ -1008,6 +1019,11 @@ def open_project_payload(app, payload, path, show_notes=True):
 
     settings = payload.get("settings", {})
     unavailable_curves = app._rebuild_retained_curves()
+    for panel_attr in ("tr_panel", "bl_panel"):
+        panel = getattr(app, panel_attr, None)
+        reset_dismissed = getattr(panel, "reset_legend_dismissed", None)
+        if callable(reset_dismissed):
+            reset_dismissed()
     if app.data.files:
         index = len(app.data.files) - 1
         target_id = payload.get("current_node")

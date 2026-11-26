@@ -390,7 +390,16 @@ def write_prefs(**values):
                         os.close(fd)
                     except OSError:
                         pass
-            os.replace(tmp_path, abs_path)
+            for attempt in range(5):
+                try:
+                    os.replace(tmp_path, abs_path)
+                    break
+                except PermissionError:
+                    if attempt == 4:
+                        raise
+                    import time
+
+                    time.sleep(0.02 * (attempt + 1))
             tmp_path = None
             return path
         except Exception:
