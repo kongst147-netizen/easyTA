@@ -138,7 +138,19 @@ def _parameter_names(count, background, irf):
         ("fwhm",) if irf else ())
 
 
-def _model_formula(count, background, irf, values=None):
+def _resolve_y_symbol(source):
+    if not isinstance(source, dict):
+        return "ΔA"
+    sym = str(source.get("y_symbol") or "").strip()
+    if sym:
+        return sym
+    unit = str(source.get("signal_unit") or "").strip()
+    if unit in ("", "mOD", "ΔA", "OD", "a.u."):
+        return "ΔA"
+    return "y"
+
+
+def _model_formula(count, background, irf, values=None, *, y_symbol="ΔA"):
     """Show the selected model or the same expression with fitted values."""
     terms = []
     for i, subscript in enumerate("₁₂₃"[:count], 1):
@@ -160,7 +172,8 @@ def _model_formula(count, background, irf, values=None):
         decay += (" − " if offset < 0 else " + ") + ("C" if values is None else _number(abs(offset)))
     t0 = "t − t₀" if values is None else (
         ("t + " if values["t0"] < 0 else "t − ") + f"{_number(abs(values['t0']))} ps")
-    return f"ΔA(t) = {decay}    (d = {t0})"
+    prefix = str(y_symbol or "ΔA")
+    return f"{prefix}(t) = {decay}    (d = {t0})"
 
 
 def _record_formula(record):
@@ -168,8 +181,9 @@ def _record_formula(record):
     values = {p.get("parameter", p["name"]): p["value"] for p in record["result"]["parameters"]}
     names = _parameter_names(settings["components"], settings.get("background"), settings.get("irf"))
     complete = all(values.get(name) is not None and np.isfinite(values[name]) for name in names)
+    y_symbol = _resolve_y_symbol(record.get("source"))
     return _model_formula(settings["components"], settings.get("background"), settings.get("irf"),
-                          values if complete else None)
+                          values if complete else None, y_symbol=y_symbol)
 
 
 def _freeze_candidate(item):
@@ -771,7 +785,8 @@ class KineticsFitDialog(QtWidgets.QDialog):
                     and existing.get("range_ps") == item.get("range_ps")
                     and np.array_equal(existing["times"], item["times"], equal_nan=True)
                     and np.array_equal(existing["values"], item["values"], equal_nan=True)):
-                self.curve_combo.setCurrentIndex(index)
+                if self.curve_combo.currentIndex() != index:
+                    self.curve_combo.setCurrentIndex(index)
                 return
         index = len(self._candidates)
         self._candidates.append(item)
@@ -820,7 +835,15 @@ class KineticsFitDialog(QtWidgets.QDialog):
         item = self._active_source()
         if item is None:
             return
-        self._load_settings({"range_ps": item.get("range_ps")}, item)
+        default_bg = bool(
+            item.get(
+                "default_background",
+                (item.get("source") or {}).get("kind") == "peak_tracking",
+            )
+        )
+        self._load_settings(
+            {"range_ps": item.get("range_ps"), "background": default_bg}, item
+        )
         self._record = self._record_source = None
         self._errors = []
         self.preview_button.show()
@@ -851,7 +874,11 @@ class KineticsFitDialog(QtWidgets.QDialog):
             self._ui_update = False
 
     def _data_limits(self, item):
-        times = item["times"]
+        times = np.asarray(item["times"], dtype=float)
+        values = np.asarray(item["values"], dtype=float)
+        finite_pair = times[np.isfinite(times) & np.isfinite(values)]
+        if finite_pair.size:
+            return float(finite_pair.min()), float(finite_pair.max())
         finite = times[np.isfinite(times)]
         if finite.size:
             return float(finite.min()), float(finite.max())
@@ -979,8 +1006,9 @@ class KineticsFitDialog(QtWidgets.QDialog):
             with QtCore.QSignalBlocker(self.params):
                 self.params.item(_T0_ROW, 0).setText(_edit_number(first))
         current_fit = self._record is not None and self._result_revision == self._revision
+        y_symbol = _resolve_y_symbol(source)
         self.formula.setText(_record_formula(self._record) if current_fit
-                             else _model_formula(count, background, irf))
+                             else _model_formula(count, background, irf, y_symbol=y_symbol))
         times, values = item["times"], item["values"]
         try:
             from ...core.kinetics import fit_mask
@@ -1010,7 +1038,10 @@ class KineticsFitDialog(QtWidgets.QDialog):
         order = np.argsort(x, kind="stable")
         valid = np.isfinite(x) & np.isfinite(values)
         data_valid = np.isfinite(x[order])
-        self.data_curve.setData(x[order][data_valid], values[order][data_valid])
+        if np.any(valid):
+            self.data_curve.setData(x[order][data_valid], values[order][data_valid])
+        else:
+            self.data_curve.setData([], [])
         self.used_curve.setData(x[valid & mask], values[valid & mask])
         self.fit_curve.setData([], [])
         self.residual_curve.setData([], [])
@@ -1020,17 +1051,30 @@ class KineticsFitDialog(QtWidgets.QDialog):
             prediction = np.asarray(result["predicted"], dtype=float)
             residuals = np.asarray(result["residuals"], dtype=float)
             fit_valid = np.isfinite(x[order]) & np.isfinite(prediction[order])
-            self.fit_curve.setData(x[order][fit_valid], prediction[order][fit_valid])
-            self.residual_curve.setData(x[valid & old_mask], residuals[valid & old_mask])
+            if np.any(fit_valid):
+                self.fit_curve.setData(x[order][fit_valid], prediction[order][fit_valid])
+            res_valid = valid & old_mask & np.isfinite(residuals)
+            if np.any(res_valid):
+                self.residual_curve.setData(x[res_valid], residuals[res_valid])
         if self._preview is not None:
-            self.preview_curve.setData(x[order][data_valid], self._preview[order][data_valid])
+            prev_valid = data_valid & np.isfinite(self._preview[order])
+            if np.any(prev_valid):
+                self.preview_curve.setData(x[order][data_valid], self._preview[order][data_valid])
+            else:
+                self.preview_curve.setData([], [])
             if self.legend.getLabel(self.preview_curve) is None:
                 self.legend.addItem(self.preview_curve, self._t("Preview", "预览"))
         else:
             self.preview_curve.setData([], [])
             self.legend.removeItem(self.preview_curve)
-        unit = str(self._active_source()["source"].get("signal_unit") or "ΔA")
-        set_axis_label(self.plot.getPlotItem(), "left", unit, self._theme)
+        source = self._active_source()["source"]
+        unit = str(source.get("signal_unit") or "ΔA")
+        y_symbol = _resolve_y_symbol(source)
+        if str(source.get("y_symbol") or "").strip():
+            y_label = f"{y_symbol} ({unit})" if unit else y_symbol
+        else:
+            y_label = unit
+        set_axis_label(self.plot.getPlotItem(), "left", y_label, self._theme)
         set_axis_label(self.residual_plot.getPlotItem(), "left",
                        self._t("Residual (%s)", "残差 (%s)") % unit, self._theme)
         set_axis_label(self.residual_plot.getPlotItem(), "bottom",

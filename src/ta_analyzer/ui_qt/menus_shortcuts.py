@@ -289,6 +289,11 @@ def build_menu(app):
         ui_text(app.lang, "global_kinetics_fit"),
         handler=app.open_global_kinetics_fit_dialog)
     app._global_kinetics_fit_action.setEnabled(False)
+    app._peak_tracking_action = app._add_action(
+        menu, "analysis", "peak_tracking",
+        ui_text(app.lang, "peak_tracking"),
+        handler=app.open_peak_tracking_dialog)
+    app._peak_tracking_action.setEnabled(False)
     menu.addSeparator()
     app._add_action(menu, "analysis", "chirp_correction",
                     "Chirp Correction (T0)...",
@@ -490,6 +495,7 @@ _RETRANSLATABLE_ACTIONS = (
     ("action_analysis_average_spectrum", "act_analysis_average_spectrum"),
     ("action_analysis_kinetics_fit", "kinetics_fit"),
     ("action_analysis_global_kinetics_fit", "global_kinetics_fit"),
+    ("action_analysis_peak_tracking", "peak_tracking"),
     ("action_analysis_chirp_correction", "act_analysis_chirp_correction"),
     ("action_analysis_heatmap_mode", "act_analysis_heatmap_mode"),
     ("action_analysis_heatmap_mode_common", "act_analysis_heatmap_mode_common"),

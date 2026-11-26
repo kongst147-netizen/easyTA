@@ -98,6 +98,9 @@ hiddenimports = [
     # 避免打包后点按钮时才暴露缺模块。
     "ta_analyzer.ui_qt.dialogs.difference",
     "ta_analyzer.ui_qt.scaled_difference",
+    # Topic 7.3：特征峰动态位移与展宽追踪
+    "ta_analyzer.core.peak_tracking",
+    "ta_analyzer.ui_qt.dialogs.peak_tracking",
 ]
 
 a = Analysis(

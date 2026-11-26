@@ -56,6 +56,7 @@ from .plotting import (
     linlog_forward,
     linlog_inverse,
     linlog_tick_pairs,
+    nearest_edges,
     normalize_time_scale,
     sanitize_linlog_threshold,
 )
@@ -102,7 +103,7 @@ PLOT_KEYS = ("heat", "tr", "bl")
 
 __all__ = ["ExportState", "render_heat", "render_tr", "render_bl",
            "render_all", "render_kinetics_fit", "render_global_kinetics_fit",
-           "figure_png_bytes"]
+           "render_peak_tracking", "figure_png_bytes"]
 
 
 # --------------------------------------------------------------------------- #
@@ -1258,7 +1259,14 @@ def render_kinetics_fit(record, *, plot_theme="Original Modern", theme="light",
     ax_top.set_title(f"{title_top}\n{subtitle}", fontsize=9.5,
                      color=spec["text"], pad=8)
 
-    ax_top.set_ylabel(f"ΔA ({unit})")
+    y_symbol = str(source.get("y_symbol") or "").strip()
+    if y_symbol:
+        top_ylabel = f"{y_symbol} ({unit})" if unit else y_symbol
+    elif unit in ("mOD", "ΔA", "OD", "a.u."):
+        top_ylabel = f"ΔA ({unit})"
+    else:
+        top_ylabel = unit or "y"
+    ax_top.set_ylabel(top_ylabel)
     ax_res.set_ylabel(ui_text(lang_code, "fit_fig_residual"))
     ax_res.set_xlabel(ui_text(lang_code, "fit_fig_time_ps"))
     _style_axes(ax_top, spec)
@@ -1456,6 +1464,195 @@ def render_global_kinetics_fit(record, *, wavelength_index=None,
     sub = "  |  ".join(part for part in (taus_summary, stats_line) if part)
     fig.suptitle(f"{header}\n{sub}", fontsize=10.0, color=spec["text"], y=0.98)
     fig.subplots_adjust(left=0.11, right=0.96, top=0.88, bottom=0.08)
+    return fig
+
+
+def render_peak_tracking(
+    result,
+    *,
+    wl_unit="nm",
+    fwhm_unit="nm",
+    time_scale="linear",
+    linlog_threshold_ps=1.0,
+    plot_theme="Original Modern",
+    theme="light",
+    lang="EN",
+    cmap="RdBu_r",
+    unit_scale=1000.0,
+    signal_unit="mOD",
+    title="",
+):
+    """Render composite dynamic peak & FWHM tracking figure (heatmap + peak + FWHM)."""
+    if not isinstance(result, dict):
+        raise ValueError("Peak tracking result dict is required.")
+    lang_code = "ZH" if str(lang or "EN").strip().upper() == "ZH" else "EN"
+    stub = types.SimpleNamespace(
+        plot_theme=plot_theme or "Original Modern",
+        theme=str(theme or "light").lower(),
+        cmap_name=cmap or "RdBu_r",
+    )
+    spec = _plot_theme_spec(stub)
+    palette = _palette(stub)
+
+    scale = normalize_time_scale(time_scale, default="linear")
+    t_lin = sanitize_linlog_threshold(linlog_threshold_ps, 1.0)
+    wl_u = "eV" if str(wl_unit or "nm").strip().lower() == "ev" else "nm"
+    fw_u = "meV" if str(fwhm_unit or "nm").strip().lower() == "mev" else "nm"
+
+    times = np.asarray(result.get("times", []), dtype=float).ravel()
+    wl = np.asarray(result.get("wavelengths", []), dtype=float).ravel()
+    band_data = result.get("band_data")
+    nan_t = np.full(times.shape, np.nan, dtype=float)
+    peak_wl = np.asarray(result.get("peak_wl", nan_t), dtype=float).ravel()
+    peak_ev = np.asarray(result.get("peak_ev", nan_t), dtype=float).ravel()
+    fwhm_nm = np.asarray(result.get("fwhm_nm", nan_t), dtype=float).ravel()
+    fwhm_mev = np.asarray(result.get("fwhm_mev", nan_t), dtype=float).ravel()
+
+    t_order = np.argsort(times, kind="stable") if times.size else np.array([], dtype=int)
+    t_s = times[t_order] if t_order.size else times
+    valid_t = ((np.isfinite(t_s) & (t_s > 0.0)) if scale == "log" else np.isfinite(t_s))
+
+    fig = Figure(figsize=(7.2, 7.6), dpi=FIG_DPI)
+    FigureCanvasAgg(fig)
+    fig.set_facecolor(spec["figure_bg"])
+    gs = fig.add_gridspec(3, 1, height_ratios=[1.25, 1.0, 1.0], hspace=0.34)
+    ax_heat = fig.add_subplot(gs[0])
+    ax_peak = fig.add_subplot(gs[1])
+    ax_fwhm = fig.add_subplot(gs[2], sharex=ax_peak)
+
+    # Top: local heatmap + overlaid λ_peak(t) trajectory
+    pm = None
+    if band_data is not None and wl.size > 0 and t_s.size > 0:
+        bd = np.asarray(band_data, dtype=float)
+        if bd.shape == (wl.size, times.size):
+            wl_order = np.argsort(wl, kind="stable")
+            wl_s = wl[wl_order]
+            z = bd[np.ix_(wl_order, t_order)].T * float(unit_scale)
+            hm_mask = valid_t if scale == "log" else (valid_t if np.any(valid_t) else np.isfinite(t_s))
+            t_hm = t_s[hm_mask]
+            z_hm = z[hm_mask, :]
+            if t_hm.size > 0 and wl_s.size > 0:
+                cm = _get_cmap(stub)
+                z_masked = ma.masked_invalid(z_hm)
+                (lo, hi), vcenter = resolve_color_levels(
+                    z_hm, None, None, center_zero=True
+                )
+                pm_kwargs = {"cmap": cm}
+                if vcenter is not None:
+                    pm_kwargs["norm"] = TwoSlopeNorm(vmin=lo, vcenter=vcenter, vmax=hi)
+                else:
+                    pm_kwargs["vmin"] = lo
+                    pm_kwargs["vmax"] = hi
+                if scale == "log":
+                    x_edges = nearest_edges(wl_s)
+                    y_edges = np.power(10.0, nearest_edges(np.log10(t_hm)))
+                    pm = ax_heat.pcolormesh(
+                        x_edges, y_edges, z_masked, shading="flat", **pm_kwargs
+                    )
+                else:
+                    pm = ax_heat.pcolormesh(
+                        wl_s, t_hm, z_masked, shading="auto", **pm_kwargs
+                    )
+
+    p_wl_s = peak_wl[t_order] if peak_wl.size == times.size else peak_wl
+    traj_mask = valid_t & np.isfinite(p_wl_s) if p_wl_s.size == t_s.size else np.zeros(0, dtype=bool)
+    if np.any(traj_mask):
+        ax_heat.plot(
+            p_wl_s[valid_t], t_s[valid_t],
+            color=spec["marker"], lw=1.8, marker="o", markersize=2.8, zorder=5,
+            label=ui_text(lang_code, "peak_track_traj_legend"),
+        )
+
+    _style_axes(ax_heat, spec)
+    ax_heat.set_xlabel(ui_text(lang_code, "fit_fig_wavelength_nm"))
+    ax_heat.set_ylabel(ui_text(lang_code, "fit_fig_time_ps"))
+    ax_heat.set_title(
+        ui_text(lang_code, "peak_track_fig_heat_title"),
+        fontsize=9.5, color=spec["text"], pad=5,
+    )
+    if scale == "log" and np.any(valid_t):
+        ax_heat.set_yscale("log")
+    elif scale == "linlog" and np.any(valid_t):
+        _apply_linlog_axis(ax_heat, "y", t_lin, spec)
+    else:
+        ax_heat.set_yscale("linear")
+        ax_heat.yaxis.set_minor_locator(AutoMinorLocator(2))
+    ax_heat.xaxis.set_minor_locator(AutoMinorLocator(2))
+    handles_h, _ = ax_heat.get_legend_handles_labels()
+    if handles_h:
+        _style_fit_legend(ax_heat.legend(fontsize=8.0, loc="best", frameon=True), spec)
+
+    # Middle: Peak position vs time
+    y_pk = (peak_ev[t_order] if wl_u == "eV" else peak_wl[t_order]) if times.size else np.array([])
+    pk_mask = valid_t & np.isfinite(y_pk) if y_pk.size == t_s.size else np.zeros(0, dtype=bool)
+    if np.any(pk_mask):
+        ax_peak.plot(
+            t_s[valid_t], y_pk[valid_t],
+            color=spec["tr"], lw=1.8, marker="o", markersize=3.2,
+        )
+    _style_axes(ax_peak, spec)
+    _apply_fit_grid(ax_peak, spec)
+    ax_peak.set_ylabel(
+        ui_text(lang_code, "peak_track_ev_label" if wl_u == "eV" else "peak_track_wl_label")
+    )
+    ax_peak.set_title(
+        ui_text(lang_code, "peak_track_fig_pos_title"),
+        fontsize=9.5, color=spec["text"], pad=4,
+    )
+
+    # Bottom: FWHM vs time
+    y_fw = (fwhm_mev[t_order] if fw_u == "meV" else fwhm_nm[t_order]) if times.size else np.array([])
+    fw_mask = valid_t & np.isfinite(y_fw) if y_fw.size == t_s.size else np.zeros(0, dtype=bool)
+    if np.any(fw_mask):
+        ax_fwhm.plot(
+            t_s[valid_t], y_fw[valid_t],
+            color=spec["bl"], lw=1.8, marker="o", markersize=3.2,
+        )
+    _style_axes(ax_fwhm, spec)
+    _apply_fit_grid(ax_fwhm, spec)
+    ax_fwhm.set_ylabel(
+        ui_text(lang_code, "peak_track_fwhm_mev_label" if fw_u == "meV" else "peak_track_fwhm_nm_label")
+    )
+    ax_fwhm.set_xlabel(ui_text(lang_code, "fit_fig_time_ps"))
+    ax_fwhm.set_title(
+        ui_text(lang_code, "peak_track_fig_fwhm_title"),
+        fontsize=9.5, color=spec["text"], pad=4,
+    )
+
+    if scale == "log" and np.any(valid_t):
+        ax_peak.set_xscale("log")
+        ax_fwhm.set_xscale("log")
+    elif scale == "linlog" and np.any(valid_t):
+        _apply_linlog_axis(ax_peak, "x", t_lin, spec)
+        _apply_linlog_axis(ax_fwhm, "x", t_lin, spec)
+    else:
+        ax_fwhm.xaxis.set_minor_locator(AutoMinorLocator(2))
+    ax_peak.yaxis.set_minor_locator(AutoMinorLocator(2))
+    ax_fwhm.yaxis.set_minor_locator(AutoMinorLocator(2))
+    ax_peak.tick_params(labelbottom=False)
+
+    if title:
+        header = str(title)
+    else:
+        wl_rng = result.get("wl_range") or [0.0, 0.0]
+        header = (
+            f"{ui_text(lang_code, 'peak_track_title')} · "
+            f"{wl_rng[0]:.1f}–{wl_rng[1]:.1f} nm · "
+            f"{result.get('polarity', 'max')} · {result.get('method', 'parabolic')}"
+        )
+    fig.suptitle(header, fontsize=10.0, color=spec["text"], y=0.97)
+    fig.subplots_adjust(left=0.11, right=0.88, top=0.90, bottom=0.07)
+
+    if pm is not None:
+        heat_pos = ax_heat.get_position()
+        cax = fig.add_axes([heat_pos.x1 + 0.02, heat_pos.y0, 0.016, heat_pos.height])
+        cbar = fig.colorbar(pm, cax=cax, label=str(signal_unit or "mOD"))
+        cbar.outline.set_edgecolor(palette["BORDER"])
+        cbar.outline.set_linewidth(0.7)
+        cbar.ax.set_facecolor(spec["figure_bg"])
+        cbar.ax.tick_params(colors=spec["text"], labelsize=8, length=2)
+        cbar.ax.yaxis.label.set_color(spec["text"])
+
     return fig
 
 

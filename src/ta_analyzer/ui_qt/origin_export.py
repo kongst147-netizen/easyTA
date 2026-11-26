@@ -614,6 +614,71 @@ def build_global_kinetics_fit_payload(record, wavelength_index=None, spectrum_mo
     return {"title": f"Global Kinetics Fit ({src_label})", "sheets": sheets}
 
 
+def build_peak_tracking_payload(result, *, label="", unit_scale=1000.0, signal_unit="mOD"):
+    """Build zero-COM multi-sheet Origin payload dict for dynamic peak/FWHM tracking."""
+    if not isinstance(result, dict):
+        return None
+    times = np.asarray(result.get("times", []), dtype=float).ravel()
+    if times.size == 0:
+        return None
+
+    order = np.argsort(times, kind="stable")
+    nan_arr = np.full(times.shape, np.nan, dtype=float)
+    peak_wl = np.asarray(result.get("peak_wl", nan_arr), dtype=float).ravel()
+    peak_ev = np.asarray(result.get("peak_ev", nan_arr), dtype=float).ravel()
+    peak_shift = np.asarray(result.get("peak_shift_mev", nan_arr), dtype=float).ravel()
+    peak_amp = np.asarray(result.get("peak_amp", nan_arr), dtype=float).ravel() * float(unit_scale)
+    fwhm_nm = np.asarray(result.get("fwhm_nm", nan_arr), dtype=float).ravel()
+    fwhm_mev = np.asarray(result.get("fwhm_mev", nan_arr), dtype=float).ravel()
+    valid = np.asarray(
+        result.get("valid_mask", np.isfinite(peak_wl)), dtype=float
+    ).ravel()
+
+    if any(
+        arr.shape != times.shape
+        for arr in (peak_wl, peak_ev, peak_shift, peak_amp, fwhm_nm, fwhm_mev, valid)
+    ):
+        return None
+
+    title = f"Peak Tracking ({label})" if label else "Peak Tracking"
+    amp_unit = str(signal_unit or "mOD")
+    columns = [
+        _safe_float_list(times[order]),
+        _safe_float_list(peak_wl[order]),
+        _safe_float_list(peak_ev[order]),
+        _safe_float_list(peak_shift[order]),
+        _safe_float_list(peak_amp[order]),
+        _safe_float_list(fwhm_nm[order]),
+        _safe_float_list(fwhm_mev[order]),
+        _safe_float_list(valid[order]),
+    ]
+    labels = [
+        "Time",
+        "Peak Wavelength",
+        "Peak Energy",
+        "Peak Shift",
+        "Peak Amplitude",
+        "FWHM (nm)",
+        "FWHM (meV)",
+        "Valid",
+    ]
+    units = ["ps", "nm", "eV", "meV", amp_unit, "nm", "meV", ""]
+    axes = ["X", "Y", "Y", "Y", "Y", "Y", "Y", "Y"]
+    return {
+        "title": title,
+        "sheets": [
+            {
+                "name": title,
+                "columns": columns,
+                "labels": labels,
+                "units": units,
+                "axes": axes,
+                "plot": {"kind": "line", "y_cols": [1]},
+            }
+        ],
+    }
+
+
 def _normalize_export_sheets(payload):
     """Normalize either legacy 5-tuple or dict multi-sheet payload into (title, sheets)."""
     if payload is None:
