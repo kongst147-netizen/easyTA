@@ -18,7 +18,7 @@
 | **2** | 方向键逐帧扫谱、未保存防丢、`.tas` 拖放、最近文件与热键梳理 | `menus_shortcuts.py`、`project_io.py`、`app.py`、`io/prefs.py`、`strings.py` | 交互与防呆 | 阶段一 | ✅ 已完成（2026-11-25） |
 | **3** | 图上拖拽阴影带实时预览区间平均与一键保留 | `panels/profile.py`、`core/averages.py`、`app.py` | 图上直观操作 | 阶段二 | ⬜ 待开始 |
 | **4** | 色标单弹窗合并与右键快捷控制（`±Max` 对称 / `2%–98%` 抗噪） | `dialogs/colorbar_range.py`、`panels/heat.py`、`plotting.py`、`app.py` | 图上直观操作 | 阶段一 | ✅ 已完成（2026-11-25） |
-| **5** | 修复“屏幕叠加 vs 导出图片”不一致、完善偏好记忆与双语收口 | `export_figs.py`、`io/prefs.py`、`strings.py`、`dialogs/*` | 一致性与本地化 | 阶段一 | ⬜ 待开始 |
+| **5** | 修复“屏幕叠加 vs 导出图片”不一致、完善偏好记忆与双语收口 | `export_figs.py`、`io/prefs.py`、`strings.py`、`dialogs/*` | 一致性与本地化 | 阶段一 | ✅ 已完成（2026-11-26） |
 | **6A** | 稳健负延迟背景扣除（按时间窗 + 中位数 / $3\sigma$ 抗毛刺 + 残差预览） | `core/ops/background.py`、`core/kernel.py`、`dialogs/background.py` | Pipeline 算子增强 | 阶段二 | ⬜ 待开始 |
 | **6B** | 热图与动力学图同步的 **分段线性–对数轴（Lin-Log）** 及轴上交互标记 | `plotting.py`、`state.py`、`panels/heat.py`、`panels/kinetics.py`、`export_figs.py` | 核心视图升级 | 阶段二 | ⬜ 待开始 |
 | **7** | 分析内核全面进阶（平均寿命、批量拟合表、SVD 判阶、串联 EADS、峰位移追踪） | `core/kinetics.py`、`core/global_kinetics.py`、`core/peak_tracking.py`（新）、`dialogs/*` | 分析内核进阶 | 阶段三 | ⬜ 待开始 |
@@ -494,16 +494,16 @@ flowchart TD
 - **交付内容**：从 `app.py` 先行无行为变更抽离 `smoke_hooks.py`（203 行）、`undo.py`（232 行）、`export_actions.py`（592 行）与 `project_io.py`（580 行），`ui_qt/app.py` 由 7,263 行缩减至 5,832 行（保留完整对外契约与薄委托方法；专题 10 前半部分）。
 - **验证标准**：现有全套 `unittest`（31/31 通过，0 跳过）、`.tas` 打开保存重放、PNG/PPT 导出与 `TA_QT_EXPORT_SMOKE` / `TA_QT_ORIGIN_SMOKE=selftest` 离屏冒烟 100% 绿灯，行为零变化。
 
-### 阶段一：高频交互快赢、导出修复、偏好记忆与加载提速（专题 1、2、4、5、8）
+### 阶段一：高频交互快赢、导出修复、偏好记忆与加载提速（专题 1、2、4、5、8） — ✅ 已完成（2026-11-26）
 - **交付内容**：
   1. ✅ **[已完成，2026-11-25]** 框选放大松手回弹（`> 4 px` 阈值与轴点击防残留）、`Esc` 分级复位 / 双击空白重置缩放（保持热图单击空白不跳十字线、双击导引线附近不移位，且复位单张曲线图不破坏手动热图缩放）、光标锚定滚轮缩放与 16 ms 热图节流重绘（专题 1）；
   2. ✅ **[已完成，2026-11-25]** 方向键 `←/→/↑/↓`（`+Shift`）逐点/5点扫谱（支持独立绑定动力学图与连发释放刷新）、精准脏状态指纹与关闭/切换三态防丢保护、`.tas` 拖放打开、`io/prefs.py` `TA_PREFS_FILE` 隔离与 `File → Open Recent` MRU 菜单、热键梳理（`Ctrl+Shift+O` / `Ctrl+Shift+S` / `Ctrl+Alt+S` / `Ctrl+Shift+Z` / 焦点感知 `Delete`，保留 `Ctrl+X` / `Ctrl+S` 与冻结 `i18n.py`）并抽离 `ui_qt/menus_shortcuts.py`（775 行）（专题 2 + 专题 10 增量解耦）；
   3. ✅ **[已完成，2026-11-25]** 色标单弹窗编辑 `dialogs/colorbar_range.py`（支持负数与科学计数法、无损往返精度、内嵌 `±Max` / `2%–98%` / `Auto` 快捷芯片与撤销）+ 色标专属右键菜单（`±Max` 零点对称、`±98%` 对称抗噪、`2%–98%` 抗噪、重置全范围、色图级联切换）（专题 4）；
-  4. ⬜ 导出图片/PPT 补画主图拟合叠加线、`prefs.py` 偏好记忆扩展、`strings.py` 中英文双语全面收口（专题 5）；
+  4. ✅ **[已完成，2026-11-26]** 主界面动力学导出（PNG/PDF/SVG/Copy/PPT）补画拟合叠加虚线、单曲线与全局拟合窗口补齐 300 DPI 高清组合图复制/保存（支持 4 套 Plot Style、DADS/背景谱 NaN 断线保留）及后台子进程隔离 Origin 导出（严禁 GUI 主进程加载 COM）、`io/prefs.py` 扩展严格白名单/防敏感键/原子写/多屏几何与目录记忆持久化、`strings.py` 中英文双语全面收口与 `preview.py` CJK 字体回退（保持冻结 `i18n.py` 零改动）（专题 5）；
   5. ✅ **[已完成，2026-11-25]** `parse_csv` 向量化提速 + `sources.py` SHA-256 缓存（专题 8；采用含 inode/birthtime 的 `os.stat` 键，`.tas` 重开校验强制 `use_cache=False`，`tests.test_data_io` 13 项单测与 `examples/background-subtraction.tas` CLI 冒烟通过）。
 - **验证标准**：
   - 数值回归：逗号/制表符/引号单元格/UTF-8 BOM/尾部注释 CSV 的 `parse_csv` 输出与旧实现逐值严格相等；大矩阵基准耗时显著下降；文件修改后 SHA-256 缓存自动失效重算。
-  - 离屏 Qt 回归：已补齐 `tests/test_stage1_interactions.py` 并通过全套 `unittest discover`（53/53 通过，0 失败，0 错误，0 跳过；覆盖框选自动弹起、滚轮光标锚点不漂移、热图空白单击/双击不跳十字线、方向键边界夹紧与连发、脏状态三态拦截、`.tas` 拖放与最近列表、色标单弹窗与右键快捷菜单、冻结 `i18n.py` 零改动）；专题 5 完成后继续补齐导出拟合叠加线与全量中文化校验。
+  - 离屏 Qt 回归：已补齐 `tests/test_stage1_interactions.py` 与 `tests/test_stage1_topic5.py`，全套 `unittest discover` **74/74 通过（0 失败，0 错误，0 跳过）**，`TA_QT_ORIGIN_SMOKE=selftest`（GUI 主进程 COM 模块为空）与 `TA_QT_EXPORT_SMOKE`（1625×1260 PNG）均退出码 0，冻结 `i18n.py` 保持 0 diff（本机真实 Origin COM 写入未实测）。
 
 ### 阶段二：图上区间平均、稳健背景扣除与同步分段 Lin-Log 时间轴（专题 3、6A、6B）
 - **交付内容**：
