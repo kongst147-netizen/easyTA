@@ -470,13 +470,17 @@ def build_kinetics_fit_payload(record):
     }
 
 
-def build_global_kinetics_fit_payload(record, wavelength_index=None):
+def build_global_kinetics_fit_payload(record, wavelength_index=None, spectrum_mode="dads"):
     """Build zero-COM multi-sheet Origin payload dict for global kinetics fit."""
     if not isinstance(record, dict):
         return None
+    mode = str(spectrum_mode or "dads").strip().lower()
+    if mode not in ("dads", "eads", "concentrations"):
+        mode = "dads"
     source = record.get("source") or {}
     inp = record.get("input") or {}
     res = record.get("result") or {}
+    settings = record.get("settings") or {}
     unit = str(source.get("signal_unit") or "mOD")
     src_label = str(source.get("label") or "Global Fit")
 
@@ -494,31 +498,76 @@ def build_global_kinetics_fit_payload(record, wavelength_index=None):
         return None
 
     wl_order = np.argsort(wavelengths, kind="stable")
+    t_order = np.argsort(times, kind="stable")
     taus = [p.get("value") for p in (res.get("parameters") or ())
             if str(p.get("name", "")).startswith("tau")]
 
-    dads_cols = [_safe_float_list(wavelengths[wl_order])]
-    dads_labels = ["Wavelength"]
-    dads_units = ["nm"]
-    dads_axes = ["X"]
-    raw_dads = res.get("dads")
-    for idx, dad in enumerate(() if raw_dads is None else raw_dads, 1):
-        dad_arr = np.asarray(dad, dtype=float).ravel()
-        if dad_arr.size != n_wl:
-            continue
-        tau_str = _format_tau(taus[idx - 1]) if idx - 1 < len(taus) else "--"
-        dads_cols.append(_safe_float_list(dad_arr[wl_order]))
-        dads_labels.append(f"DADS tau{idx} ({tau_str} ps)")
-        dads_units.append(unit)
-        dads_axes.append("Y")
-    bg_spec = res.get("background_spectrum")
-    if bg_spec is not None:
-        bg_arr = np.asarray(bg_spec, dtype=float).ravel()
-        if bg_arr.size == n_wl:
-            dads_cols.append(_safe_float_list(bg_arr[wl_order]))
-            dads_labels.append("Background")
-            dads_units.append(unit)
-            dads_axes.append("Y")
+    if mode in ("eads", "concentrations"):
+        from ..core.global_kinetics import compute_sequential_view
+
+        seq = compute_sequential_view(times, res, settings)
+        if not seq["available"]:
+            return None
+        if mode == "concentrations":
+            conc = np.asarray(seq["concentrations"], dtype=float)
+            sheet0_cols = [_safe_float_list(times[t_order])]
+            sheet0_labels = ["Time"]
+            sheet0_units = ["ps"]
+            sheet0_axes = ["X"]
+            n_species = len(taus)
+            for idx in range(min(n_species, conc.shape[0])):
+                tau_str = _format_tau(taus[idx])
+                sheet0_cols.append(_safe_float_list(conc[idx, t_order]))
+                sheet0_labels.append(f"S{idx + 1} (tau{idx + 1}={tau_str} ps)")
+                sheet0_units.append("")
+                sheet0_axes.append("Y")
+            sheet0_name = f"Concentrations ({src_label})"
+        else:
+            sheet0_cols = [_safe_float_list(wavelengths[wl_order])]
+            sheet0_labels = ["Wavelength"]
+            sheet0_units = ["nm"]
+            sheet0_axes = ["X"]
+            for idx, ead in enumerate(seq["eads"], 1):
+                ead_arr = np.asarray(ead, dtype=float).ravel()
+                if ead_arr.size != n_wl:
+                    continue
+                tau_str = _format_tau(taus[idx - 1]) if idx - 1 < len(taus) else "--"
+                sheet0_cols.append(_safe_float_list(ead_arr[wl_order]))
+                sheet0_labels.append(f"EADS tau{idx} ({tau_str} ps)")
+                sheet0_units.append(unit)
+                sheet0_axes.append("Y")
+            if seq["constant_offset"] is not None:
+                bg_arr = np.asarray(seq["constant_offset"], dtype=float).ravel()
+                if bg_arr.size == n_wl:
+                    sheet0_cols.append(_safe_float_list(bg_arr[wl_order]))
+                    sheet0_labels.append("Background")
+                    sheet0_units.append(unit)
+                    sheet0_axes.append("Y")
+            sheet0_name = f"EADS ({src_label})"
+    else:
+        sheet0_cols = [_safe_float_list(wavelengths[wl_order])]
+        sheet0_labels = ["Wavelength"]
+        sheet0_units = ["nm"]
+        sheet0_axes = ["X"]
+        raw_dads = res.get("dads")
+        for idx, dad in enumerate(() if raw_dads is None else raw_dads, 1):
+            dad_arr = np.asarray(dad, dtype=float).ravel()
+            if dad_arr.size != n_wl:
+                continue
+            tau_str = _format_tau(taus[idx - 1]) if idx - 1 < len(taus) else "--"
+            sheet0_cols.append(_safe_float_list(dad_arr[wl_order]))
+            sheet0_labels.append(f"DADS tau{idx} ({tau_str} ps)")
+            sheet0_units.append(unit)
+            sheet0_axes.append("Y")
+        bg_spec = res.get("background_spectrum")
+        if bg_spec is not None:
+            bg_arr = np.asarray(bg_spec, dtype=float).ravel()
+            if bg_arr.size == n_wl:
+                sheet0_cols.append(_safe_float_list(bg_arr[wl_order]))
+                sheet0_labels.append("Background")
+                sheet0_units.append(unit)
+                sheet0_axes.append("Y")
+        sheet0_name = f"DADS ({src_label})"
 
     if wavelength_index is not None and 0 <= int(wavelength_index) < n_wl:
         wl_row = int(wavelength_index)
@@ -526,7 +575,6 @@ def build_global_kinetics_fit_payload(record, wavelength_index=None):
         fitted_rows = np.flatnonzero(mask.any(axis=1)) if mask.ndim == 2 else np.array([], dtype=int)
         wl_row = int(fitted_rows[fitted_rows.size // 2]) if fitted_rows.size else n_wl // 2
 
-    t_order = np.argsort(times, kind="stable")
     trace_cols = [
         _safe_float_list(times[t_order]),
         _safe_float_list(values[wl_row][t_order]),
@@ -547,12 +595,12 @@ def build_global_kinetics_fit_payload(record, wavelength_index=None):
 
     sheets = [
         {
-            "name": f"DADS ({src_label})",
-            "columns": dads_cols,
-            "labels": dads_labels,
-            "units": dads_units,
-            "axes": dads_axes,
-            "plot": {"kind": "line", "y_cols": list(range(1, len(dads_cols)))},
+            "name": sheet0_name,
+            "columns": sheet0_cols,
+            "labels": sheet0_labels,
+            "units": sheet0_units,
+            "axes": sheet0_axes,
+            "plot": {"kind": "line", "y_cols": list(range(1, len(sheet0_cols)))},
         },
         {
             "name": f"Trace {wavelengths[wl_row]:.1f} nm ({src_label})",

@@ -245,11 +245,11 @@ def _at_bound(parameter, value):
     return False
 
 
-def _uncertainty(times, best, parameters, linear, count, background,
-                 sqrt_weight, weighted_rss, absolute_weights, active_bounds):
+def _uncertainty_details(times, best, parameters, linear, count, background,
+                         sqrt_weight, weighted_rss, absolute_weights, active_bounds):
     free = [p for p in parameters if not p.fixed]
     if not free:
-        return {}, [], False
+        return {}, [], False, None, []
     design = _design(times, best, count, background)
     coefficients = np.array([best[p.name] for p in linear])
     columns = {p.name: design[:, index] for index, p in enumerate(linear)}
@@ -266,20 +266,141 @@ def _uncertainty(times, best, parameters, linear, count, background,
     jacobian = np.column_stack([columns[p.name] * sqrt_weight for p in free])
     norms = np.linalg.norm(jacobian, axis=0)
     if not np.all(np.isfinite(norms) & (norms > 0.0)):
-        return {}, [], True
+        return {}, [], True, None, []
     _, singular, vectors = np.linalg.svd(jacobian / norms, full_matrices=False)
     if singular[-1] <= 1e-8 * singular[0]:
-        return {}, [], True
+        return {}, [], True, None, []
     scaled = (vectors.T / singular) / norms[:, None]
     covariance = scaled @ scaled.T
     errors = np.sqrt(np.diag(covariance))
     correlation = covariance / errors[:, None] / errors
+    variance_scale = 1.0 if absolute_weights else (weighted_rss / (times.size - len(free)))
+    full_covariance = covariance * variance_scale
     if not absolute_weights:
-        errors *= np.sqrt(weighted_rss / (times.size - len(free)))
+        errors = errors * np.sqrt(variance_scale)
     available = [i for i, p in enumerate(free) if p.name not in active_bounds]
     return ({free[i].name: float(errors[i]) for i in available},
             [{"first": free[i].name, "second": free[j].name, "value": float(correlation[i, j])}
-             for i, j in combinations(available, 2)], False)
+             for i, j in combinations(available, 2)], False,
+            full_covariance, [p.name for p in free])
+
+
+def _uncertainty(times, best, parameters, linear, count, background,
+                 sqrt_weight, weighted_rss, absolute_weights, active_bounds):
+    errors, correlations, singular, _cov, _names = _uncertainty_details(
+        times, best, parameters, linear, count, background,
+        sqrt_weight, weighted_rss, absolute_weights, active_bounds)
+    return errors, correlations, singular
+
+
+def compute_average_lifetimes(parameters, covariance=None, parameter_names=None, *, converged=True):
+    """Compute amplitude- and intensity-weighted average lifetimes and propagated SEs.
+
+    Returns ``None`` when the fit did not converge, has fewer than two exponential
+    components, has non-positive/zero terms, or mixes positive and negative amplitudes.
+    """
+    if not converged:
+        return None
+    tau_rows = {}
+    amp_rows = {}
+    params = list(parameters or ())
+    for row in params:
+        if not isinstance(row, dict):
+            continue
+        name = str(row.get("name") or "")
+        if name.startswith("tau") and name[3:].isdigit():
+            tau_rows[int(name[3:])] = row
+        elif name.startswith("A") and name[1:].isdigit():
+            amp_rows[int(name[1:])] = row
+    if len(tau_rows) < 2 or set(tau_rows.keys()) != set(amp_rows.keys()):
+        return None
+
+    pairs = [(tau_rows[idx], amp_rows[idx]) for idx in sorted(tau_rows)]
+    taus = []
+    amps = []
+    for t_row, a_row in pairs:
+        try:
+            tv = float(t_row["value"])
+            av = float(a_row["value"])
+        except (KeyError, TypeError, ValueError):
+            return None
+        if not (np.isfinite(tv) and np.isfinite(av) and tv > 0.0 and av != 0.0):
+            return None
+        taus.append(tv)
+        amps.append(av)
+
+    if not (all(a > 0.0 for a in amps) or all(a < 0.0 for a in amps)):
+        return None
+
+    s0 = float(sum(amps))
+    s1 = float(sum(a * t for a, t in zip(amps, taus)))
+    s2 = float(sum(a * (t ** 2) for a, t in zip(amps, taus)))
+    if not (np.isfinite(s0) and s0 != 0.0 and np.isfinite(s1) and s1 != 0.0 and np.isfinite(s2)):
+        return None
+    tau_amp = float(s1 / s0)
+    tau_int = float(s2 / s1)
+    if not (np.isfinite(tau_amp) and np.isfinite(tau_int)):
+        return None
+
+    stderr_amp = None
+    stderr_int = None
+    has_bound = any(bool(row.get("at_bound")) for pair in pairs for row in pair)
+    if not has_bound and covariance is not None:
+        cov = np.asarray(covariance, dtype=float)
+        if (cov.ndim == 2 and cov.shape[0] == cov.shape[1]
+                and cov.shape[0] > 0 and np.all(np.isfinite(cov))):
+            if parameter_names is not None:
+                names = [str(n) for n in parameter_names]
+            elif cov.shape[0] == len(params):
+                names = [str(p.get("parameter") or p.get("name") or "") for p in params]
+            else:
+                names = [str(p.get("parameter") or p.get("name") or "")
+                         for p in params if not p.get("fixed")]
+            if len(names) == cov.shape[0]:
+                cov_idx = {name: i for i, name in enumerate(names)}
+                grad_amp = np.zeros(cov.shape[0], dtype=float)
+                grad_int = np.zeros(cov.shape[0], dtype=float)
+                valid_grad = True
+                has_free_term = False
+                for t_row, a_row in pairs:
+                    tv = float(t_row["value"])
+                    av = float(a_row["value"])
+                    if not t_row.get("fixed"):
+                        key = str(t_row.get("parameter") or t_row.get("name") or "")
+                        idx = cov_idx.get(key)
+                        if idx is None:
+                            idx = cov_idx.get(str(t_row.get("name") or ""))
+                        if idx is None:
+                            valid_grad = False
+                            break
+                        grad_amp[idx] = av / s0
+                        grad_int[idx] = av * (2.0 * tv - tau_int) / s1
+                        has_free_term = True
+                    if not a_row.get("fixed"):
+                        key = str(a_row.get("parameter") or a_row.get("name") or "")
+                        idx = cov_idx.get(key)
+                        if idx is None:
+                            idx = cov_idx.get(str(a_row.get("name") or ""))
+                        if idx is None:
+                            valid_grad = False
+                            break
+                        grad_amp[idx] = (tv - tau_amp) / s0
+                        grad_int[idx] = tv * (tv - tau_int) / s1
+                        has_free_term = True
+                if valid_grad and has_free_term:
+                    var_amp = float(grad_amp @ cov @ grad_amp)
+                    var_int = float(grad_int @ cov @ grad_int)
+                    if np.isfinite(var_amp):
+                        stderr_amp = float(np.sqrt(max(0.0, var_amp)))
+                    if np.isfinite(var_int):
+                        stderr_int = float(np.sqrt(max(0.0, var_int)))
+
+    return {
+        "amplitude_weighted_ps": tau_amp,
+        "amplitude_weighted_stderr_ps": stderr_amp,
+        "intensity_weighted_ps": tau_int,
+        "intensity_weighted_stderr_ps": stderr_int,
+    }
 
 
 def fit_kinetics(times, values, settings, *, weights=None, is_cancelled=None, progress=None):
@@ -407,9 +528,9 @@ def fit_kinetics(times, values, settings, *, weights=None, is_cancelled=None, pr
     weighted = raw_residual * sqrt_weight
     weighted_rss = float(weighted @ weighted)
     active_bounds.update(p.name for p in free if _at_bound(p, best[p.name]))
-    errors, correlations, singular = _uncertainty(t, best, parameters, linear, count,
-                                                  background, sqrt_weight, weighted_rss,
-                                                  absolute_weights, active_bounds)
+    errors, correlations, singular, cov_matrix, free_names = _uncertainty_details(
+        t, best, parameters, linear, count, background, sqrt_weight, weighted_rss,
+        absolute_weights, active_bounds)
     names = {f"{key}{i}": f"{key}{rank}" for rank, i in enumerate(order, 1)
              for key in ("tau", "A")}
     ordered = [parameters[2 * (i - 1) + offset] for i in order for offset in (0, 1)]
@@ -418,6 +539,8 @@ def fit_kinetics(times, values, settings, *, weights=None, is_cancelled=None, pr
              "initial": p.initial, "stderr": errors.get(p.name) if converged else None,
              "fixed": p.fixed, "lower": p.lower, "upper": p.upper,
              "at_bound": p.name in active_bounds} for p in ordered]
+    average_lifetimes = compute_average_lifetimes(
+        rows, covariance=cov_matrix, parameter_names=free_names, converged=converged)
     correlation = np.full((len(rows), len(rows)), np.nan)
     indexes = {p.name: i for i, p in enumerate(ordered)}
     if converged:
@@ -491,6 +614,7 @@ def fit_kinetics(times, values, settings, *, weights=None, is_cancelled=None, pr
         "max_abs_residual": residual_scale, "lag1_residual_correlation": lag1,
         "aic": aic, "bic": bic, "n_points": int(n), "n_free": len(free), "aic_parameters": k,
         "converged": converged, "message": message, "warnings": warnings,
+        "average_lifetimes": average_lifetimes,
         "correlation": correlation, "starts": runs, "settings": normalized,
         "uncertainty_method": "Local Jacobian of the full model",
         "optimizer": {"method": "trf", "evaluations_per_start": 120, "screened": len(ranked),

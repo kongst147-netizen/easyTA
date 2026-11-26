@@ -10,6 +10,7 @@ import numpy as np
 from ..core import batch as batch_core
 from ..core import journal as journal_core
 from ..core.data import Dataset
+from ..core.global_kinetics import input_matrix_sha256
 from ..core.kernel import VIEW_OPS, json_safe
 from ..core.pipeline import apply_pipeline_steps
 from ..io import prefs as prefs_mod
@@ -320,6 +321,142 @@ def confirm_discard_or_save(app, confirm=True):
     return False
 
 
+def _reproducible_node_map(app, source_files):
+    """Map node_ids that are deterministically reproducible from saved sources + pipeline."""
+    reproducible = {}
+    for item in source_files:
+        node_id = app._ensure_node_id(item)
+        reproducible[node_id] = item
+    files_by_id = {
+        getattr(item, "node_id", None): item
+        for item in (getattr(app.data, "files", None) or ())
+        if getattr(item, "node_id", None)
+    }
+    for step in (getattr(app, "pipeline", None) or ()):
+        if not isinstance(step, dict) or step.get("op") in VIEW_OPS:
+            continue
+        node_id = str(step.get("id") or "")
+        inputs = [str(v) for v in (step.get("inputs") or ())]
+        if node_id and all(inp in reproducible for inp in inputs):
+            ds = files_by_id.get(node_id)
+            if ds is not None:
+                reproducible[node_id] = ds
+    return reproducible
+
+
+def _serialize_global_kinetics_fits(records, reproducible_nodes):
+    """Serialize global kinetics fits in Schema v2 with node refs and shared input dedupe."""
+    v2_records = []
+    shared_inputs = {}
+    for record in (records or ()):
+        if not isinstance(record, dict):
+            continue
+        source = dict(record.get("source") or {})
+        inp = record.get("input") or {}
+        settings = dict(record.get("settings") or {})
+        result = dict(record.get("result") or {})
+        try:
+            times = np.asarray(inp["times"], dtype=float)
+            wavelengths = np.asarray(inp["wavelengths"], dtype=float)
+            values = np.asarray(inp["values"], dtype=float)
+            digest = input_matrix_sha256(times, wavelengths, values)
+        except (KeyError, TypeError, ValueError):
+            continue
+
+        node_id = source.get("node")
+        matched_node = False
+        if node_id and node_id in reproducible_nodes:
+            ds = reproducible_nodes[node_id]
+            range_ps = settings.get("range_ps")
+            range_nm = settings.get("range_nm")
+            if (isinstance(range_ps, (list, tuple)) and len(range_ps) == 2
+                    and isinstance(range_nm, (list, tuple)) and len(range_nm) == 2):
+                try:
+                    ds_t = np.asarray(ds.times, dtype=float)
+                    ds_w = np.asarray(ds.wavelengths, dtype=float)
+                    ds_v = np.asarray(ds.data, dtype=float)
+                    t_sel = (ds_t >= float(range_ps[0])) & (ds_t <= float(range_ps[1]))
+                    w_sel = (ds_w >= float(range_nm[0])) & (ds_w <= float(range_nm[1]))
+                    if t_sel.any() and w_sel.any():
+                        cand_digest = input_matrix_sha256(
+                            ds_t[t_sel], ds_w[w_sel], ds_v[np.ix_(w_sel, t_sel)]
+                        )
+                        matched_node = (cand_digest == digest)
+                except (TypeError, ValueError):
+                    matched_node = False
+
+        compact_result = {
+            k: v for k, v in result.items()
+            if k not in ("predicted", "residuals", "mask")
+        }
+        compact_settings = {
+            k: v for k, v in settings.items()
+            if k != "weights" or v is not None
+        }
+        entry = {
+            "version": 2,
+            "id": record["id"],
+            "source": source,
+            "settings": compact_settings,
+            "result": compact_result,
+        }
+        if record.get("comparison_id"):
+            entry["comparison_id"] = record["comparison_id"]
+        input_id = digest[:16]
+        if input_id not in shared_inputs:
+            shared_inputs[input_id] = {
+                "sha256": digest,
+                "times": times,
+                "wavelengths": wavelengths,
+                "values": values,
+            }
+        entry["input_id"] = input_id
+        if matched_node:
+            entry["input_ref"] = {"kind": "node", "node": node_id, "sha256": digest}
+        v2_records.append(entry)
+    return v2_records, shared_inputs
+
+
+def _is_compact_json_list(value):
+    return isinstance(value, list) and all(
+        item is None or isinstance(item, (bool, int, float)) for item in value
+    )
+
+
+def _write_compact_json(value, handle, level=0):
+    """Write readable indented JSON while keeping numeric/scalar vectors on single lines."""
+    if _is_compact_json_list(value):
+        handle.write(json.dumps(value, ensure_ascii=False, allow_nan=False,
+                                separators=(",", ":")))
+        return
+    if isinstance(value, dict):
+        if not value:
+            handle.write("{}")
+            return
+        handle.write("{\n")
+        indent = "  " * (level + 1)
+        items = list(value.items())
+        for idx, (key, item) in enumerate(items):
+            handle.write(indent + json.dumps(str(key), ensure_ascii=False) + ": ")
+            _write_compact_json(item, handle, level + 1)
+            handle.write(",\n" if idx + 1 < len(items) else "\n")
+        handle.write("  " * level + "}")
+        return
+    if isinstance(value, list):
+        if not value:
+            handle.write("[]")
+            return
+        handle.write("[\n")
+        indent = "  " * (level + 1)
+        for idx, item in enumerate(value):
+            handle.write(indent)
+            _write_compact_json(item, handle, level + 1)
+            handle.write(",\n" if idx + 1 < len(value) else "\n")
+        handle.write("  " * level + "]")
+        return
+    handle.write(json.dumps(value, ensure_ascii=False, allow_nan=False))
+
+
 def project_payload(app, target_path=None):
     """Build a portable snapshot for the project JSON writer."""
     target = (target_path or app.project_path
@@ -381,6 +518,10 @@ def project_payload(app, target_path=None):
         current_index = next(
             (i for i, item in enumerate(source_files)
              if item is app.data.dataset), None)
+    reproducible_nodes = _reproducible_node_map(app, source_files)
+    v2_global_fits, shared_global_inputs = _serialize_global_kinetics_fits(
+        app.state.global_kinetics_fits, reproducible_nodes
+    )
     payload = {
         "format": "TA Analyzer Project",
         "version": "2.1",
@@ -393,7 +534,8 @@ def project_payload(app, target_path=None):
         "journal": journal_core.entries_from_payload(app.state.journal),
         "batches": app.state.pipeline.batches,
         "kinetics_fits": app.state.kinetics_fits,
-        "global_kinetics_fits": app.state.global_kinetics_fits,
+        "global_kinetics_fits": v2_global_fits,
+        **({"global_fit_inputs": shared_global_inputs} if shared_global_inputs else {}),
         "batch_options": batch_core.normalize_options(
             app.state.pipeline.batch_options),
         "retained_kinetics": curve_data(
@@ -572,9 +714,10 @@ def restore_project_views(app, settings):
 
 def write_project(app, path):
     """Serialize the current project payload to disk and record the save."""
+    safe_payload = json_safe(app._project_payload(path))
     with open(path, "w", encoding="utf-8") as handle:
-        json.dump(app._project_payload(path), handle, ensure_ascii=False,
-                  indent=2, allow_nan=False, default=json_safe)
+        _write_compact_json(safe_payload, handle)
+        handle.write("\n")
     app.project_path = os.path.abspath(path)
     mark_workspace_clean(app)
     prefs_mod.add_recent_path(prefs_mod.RECENT_PROJECTS_KEY, app.project_path)
@@ -738,11 +881,21 @@ def open_project_payload(app, payload, path, show_notes=True):
     app._seed_node_ids([entry.get("id") for entry in source_meta])
     app.state.kinetics_fits = app._read_kinetics_fit_records(
         payload.get("kinetics_fits"))
-    app.state.global_kinetics_fits = app._read_global_kinetics_fit_records(
-        payload.get("global_kinetics_fits"))
-    app._seed_node_ids(record["source"].get("node") for records in
-                       (app.state.kinetics_fits, app.state.global_kinetics_fits)
-                       for record in records)
+    app._seed_node_ids(record["source"].get("node") for record in app.state.kinetics_fits)
+    raw_global_fits = payload.get("global_kinetics_fits")
+    if isinstance(raw_global_fits, list):
+        app._seed_node_ids(
+            node_id
+            for record in raw_global_fits if isinstance(record, dict)
+            for node_id in (
+                (record.get("source") or {}).get("node")
+                if isinstance(record.get("source"), dict) else None,
+                (record.get("input_ref") or {}).get("node")
+                if isinstance(record.get("input_ref"), dict) else None,
+            )
+            if node_id
+        )
+    app.state.global_kinetics_fits = []
 
     loaded, missing, changed = [], [], []
     if source_meta:
@@ -832,6 +985,26 @@ def open_project_payload(app, payload, path, show_notes=True):
             app.data.files = loaded + created
         except Exception as exc:    # noqa: BLE001
             replay_error = str(exc)
+
+    node_map_after = {
+        item.node_id: item for item in app.data.files
+        if getattr(item, "node_id", None)
+    }
+    try:
+        app.state.global_kinetics_fits = app._read_global_kinetics_fit_records(
+            raw_global_fits,
+            global_fit_inputs=payload.get("global_fit_inputs"),
+            node_map=node_map_after,
+        )
+    except TypeError:
+        app.state.global_kinetics_fits = app._read_global_kinetics_fit_records(
+            raw_global_fits
+        )
+    app._seed_node_ids(
+        record["source"].get("node")
+        for record in app.state.global_kinetics_fits
+        if isinstance(record.get("source"), dict)
+    )
 
     settings = payload.get("settings", {})
     unavailable_curves = app._rebuild_retained_curves()

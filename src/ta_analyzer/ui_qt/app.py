@@ -37,6 +37,7 @@ from ..core import averages as averages_core
 from ..core import batch as batch_core
 from ..core import journal as journal_core
 from ..core.data import Dataset, write_dataset_csv
+from ..core.global_kinetics import input_matrix_sha256, reconstruct_global_fit
 from ..core.kernel import (CHIRP_HIGH_ORDER_DEFAULTS, PIPELINE_OP_LABELS,
                            TIME_AXIS_TOLERANCE_PS, VIEW_OPS, check_grid,
                            chirp_correct_common, chirp_correct_high_order,
@@ -2850,7 +2851,9 @@ class QtApp(QtWidgets.QMainWindow):
                     or settings["components"] not in (1, 2, 3)
                     or not isinstance(source.get("legend_key"), str)
                     or not isinstance(source.get("extraction"), dict)
-                    or not isinstance(source.get("node"), (str, type(None)))):
+                    or not isinstance(source.get("node"), (str, type(None)))
+                    or not isinstance(record.get("comparison_id"), (str, type(None)))
+                    or not isinstance(record.get("batch_fit_id"), (str, type(None)))):
                 continue
             raw, result = record["input"], record["result"]
             try:
@@ -2968,18 +2971,24 @@ class QtApp(QtWidgets.QMainWindow):
             self._update_window_title()
 
     @staticmethod
-    def _read_global_kinetics_fit_records(records):
-        """Accept supported fits whose saved axes, matrices and spectra align."""
+    def _read_global_kinetics_fit_records(records, global_fit_inputs=None, node_map=None):
+        """Accept v1 and v2 global fits, reconstructing v2 arrays losslessly."""
         if not isinstance(records, list):
             return []
+        inputs_pool = global_fit_inputs if isinstance(global_fit_inputs, dict) else {}
+        nodes = node_map if isinstance(node_map, dict) else {}
         accepted = {}
         for record in records:
-            if (not isinstance(record, dict) or record.get("version") != 1
+            if (not isinstance(record, dict)
+                    or record.get("version") not in (1, 2)
                     or not isinstance(record.get("id"), str) or not record["id"]
                     or not all(isinstance(record.get(key), dict)
-                               for key in ("source", "input", "settings", "result"))):
+                               for key in ("source", "settings", "result"))):
                 continue
-            source, raw, settings, result = (record[k] for k in ("source", "input", "settings", "result"))
+            version = record["version"]
+            if version == 1 and not isinstance(record.get("input"), dict):
+                continue
+            source, settings, result = (record[k] for k in ("source", "settings", "result"))
             count = settings.get("components")
             warnings = result.get("warnings", [])
             if (type(count) is not int or count not in (1, 2, 3)
@@ -2992,19 +3001,77 @@ class QtApp(QtWidgets.QMainWindow):
                     or not all(isinstance(warning, str) for warning in warnings)):
                 continue
             try:
-                times, wavelengths = (np.asarray(raw[key], dtype=float)
-                                      for key in ("times", "wavelengths"))
-                if any(axis.ndim != 1 or not axis.size or not np.isfinite(axis).all()
-                       for axis in (times, wavelengths)):
+                ranges = {key: list(map(float, settings[key])) for key in ("range_ps", "range_nm")}
+                exclusions = {key: [list(map(float, pair)) for pair in settings.get(key, ())]
+                              for key in ("exclude_ps", "exclude_nm")}
+                spans = [*ranges.values(), *exclusions["exclude_ps"], *exclusions["exclude_nm"]]
+                if any(len(pair) != 2 or not np.isfinite(pair).all() for pair in spans):
                     continue
-                shape = (wavelengths.size, times.size)
-                values, predicted, residuals = (np.asarray(matrix, dtype=float) for matrix in
-                                                (raw["values"], result["predicted"], result["residuals"]))
-                if any(matrix.shape != shape for matrix in (values, predicted, residuals)):
-                    continue
-                mask = np.asarray(result["mask"])
-                if mask.shape != shape or mask.dtype.kind != "b":
-                    continue
+
+                if version == 1:
+                    raw = record["input"]
+                    times, wavelengths = (np.asarray(raw[key], dtype=float)
+                                          for key in ("times", "wavelengths"))
+                    if any(axis.ndim != 1 or not axis.size or not np.isfinite(axis).all()
+                           for axis in (times, wavelengths)):
+                        continue
+                    shape = (wavelengths.size, times.size)
+                    values, predicted, residuals = (
+                        np.asarray(matrix, dtype=float)
+                        for matrix in (raw["values"], result["predicted"], result["residuals"])
+                    )
+                    if any(matrix.shape != shape for matrix in (values, predicted, residuals)):
+                        continue
+                    mask = np.asarray(result["mask"])
+                    if mask.shape != shape or mask.dtype.kind != "b":
+                        continue
+                else:
+                    times = wavelengths = values = None
+                    input_ref = record.get("input_ref")
+                    if isinstance(input_ref, dict) and input_ref.get("kind") == "node":
+                        ds = nodes.get(input_ref.get("node"))
+                        if ds is not None:
+                            ds_t = np.asarray(ds.times, dtype=float)
+                            ds_w = np.asarray(ds.wavelengths, dtype=float)
+                            ds_v = np.asarray(ds.data, dtype=float)
+                            t_lo, t_hi = ranges["range_ps"]
+                            w_lo, w_hi = ranges["range_nm"]
+                            t_sel = (ds_t >= t_lo) & (ds_t <= t_hi)
+                            w_sel = (ds_w >= w_lo) & (ds_w <= w_hi)
+                            if t_sel.any() and w_sel.any():
+                                cand_t = ds_t[t_sel]
+                                cand_w = ds_w[w_sel]
+                                cand_v = ds_v[np.ix_(w_sel, t_sel)]
+                                exp_sha = input_ref.get("sha256")
+                                if not exp_sha or input_matrix_sha256(cand_t, cand_w, cand_v) == exp_sha:
+                                    times, wavelengths, values = cand_t, cand_w, cand_v
+                    if times is None and isinstance(record.get("input_id"), str):
+                        entry = inputs_pool.get(record["input_id"])
+                        if isinstance(entry, dict):
+                            cand_t = np.asarray(entry.get("times"), dtype=float)
+                            cand_w = np.asarray(entry.get("wavelengths"), dtype=float)
+                            cand_v = np.asarray(entry.get("values"), dtype=float)
+                            if (cand_t.ndim == 1 and cand_w.ndim == 1
+                                    and cand_t.size and cand_w.size
+                                    and np.isfinite(cand_t).all() and np.isfinite(cand_w).all()
+                                    and cand_v.shape == (cand_w.size, cand_t.size)):
+                                exp_sha = entry.get("sha256")
+                                if not exp_sha or input_matrix_sha256(cand_t, cand_w, cand_v) == exp_sha:
+                                    times, wavelengths, values = cand_t, cand_w, cand_v
+                    if times is None and isinstance(record.get("input"), dict):
+                        raw = record["input"]
+                        cand_t = np.asarray(raw.get("times"), dtype=float)
+                        cand_w = np.asarray(raw.get("wavelengths"), dtype=float)
+                        cand_v = np.asarray(raw.get("values"), dtype=float)
+                        if (cand_t.ndim == 1 and cand_w.ndim == 1
+                                and cand_t.size and cand_w.size
+                                and np.isfinite(cand_t).all() and np.isfinite(cand_w).all()
+                                and cand_v.shape == (cand_w.size, cand_t.size)):
+                            times, wavelengths, values = cand_t, cand_w, cand_v
+                    if times is None:
+                        continue
+                    shape = (wavelengths.size, times.size)
+
                 dads = np.asarray(result["dads"], dtype=float)
                 if dads.shape != (count, wavelengths.size):
                     continue
@@ -3025,14 +3092,17 @@ class QtApp(QtWidgets.QMainWindow):
                 if (not all(np.isfinite(p["value"]) for p in parameters)
                         or sum(p["name"].startswith("tau") for p in parameters) != count):
                     continue
-                ranges = {key: list(map(float, settings[key])) for key in ("range_ps", "range_nm")}
-                exclusions = {key: [list(map(float, pair)) for pair in settings.get(key, ())]
-                              for key in ("exclude_ps", "exclude_nm")}
-                spans = [*ranges.values(), *exclusions["exclude_ps"], *exclusions["exclude_nm"]]
-                if any(len(pair) != 2 or not np.isfinite(pair).all() for pair in spans):
-                    continue
                 scores = {key: None if result.get(key) is None else float(result[key])
                           for key in ("rmse", "aic", "bic")}
+                if version == 2:
+                    reconstructed = reconstruct_global_fit(
+                        times, wavelengths, values,
+                        {**settings, **ranges, **exclusions},
+                        {**result, "dads": dads, "background_spectrum": offset, "parameters": parameters},
+                    )
+                    predicted = reconstructed["predicted"]
+                    residuals = reconstructed["residuals"]
+                    mask = reconstructed["mask"]
             except (KeyError, TypeError, ValueError, OverflowError):
                 continue
             if record["id"] not in accepted:

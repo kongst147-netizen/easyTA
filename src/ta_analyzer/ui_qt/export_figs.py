@@ -1276,10 +1276,13 @@ def render_kinetics_fit(record, *, plot_theme="Original Modern", theme="light",
 
 def render_global_kinetics_fit(record, *, wavelength_index=None,
                                plot_theme="Original Modern", theme="light",
-                               lang="EN"):
-    """Render composite global-fit figure: DADS + representative trace + residuals."""
+                               lang="EN", spectrum_mode="dads"):
+    """Render composite global-fit figure: DADS/EADS/c(t) + trace + residuals."""
     if not isinstance(record, dict):
         raise ValueError("Global kinetics fit record dict is required.")
+    mode = str(spectrum_mode or "dads").strip().lower()
+    if mode not in ("dads", "eads", "concentrations"):
+        mode = "dads"
     lang_code = "ZH" if str(lang or "EN").strip().upper() == "ZH" else "EN"
     stub = types.SimpleNamespace(
         plot_theme=plot_theme or "Original Modern",
@@ -1306,6 +1309,14 @@ def render_global_kinetics_fit(record, *, wavelength_index=None,
     if n_wl == 0 or times.size == 0:
         raise ValueError("Global kinetics fit record contains empty axes.")
 
+    seq = None
+    if mode in ("eads", "concentrations"):
+        from ..core.global_kinetics import compute_sequential_view
+
+        seq = compute_sequential_view(times, res, settings)
+        if not seq["available"]:
+            raise ValueError(seq["reason"] or "Sequential EADS view is unavailable.")
+
     if wavelength_index is not None and 0 <= int(wavelength_index) < n_wl:
         wl_row = int(wavelength_index)
     else:
@@ -1321,10 +1332,12 @@ def render_global_kinetics_fit(record, *, wavelength_index=None,
     ax_trace = fig.add_subplot(inner[0])
     ax_res = fig.add_subplot(inner[1], sharex=ax_trace)
 
-    # Panel A: DADS spectra
+    # Panel A: DADS / EADS / sequential concentrations c(t)
     wl_order = np.argsort(wavelengths, kind="stable")
     wl_s = wavelengths[wl_order]
     valid_wl = np.isfinite(wl_s)
+    t_order = np.argsort(times, kind="stable")
+    t_s = times[t_order]
     taus = [p.get("value") for p in (res.get("parameters") or ())
             if str(p.get("name", "")).startswith("tau")]
     ax_dads.axhline(0.0, color=spec["axis"], lw=0.8, ls=":", alpha=0.7)
@@ -1333,33 +1346,56 @@ def render_global_kinetics_fit(record, *, wavelength_index=None,
         [np.asarray(dad, dtype=float).ravel() for dad in raw_dads]
         if raw_dads is not None else []
     )
-    for idx, dad_arr in enumerate(dads_list, 1):
-        if dad_arr.size != n_wl:
-            continue
-        dad_s = dad_arr[wl_order]
-        if not np.any(valid_wl & np.isfinite(dad_s)):
-            continue
-        tau_str = _fmt_metric(taus[idx - 1]) if idx - 1 < len(taus) else "--"
-        color = spec["palette"][(idx - 1) % len(spec["palette"])]
-        ax_dads.plot(wl_s[valid_wl], dad_s[valid_wl], color=color, lw=1.8,
-                     marker="o", markersize=3.0,
-                     label=f"DADS τ{idx} = {tau_str} ps")
-    bg_spec = res.get("background_spectrum")
-    if bg_spec is not None:
-        bg_arr = np.asarray(bg_spec, dtype=float).ravel()
-        if bg_arr.size == n_wl:
-            bg_s = bg_arr[wl_order]
-            if np.any(valid_wl & np.isfinite(bg_s)):
-                ax_dads.plot(wl_s[valid_wl], bg_s[valid_wl], color=spec["axis"],
-                             lw=1.3, ls="--",
-                             label=ui_text(lang_code, "fit_fig_background"))
-    ax_dads.set_title("DADS", fontsize=10.0, color=spec["text"], pad=5)
-    ax_dads.set_xlabel(ui_text(lang_code, "fit_fig_wavelength_nm"))
-    ax_dads.set_ylabel(f"DADS ({unit})")
+
+    if mode == "concentrations":
+        conc = np.asarray(seq["concentrations"], dtype=float)
+        valid_t = np.isfinite(t_s)
+        n_species = len(taus)
+        for idx in range(min(n_species, conc.shape[0])):
+            c_s = conc[idx, t_order]
+            if not np.any(valid_t & np.isfinite(c_s)):
+                continue
+            tau_str = _fmt_metric(taus[idx])
+            color = spec["palette"][idx % len(spec["palette"])]
+            ax_dads.plot(t_s[valid_t], c_s[valid_t], color=color, lw=1.8,
+                         label=f"S{idx + 1} (τ{idx + 1} = {tau_str} ps)")
+        ax_dads.set_title(ui_text(lang_code, "global_mode_conc"),
+                          fontsize=10.0, color=spec["text"], pad=5)
+        ax_dads.set_xlabel(ui_text(lang_code, "fit_fig_time_ps"))
+        ax_dads.set_ylabel(ui_text(lang_code, "fit_fig_population"))
+    else:
+        spectra_source = seq["eads"] if mode == "eads" else dads_list
+        spectra_list = ([np.asarray(s, dtype=float).ravel() for s in spectra_source]
+                        if spectra_source is not None else [])
+        prefix = "EADS" if mode == "eads" else "DADS"
+        for idx, spec_arr in enumerate(spectra_list, 1):
+            if spec_arr.size != n_wl:
+                continue
+            spec_s = spec_arr[wl_order]
+            if not np.any(valid_wl & np.isfinite(spec_s)):
+                continue
+            tau_str = _fmt_metric(taus[idx - 1]) if idx - 1 < len(taus) else "--"
+            color = spec["palette"][(idx - 1) % len(spec["palette"])]
+            ax_dads.plot(wl_s[valid_wl], spec_s[valid_wl], color=color, lw=1.8,
+                         marker="o", markersize=3.0,
+                         label=f"{prefix} τ{idx} = {tau_str} ps")
+        bg_spec = seq["constant_offset"] if mode == "eads" else res.get("background_spectrum")
+        bg_key = "fit_fig_background"
+        if bg_spec is not None:
+            bg_arr = np.asarray(bg_spec, dtype=float).ravel()
+            if bg_arr.size == n_wl:
+                bg_s = bg_arr[wl_order]
+                if np.any(valid_wl & np.isfinite(bg_s)):
+                    ax_dads.plot(wl_s[valid_wl], bg_s[valid_wl], color=spec["axis"],
+                                 lw=1.3, ls="--",
+                                 label=ui_text(lang_code, bg_key))
+        panel_title = (ui_text(lang_code, "global_mode_eads")
+                       if mode == "eads" else "DADS")
+        ax_dads.set_title(panel_title, fontsize=10.0, color=spec["text"], pad=5)
+        ax_dads.set_xlabel(ui_text(lang_code, "fit_fig_wavelength_nm"))
+        ax_dads.set_ylabel(f"{prefix} ({unit})")
 
     # Panel B & C: representative wavelength trace + shared-X residuals
-    t_order = np.argsort(times, kind="stable")
-    t_s = times[t_order]
     row_obs = np.asarray(values[wl_row], dtype=float)[t_order]
     row_pred = np.asarray(predicted[wl_row], dtype=float)[t_order]
     row_res = np.asarray(residuals[wl_row], dtype=float)[t_order]

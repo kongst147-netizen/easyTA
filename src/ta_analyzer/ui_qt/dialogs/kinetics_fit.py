@@ -11,6 +11,7 @@ import pyqtgraph as pg
 from PySide6 import QtCore, QtGui, QtWidgets
 
 from ...core.kernel import json_safe
+from ...core.kinetics import compute_average_lifetimes
 from ...io import prefs as prefs_mod
 from .. import icons, origin_export
 from ..export_figs import figure_png_bytes, render_kinetics_fit
@@ -180,6 +181,145 @@ def _freeze_candidate(item):
     }
 
 
+def _record_average_lifetimes(record):
+    if not isinstance(record, dict):
+        return None
+    result = record.get("result") or {}
+    if "average_lifetimes" in result:
+        return result.get("average_lifetimes")
+    return compute_average_lifetimes(
+        result.get("parameters") or (),
+        converged=bool(result.get("converged", False)),
+    )
+
+
+def _is_mixed_sign_multicomp(record):
+    if not isinstance(record, dict):
+        return False
+    result = record.get("result") or {}
+    if not result.get("converged"):
+        return False
+    amps = []
+    for row in (result.get("parameters") or ()):
+        name = str(row.get("name") or "")
+        if name.startswith("A") and name[1:].isdigit():
+            try:
+                val = float(row["value"])
+            except (KeyError, TypeError, ValueError):
+                return False
+            if np.isfinite(val) and val != 0.0:
+                amps.append(val)
+    if len(amps) < 2:
+        return False
+    return not (all(a > 0.0 for a in amps) or all(a < 0.0 for a in amps))
+
+
+def build_kinetics_summary_rows(records, lang="EN"):
+    """Build (headers, rows) for the KineticsFitDialog summary comparison table."""
+    zh = str(lang or "EN").strip().upper() == "ZH"
+    headers = (
+        ["曲线标签", "来源数据集", "拟合区间 (ps)", "τ₁ ± SE", "A₁ (%)",
+         "τ₂ ± SE", "A₂ (%)", "τ₃ ± SE", "A₃ (%)", "C",
+         "⟨τ⟩_amp ± SE", "⟨τ⟩_int ± SE", "RMSE", "AIC", "BIC", "诊断状态"]
+        if zh else
+        ["Curve", "Dataset", "Range (ps)", "τ₁ ± SE", "A₁ (%)",
+         "τ₂ ± SE", "A₂ (%)", "τ₃ ± SE", "A₃ (%)", "C",
+         "⟨τ⟩_amp ± SE", "⟨τ⟩_int ± SE", "RMSE", "AIC", "BIC", "Status"]
+    )
+    rows = []
+    for record in (records or ()):
+        if not isinstance(record, dict):
+            continue
+        source = record.get("source") or {}
+        settings = record.get("settings") or {}
+        result = record.get("result") or {}
+        params = {
+            str(p.get("name")): p
+            for p in (result.get("parameters") or ())
+            if isinstance(p, dict) and p.get("name")
+        }
+        range_ps = settings.get("range_ps")
+        if isinstance(range_ps, (list, tuple)) and len(range_ps) == 2:
+            range_str = f"{_number(range_ps[0])}–{_number(range_ps[1])}"
+        else:
+            range_str = "—"
+
+        amp_items = {
+            name: p["value"]
+            for name, p in params.items()
+            if name.startswith("A") and name[1:].isdigit()
+        }
+        amp_vals = np.array(list(amp_items.values()), dtype=float)
+        shares = {}
+        if amp_vals.size >= 1 and np.all(np.isfinite(amp_vals)) and (
+                np.all(amp_vals > 0) or np.all(amp_vals < 0)):
+            mags = np.abs(amp_vals)
+            total_mag = float(np.sum(mags))
+            if total_mag > 0:
+                shares = dict(zip(amp_items, mags / total_mag * 100.0))
+
+        comp_cells = []
+        for idx in (1, 2, 3):
+            tau_p = params.get(f"tau{idx}")
+            if tau_p is not None:
+                tau_val = _number(tau_p.get("value"))
+                tau_se = tau_p.get("stderr")
+                tau_str = f"{tau_val} ± {_number(tau_se)}" if tau_se is not None else tau_val
+            else:
+                tau_str = ""
+            amp_p = params.get(f"A{idx}")
+            if amp_p is not None:
+                amp_val = _number(amp_p.get("value"))
+                amp_str = (f"{amp_val} ({shares[f'A{idx}']:.1f}%)"
+                           if f"A{idx}" in shares else amp_val)
+            else:
+                amp_str = ""
+            comp_cells.extend([tau_str, amp_str])
+
+        c_param = params.get("C")
+        c_str = _number(c_param.get("value")) if c_param is not None else ""
+
+        avg = _record_average_lifetimes(record)
+        if avg is not None:
+            amp_avg = _number(avg.get("amplitude_weighted_ps"))
+            amp_avg_se = avg.get("amplitude_weighted_stderr_ps")
+            amp_avg_str = f"{amp_avg} ± {_number(amp_avg_se)}" if amp_avg_se is not None else amp_avg
+            int_avg = _number(avg.get("intensity_weighted_ps"))
+            int_avg_se = avg.get("intensity_weighted_stderr_ps")
+            int_avg_str = f"{int_avg} ± {_number(int_avg_se)}" if int_avg_se is not None else int_avg
+        elif _is_mixed_sign_multicomp(record):
+            undef_txt = "异号未定义" if zh else "undef (mixed sign)"
+            amp_avg_str = undef_txt
+            int_avg_str = undef_txt
+        else:
+            amp_avg_str = "—"
+            int_avg_str = "—"
+
+        if not result.get("converged"):
+            status_str = "未收敛" if zh else "Not converged"
+        elif any(p.get("at_bound") for p in params.values()):
+            status_str = "收敛（贴边）" if zh else "Converged (at bound)"
+        elif result.get("warnings"):
+            status_str = "收敛（有警告）" if zh else "Converged (warnings)"
+        else:
+            status_str = "收敛" if zh else "Converged"
+
+        rows.append([
+            str(source.get("label") or ""),
+            str(source.get("dataset") or ""),
+            range_str,
+            *comp_cells,
+            c_str,
+            amp_avg_str,
+            int_avg_str,
+            _number(result.get("rmse")),
+            _number(result.get("aic")),
+            _number(result.get("bic")),
+            status_str,
+        ])
+    return headers, rows
+
+
 class _FitSignals(QtCore.QObject):
     progress = QtCore.Signal(int, int, int, int, int)
     finished = QtCore.Signal(int, object, object)
@@ -192,19 +332,28 @@ def _fit_job(signals, job, cancel, times, values, settings_list):
         from ...core.kinetics import FitCancelled, fit_kinetics
 
         model_count = len(settings_list)
-        for index, settings in enumerate(settings_list, start=1):
+        for index, entry in enumerate(settings_list, start=1):
             if cancel.is_set():
                 break
+            if isinstance(entry, tuple) and len(entry) == 4:
+                c_times, c_values, settings, batch_pos = entry
+            else:
+                c_times, c_values, settings, batch_pos = times, values, entry, None
             signals.progress.emit(job, index, model_count, 0, 0)
             try:
-                results.append(fit_kinetics(
-                    times, values, settings, weights=settings.get("weights"), is_cancelled=cancel.is_set,
-                    progress=lambda done, total: signals.progress.emit(
-                        job, index, model_count, done, total)))
+                res = fit_kinetics(
+                    c_times, c_values, settings, weights=settings.get("weights"),
+                    is_cancelled=cancel.is_set,
+                    progress=lambda done, total, idx=index: signals.progress.emit(
+                        job, idx, model_count, done, total))
+                if batch_pos is not None:
+                    res["_batch_pos"] = batch_pos
+                results.append(res)
             except FitCancelled:
                 break
             except (ValueError, ArithmeticError, np.linalg.LinAlgError) as exc:
-                errors.append((settings["components"], str(exc)))
+                tag = batch_pos if batch_pos is not None else settings["components"]
+                errors.append((tag, str(exc)))
     except Exception as exc:  # ensure the interface recovers from optimizer failures
         errors.append((0, str(exc)))
     finally:
@@ -241,6 +390,8 @@ class KineticsFitDialog(QtWidgets.QDialog):
         self._job_context = None
         self._ui_update = False
         self._regions = []
+        self._checked_candidates = set()
+        self._active_batch_id = None
         self._theme = plot_theme_spec("light")
         self._timer = QtCore.QTimer(self, interval=45, singleShot=True)
         self._timer.timeout.connect(self._refresh)
@@ -356,6 +507,13 @@ class KineticsFitDialog(QtWidgets.QDialog):
         fits = self.fits_group
         fits_layout = QtWidgets.QVBoxLayout(fits)
         fits_layout.setContentsMargins(0, 0, 0, 0)
+        list_toolbar = QtWidgets.QHBoxLayout()
+        self.select_all_button = self._button(
+            self._t("Select All", "全选"), self._select_all_candidates)
+        self.select_all_button.setObjectName("kinetics_fit_select_all")
+        self.clear_selection_button = self._button(
+            self._t("Clear", "清空"), self._clear_checked_candidates)
+        self.clear_selection_button.setObjectName("kinetics_fit_clear_selection")
         self.delete_button = self._button("", self._remove_selected_fit)
         self.delete_button.setObjectName("kinetics_fit_delete")
         self.delete_button.setProperty("role", "icon")
@@ -364,7 +522,11 @@ class KineticsFitDialog(QtWidgets.QDialog):
         self.delete_button.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
         self.delete_button.setAccessibleName(self._t("Delete selected fit", "删除选中的拟合"))
         self.delete_button.setToolTip(self.delete_button.accessibleName())
-        fits_layout.addWidget(self.delete_button, 0, QtCore.Qt.AlignmentFlag.AlignRight)
+        list_toolbar.addWidget(self.select_all_button)
+        list_toolbar.addWidget(self.clear_selection_button)
+        list_toolbar.addStretch(1)
+        list_toolbar.addWidget(self.delete_button)
+        fits_layout.addLayout(list_toolbar)
         self.fit_list = QtWidgets.QTableWidget(0, 2, fits)
         self.fit_list.setObjectName("kinetics_fit_list")
         self.fit_list.setHorizontalHeaderLabels(
@@ -378,8 +540,23 @@ class KineticsFitDialog(QtWidgets.QDialog):
         self.fit_list.setVerticalScrollMode(QtWidgets.QAbstractItemView.ScrollMode.ScrollPerPixel)
         self.fit_list.currentCellChanged.connect(self._select_list_row)
         self.fit_list.cellClicked.connect(self._list_clicked)
+        self.fit_list.itemChanged.connect(self._on_fit_list_item_changed)
         self.fit_list.itemSelectionChanged.connect(self._update_buttons)
         fits_layout.addWidget(self.fit_list)
+        batch_row = QtWidgets.QHBoxLayout()
+        self.batch_range_mode = QtWidgets.QComboBox(fits)
+        self.batch_range_mode.setObjectName("kinetics_fit_batch_range_mode")
+        self.batch_range_mode.addItem(self._t("Range: Per-curve", "区间：按各曲线"), "per_curve")
+        self.batch_range_mode.addItem(self._t("Range: Shared", "区间：共享当前"), "shared")
+        self.batch_range_mode.setToolTip(self._t(
+            "Choose whether batch fitting uses each curve's own time span or the active shared fit range.",
+            "选择批量拟合时使用各曲线自身时间范围，还是强制共享当前输入的起止范围。"))
+        self.batch_fit_button = self._button(
+            self._t("Batch Fit Selected…", "批量拟合选中曲线…"), self._start_batch_fit)
+        self.batch_fit_button.setObjectName("kinetics_fit_batch_fit")
+        batch_row.addWidget(self.batch_range_mode)
+        batch_row.addWidget(self.batch_fit_button, 1)
+        fits_layout.addLayout(batch_row)
         column.addWidget(fits, 1)
         return scroll
 
@@ -441,8 +618,38 @@ class KineticsFitDialog(QtWidgets.QDialog):
         self.params.cellClicked.connect(self._edit_parameter)
         self.params.itemChanged.connect(self._parameter_changed)
         column.addWidget(self.params)
+        self.avg_lifetime_label = QtWidgets.QLabel(panel)
+        self.avg_lifetime_label.setObjectName("kinetics_fit_avg_lifetime")
+        self.avg_lifetime_label.setTextFormat(QtCore.Qt.TextFormat.PlainText)
+        self.avg_lifetime_label.setTextInteractionFlags(QtCore.Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.avg_lifetime_label.setWordWrap(True)
+        column.addWidget(self.avg_lifetime_label)
         self._reset_params({})
         return panel
+
+    def _build_summary_page(self, tabs):
+        page = QtWidgets.QWidget(tabs)
+        layout = QtWidgets.QVBoxLayout(page)
+        toolbar = QtWidgets.QHBoxLayout()
+        self.copy_summary_button = self._button(
+            self._t("Copy Table", "复制表格"), self._copy_summary_table)
+        self.copy_summary_button.setObjectName("kinetics_fit_copy_summary")
+        self.export_summary_button = self._button(
+            self._t("Export Summary CSV", "导出汇总 CSV"), self._export_summary_csv)
+        self.export_summary_button.setObjectName("kinetics_fit_export_summary")
+        toolbar.addWidget(self.copy_summary_button)
+        toolbar.addWidget(self.export_summary_button)
+        toolbar.addStretch(1)
+        layout.addLayout(toolbar)
+        self.summary_table = QtWidgets.QTableWidget(0, 16, page)
+        self.summary_table.setObjectName("kinetics_fit_summary_table")
+        self.summary_table.setEditTriggers(QtWidgets.QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.summary_table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectionBehavior.SelectRows)
+        self.summary_table.verticalHeader().hide()
+        self.summary_table.horizontalHeader().setSectionResizeMode(
+            QtWidgets.QHeaderView.ResizeMode.ResizeToContents)
+        layout.addWidget(self.summary_table, 1)
+        return page
 
     def _build_results(self):
         panel = QtWidgets.QWidget(self)
@@ -515,6 +722,8 @@ class KineticsFitDialog(QtWidgets.QDialog):
         self.diagnostics.setObjectName("kinetics_fit_diagnostics")
         self.diagnostics.setReadOnly(True)
         tabs.addTab(self.diagnostics, self._t("Diagnostics", "诊断"))
+        self.summary_page = self._build_summary_page(tabs)
+        tabs.addTab(self.summary_page, self._t("Summary Table", "汇总对比表"))
         vertical.addWidget(tabs)
         vertical.setSizes([435, 290])
         vertical.setStretchFactor(0, 1)
@@ -702,11 +911,11 @@ class KineticsFitDialog(QtWidgets.QDialog):
             intervals.append((lo, hi))
         return intervals
 
-    def _settings(self):
+    def _settings(self, *, include_range=True):
         count = self.model.currentIndex() + 1
         irf = self.irf.isChecked()
         background = self.background.isChecked()
-        limits = self._current_limits()
+        limits = self._current_limits() if include_range else None
         params = {}
         for name in _parameter_names(count, background, irf):
             row = _NAMES.index(name)
@@ -714,7 +923,10 @@ class KineticsFitDialog(QtWidgets.QDialog):
                       for col, key in enumerate(("initial", "lower", "upper"))}
             fixed = self.params.item(row, 3).checkState() == QtCore.Qt.CheckState.Checked
             if name == "t0" and self._t0_auto:
-                fields["initial"] = (limits or self._data_limits(self._active_source()))[0]
+                if include_range:
+                    fields["initial"] = (limits or self._data_limits(self._active_source()))[0]
+                else:
+                    fields["initial"] = None
                 fields["range_start"] = True
             params[name] = {**fields, "fixed": fixed}
         return {"components": count, "background": background, "irf": irf,
@@ -936,7 +1148,7 @@ class KineticsFitDialog(QtWidgets.QDialog):
         self._job += 1
         self._cancel = threading.Event()
         arrays = item["times"].copy(), item["values"].copy()
-        self._job_context = (item, deepcopy(item["source"]), arrays, self._revision, compare)
+        self._job_context = ("single", item, deepcopy(item["source"]), arrays, self._revision, compare)
         self.preview_button.hide()
         self._preview = None
         self.preview_curve.setData([], [])
@@ -946,6 +1158,73 @@ class KineticsFitDialog(QtWidgets.QDialog):
         threading.Thread(target=_fit_job, args=(
             self._outputs, self._job, self._cancel, *arrays, options),
             name="KineticsFit", daemon=True).start()
+
+    def _start_batch_fit(self):
+        if self._cancel is not None:
+            return
+        indices = [idx for idx in sorted(self._checked_candidates)
+                   if 0 <= idx < len(self._candidates)]
+        if not indices:
+            self.status.setText(self._t(
+                "Check one or more curves in the list to batch fit.",
+                "请先在列表中勾选一条或多条曲线再批量拟合。"))
+            return
+        try:
+            use_shared = self.batch_range_mode.currentData() == "shared"
+            base_settings = self._settings(include_range=use_shared)
+            explicit_limits = base_settings["range_ps"] if use_shared else None
+        except ValueError as exc:
+            self.status.setText(self._diagnostic_text(exc))
+            return
+        count = base_settings["components"]
+        background = base_settings["background"]
+        irf = base_settings["irf"]
+        names = _parameter_names(count, background, irf)
+        base_params = {name: deepcopy(base_settings["params"][name])
+                       for name in names if name in base_settings["params"]}
+        tasks = []
+        batch_items = []
+        for batch_pos, cand_idx in enumerate(indices):
+            cand = self._candidates[cand_idx]
+            cand_range = explicit_limits if explicit_limits is not None else cand.get("range_ps")
+            cand_limits = cand_range or self._data_limits(cand)
+            cand_params = deepcopy(base_params)
+            if self._t0_auto and "t0" in cand_params:
+                cand_params["t0"] = {
+                    **cand_params["t0"],
+                    "initial": cand_limits[0],
+                    "range_start": True,
+                }
+            cand_settings = {
+                "components": count,
+                "background": background,
+                "irf": irf,
+                "range_ps": list(cand_range) if cand_range is not None else None,
+                "exclude_ps": deepcopy(base_settings["exclude_ps"]),
+                "params": cand_params,
+            }
+            if cand.get("weights") is not None:
+                cand_settings.update(
+                    weights=cand["weights"],
+                    absolute_weights=cand["absolute_weights"],
+                )
+            arrays = (cand["times"].copy(), cand["values"].copy())
+            batch_items.append((cand, deepcopy(cand["source"]), arrays, cand_idx))
+            tasks.append((arrays[0], arrays[1], cand_settings, batch_pos))
+
+        self._job += 1
+        self._cancel = threading.Event()
+        self._job_context = ("batch", batch_items, uuid4().hex, self._revision)
+        self.preview_button.hide()
+        self._preview = None
+        self.preview_curve.setData([], [])
+        self.legend.removeItem(self.preview_curve)
+        self.status.setText(self._t(
+            "Batch fitting %d curve(s)…", "正在批量拟合 %d 条曲线…") % len(tasks))
+        self._update_buttons()
+        threading.Thread(target=_fit_job, args=(
+            self._outputs, self._job, self._cancel, None, None, tasks),
+            name="KineticsBatchFit", daemon=True).start()
 
     def cancel_fit(self):
         if self._cancel is not None:
@@ -980,12 +1259,68 @@ class KineticsFitDialog(QtWidgets.QDialog):
             return
         cancelled = self._cancel.is_set() or results is None
         self._cancel = None
-        item, source, arrays, revision, compare = self._job_context
+        context = self._job_context
         self._job_context = None
         self._update_buttons()
         if cancelled:
             self.status.setText(self._t("Fit stopped.", "拟合已停止。"))
             return
+        if context and context[0] == "batch":
+            _, batch_items, batch_fit_id, revision = context
+            self._errors = [
+                (batch_items[tag][0]["label"] if isinstance(tag, int) and 0 <= tag < len(batch_items) else tag, msg)
+                for tag, msg in errors
+            ]
+            if not results:
+                self.status.setText(
+                    self._diagnostic_text(errors[0][1]) if errors
+                    else self._t("Batch fit failed.", "批量拟合失败。"))
+                self._render_result()
+                self.result_tabs.setCurrentWidget(self.diagnostics)
+                return
+            latest = []
+            latest_by_cand_idx = {}
+            for result in results:
+                pos = result.pop("_batch_pos", 0)
+                cand, source, arrays, cand_idx = batch_items[pos]
+                rec = {
+                    "id": uuid4().hex, "version": 1, "source": deepcopy(source),
+                    "input": {"times": arrays[0], "values": arrays[1]},
+                    "settings": result.pop("settings"), "result": result,
+                    "batch_fit_id": batch_fit_id,
+                }
+                latest.append(rec)
+                latest_by_cand_idx[cand_idx] = rec
+            self._active_batch_id = batch_fit_id
+            active = self._active_source()
+            active_idx = self.curve_combo.currentIndex()
+            if (0 <= active_idx < len(self._candidates)
+                    and self._candidates[active_idx] is active
+                    and active_idx in latest_by_cand_idx):
+                self._record = latest_by_cand_idx[active_idx]
+                self._record_source = active
+            else:
+                self._record = None
+                self._record_source = None
+            self._result_revision = revision
+            self.set_records(latest + self._records)
+            self.records_added.emit(latest)
+            self._render_result()
+            self._refresh()
+            n_ok = len(latest)
+            n_err = len(errors)
+            if n_err:
+                self.status.setText(self._t(
+                    "Batch fit finished: %d succeeded, %d failed.",
+                    "批量拟合完成：%d 条成功，%d 条失败。") % (n_ok, n_err))
+            else:
+                self.status.setText(self._t(
+                    "Batch fit complete (%d curves).",
+                    "批量拟合完成（共 %d 条曲线）。") % n_ok)
+            self.result_tabs.setCurrentWidget(self.summary_page)
+            return
+
+        _, item, source, arrays, revision, compare = context
         self._errors = errors
         if not results:
             self.status.setText(self._diagnostic_text(errors[0][1]) if errors
@@ -993,10 +1328,12 @@ class KineticsFitDialog(QtWidgets.QDialog):
             self._render_result()
             self.result_tabs.setCurrentWidget(self.diagnostics)
             return
+        comparison_id = uuid4().hex if (compare or len(results) > 1) else None
         latest = [{
             "id": uuid4().hex, "version": 1, "source": deepcopy(source),
             "input": {"times": arrays[0], "values": arrays[1]},
             "settings": result.pop("settings"), "result": result,
+            **({"comparison_id": comparison_id} if comparison_id else {}),
         } for result in results]
         if len(latest) > 1:
             ids = tuple(record["id"] for record in latest)
@@ -1031,8 +1368,36 @@ class KineticsFitDialog(QtWidgets.QDialog):
             message = self._t("Fit complete.", "拟合完成。")
         self.status.setText(message)
 
+    def _match_candidate_index(self, source):
+        clean = {k: v for k, v in (source or {}).items() if k != "overlay_available"}
+        for idx, item in enumerate(self._candidates):
+            if item["source"] == clean:
+                return idx
+        key = (clean.get("legend_key"), clean.get("node"), clean.get("label"))
+        for idx, item in enumerate(self._candidates):
+            s = item["source"]
+            if (s.get("legend_key"), s.get("node"), s.get("label")) == key:
+                return idx
+        return None
+
     def set_records(self, records):
         self._records = list(records)
+        self._checked_candidates = {
+            idx for idx in self._checked_candidates if 0 <= idx < len(self._candidates)
+        }
+        groups = {}
+        for record in self._records:
+            cid = record.get("comparison_id")
+            if cid:
+                groups.setdefault(cid, []).append(record["id"])
+        rebuilt_comparisons = {}
+        for ids in groups.values():
+            if len(ids) > 1:
+                id_tuple = tuple(ids)
+                for key in ids:
+                    rebuilt_comparisons[key] = id_tuple
+        self._comparisons = rebuilt_comparisons
+
         selected = self._record["id"] if self._record is not None else None
         removed = selected is not None and not any(record["id"] == selected for record in self._records)
         if removed:
@@ -1046,6 +1411,7 @@ class KineticsFitDialog(QtWidgets.QDialog):
             self.record_combo.addItem(self._t("Fit results", "拟合结果"))
             self.fit_list.setRowCount(0)
             fitted_sources = []
+            assigned_candidates = set()
             current = 0
             for record in self._records:
                 key = record["id"]
@@ -1061,23 +1427,33 @@ class KineticsFitDialog(QtWidgets.QDialog):
                     model += " · IRF"
                 if record["settings"].get("background"):
                     model += " + C"
-                row = self._append_fit_row(name, source, model, key, _record_formula(record))
+                cand_idx = self._match_candidate_index(source)
+                if cand_idx is not None and cand_idx not in assigned_candidates:
+                    assigned_candidates.add(cand_idx)
+                    row_cand = cand_idx
+                else:
+                    row_cand = None
+                row = self._append_fit_row(name, source, model, key, _record_formula(record),
+                                           candidate_index=row_cand)
                 if key == selected:
                     current = self.record_combo.count() - 1
                     self.fit_list.selectRow(row)
             for index, item in enumerate(self._candidates):
-                if item["source"] in fitted_sources:
+                if index in assigned_candidates or item["source"] in fitted_sources:
                     continue
-                row = self._append_fit_row(item["label"], item["source"], "—", index)
+                assigned_candidates.add(index)
+                row = self._append_fit_row(item["label"], item["source"], "—", index,
+                                           candidate_index=index)
                 if selected is None and index == self.curve_combo.currentIndex():
                     self.fit_list.selectRow(row)
             self.record_combo.setCurrentIndex(current)
+        self._render_summary_table()
         if removed:
             self._render_result()
             self._refresh()
         self._update_buttons()
 
-    def _append_fit_row(self, name, source, model, key, formula=""):
+    def _append_fit_row(self, name, source, model, key, formula="", *, candidate_index=None):
         dataset = str(source.get("dataset") or "")
         label = "%s · %s" % (name, dataset) if dataset and dataset not in name else name
         row = self.fit_list.rowCount()
@@ -1085,11 +1461,51 @@ class KineticsFitDialog(QtWidgets.QDialog):
         curve = QtWidgets.QTableWidgetItem(label)
         curve.setToolTip("\n".join(filter(None, (label, str(source.get("origin") or "")))))
         curve.setData(QtCore.Qt.ItemDataRole.UserRole, key)
+        if candidate_index is not None:
+            curve.setFlags(curve.flags() | QtCore.Qt.ItemFlag.ItemIsUserCheckable)
+            curve.setData(QtCore.Qt.ItemDataRole.UserRole + 1, int(candidate_index))
+            curve.setCheckState(
+                QtCore.Qt.CheckState.Checked if candidate_index in self._checked_candidates
+                else QtCore.Qt.CheckState.Unchecked
+            )
         self.fit_list.setItem(row, 0, curve)
         model_item = QtWidgets.QTableWidgetItem(model)
         model_item.setToolTip(formula)
         self.fit_list.setItem(row, 1, model_item)
         return row
+
+    def _on_fit_list_item_changed(self, item):
+        if item.column() != 0:
+            return
+        cand_idx = item.data(QtCore.Qt.ItemDataRole.UserRole + 1)
+        if isinstance(cand_idx, int):
+            if item.checkState() == QtCore.Qt.CheckState.Checked:
+                self._checked_candidates.add(cand_idx)
+            else:
+                self._checked_candidates.discard(cand_idx)
+            self._update_buttons()
+
+    def _select_all_candidates(self):
+        self._checked_candidates = set(range(len(self._candidates)))
+        self._sync_fit_list_check_states()
+
+    def _clear_checked_candidates(self):
+        self._checked_candidates.clear()
+        self._sync_fit_list_check_states()
+
+    def _sync_fit_list_check_states(self):
+        with QtCore.QSignalBlocker(self.fit_list):
+            for row in range(self.fit_list.rowCount()):
+                item = self.fit_list.item(row, 0)
+                if item is None:
+                    continue
+                cand_idx = item.data(QtCore.Qt.ItemDataRole.UserRole + 1)
+                if isinstance(cand_idx, int):
+                    item.setCheckState(
+                        QtCore.Qt.CheckState.Checked if cand_idx in self._checked_candidates
+                        else QtCore.Qt.CheckState.Unchecked
+                    )
+        self._update_buttons()
 
     def _list_clicked(self, row, _column):
         item = self.fit_list.item(row, 0)
@@ -1141,6 +1557,8 @@ class KineticsFitDialog(QtWidgets.QDialog):
         self._settings_changed()
         self._record = record
         self._record_source = item
+        if record.get("batch_fit_id"):
+            self._active_batch_id = record["batch_fit_id"]
         self._result_revision = self._revision
         self._errors = []
         self.preview_button.hide()
@@ -1153,13 +1571,36 @@ class KineticsFitDialog(QtWidgets.QDialog):
         with QtCore.QSignalBlocker(self.params):
             self._render_parameter_values()
         lines = []
+        avg_text = ""
         if self._record is not None:
             result = self._record["result"]
+            avg = _record_average_lifetimes(self._record)
+            if avg is not None:
+                amp_val = avg.get("amplitude_weighted_ps")
+                amp_se = avg.get("amplitude_weighted_stderr_ps")
+                int_val = avg.get("intensity_weighted_ps")
+                int_se = avg.get("intensity_weighted_stderr_ps")
+                amp_str = (f"{_number(amp_val)} ± {_number(amp_se)} ps"
+                           if amp_se is not None else f"{_number(amp_val)} ps")
+                int_str = (f"{_number(int_val)} ± {_number(int_se)} ps"
+                           if int_se is not None else f"{_number(int_val)} ps")
+                avg_text = self._t(
+                    f"⟨τ⟩_amp = {amp_str}  |  ⟨τ⟩_int = {int_str}",
+                    f"平均寿命：⟨τ⟩_amp = {amp_str}  |  ⟨τ⟩_int = {int_str}",
+                )
+            elif _is_mixed_sign_multicomp(self._record):
+                avg_text = self._t(
+                    "Mixed-sign amplitudes (rise/decay); weighted average lifetime is undefined.",
+                    "含上升/衰减异号分量，不定义加权平均寿命。",
+                )
+            self.avg_lifetime_label.setText(avg_text)
             lines.append(self._t("Samples: %s   Free parameters: %s   RMSE: %s",
                                  "采样点：%s   自由参数：%s   RMSE：%s") %
                          (_number(result.get("n_points")), _number(result.get("n_free")),
                           _number(result.get("rmse"))))
             lines.append("AIC: %s   BIC: %s" % (_number(result.get("aic")), _number(result.get("bic"))))
+            if avg_text:
+                lines.append(avg_text)
             if result.get("aic_parameters") is not None:
                 lines.append(self._t("Parameters in AIC/BIC: %s", "AIC/BIC 计入的参数数：%s") %
                              _number(result["aic_parameters"]))
@@ -1182,19 +1623,93 @@ class KineticsFitDialog(QtWidgets.QDialog):
             starts = result.get("starts") or []
             if starts:
                 lines.append(self._t("Refined starts: %d", "迭代起点：%d") % len(starts))
+        else:
+            self.avg_lifetime_label.setText("")
         comparison = self._comparisons.get(self._record["id"], ()) if self._record else ()
-        available = [record for record in self._records if record["id"] in comparison]
+        available = sorted(
+            (record for record in self._records if record["id"] in comparison),
+            key=lambda rec: rec["settings"]["components"],
+        )
         if len(available) > 1:
+            aics = [r["result"].get("aic") for r in available
+                    if r["result"].get("aic") is not None and np.isfinite(r["result"].get("aic"))]
+            bics = [r["result"].get("bic") for r in available
+                    if r["result"].get("bic") is not None and np.isfinite(r["result"].get("bic"))]
+            min_aic = min(aics) if aics else None
+            min_bic = min(bics) if bics else None
             lines.append("")
             for record in available:
                 other = record["result"]
-                lines.append(self._t("%d exp  AIC: %s   BIC: %s", "%d 指数  AIC：%s   BIC：%s") %
-                             (record["settings"]["components"], _number(other.get("aic")),
-                              _number(other.get("bic"))))
+                aic_val = other.get("aic")
+                bic_val = other.get("bic")
+                d_aic = (aic_val - min_aic) if (min_aic is not None and aic_val is not None and np.isfinite(aic_val)) else None
+                d_bic = (bic_val - min_bic) if (min_bic is not None and bic_val is not None and np.isfinite(bic_val)) else None
+                lines.append(self._t(
+                    "%d exp  AIC: %s (ΔAIC: %s)   BIC: %s (ΔBIC: %s)",
+                    "%d 指数  AIC：%s (ΔAIC：%s)   BIC：%s (ΔBIC：%s)") %
+                    (record["settings"]["components"],
+                     _number(aic_val), _number(d_aic),
+                     _number(bic_val), _number(d_bic)))
         for count, error in self._errors:
             message = self._diagnostic_text(error)
-            lines.append(self._t("%d exp: %s", "%d 指数：%s") % (count, message) if count else message)
+            lines.append(self._t("%s: %s", "%s：%s") % (count, message) if count else message)
         self.diagnostics.setPlainText("\n".join(lines))
+
+    def _summary_records(self):
+        if self._active_batch_id:
+            scoped = [r for r in self._records if r.get("batch_fit_id") == self._active_batch_id]
+            if scoped:
+                return scoped
+        latest_batch = next((r.get("batch_fit_id") for r in self._records if r.get("batch_fit_id")), None)
+        if latest_batch:
+            return [r for r in self._records if r.get("batch_fit_id") == latest_batch]
+        return list(self._records)
+
+    def _render_summary_table(self):
+        headers, rows = build_kinetics_summary_rows(self._summary_records(), lang=self._lang)
+        self.summary_table.setColumnCount(len(headers))
+        self.summary_table.setHorizontalHeaderLabels(headers)
+        self.summary_table.setRowCount(len(rows))
+        for r_idx, row in enumerate(rows):
+            for c_idx, value in enumerate(row):
+                item = QtWidgets.QTableWidgetItem(value)
+                item.setFlags(QtCore.Qt.ItemFlag.ItemIsEnabled | QtCore.Qt.ItemFlag.ItemIsSelectable)
+                self.summary_table.setItem(r_idx, c_idx, item)
+
+    def _copy_summary_table(self):
+        headers, rows = build_kinetics_summary_rows(self._summary_records(), lang=self._lang)
+        if not rows:
+            return
+        lines = ["\t".join(headers), *("\t".join(row) for row in rows)]
+        clipboard = QtWidgets.QApplication.clipboard()
+        if clipboard is not None:
+            clipboard.setText("\n".join(lines))
+        self.status.setText(self._t("Summary table copied to clipboard.", "汇总对比表已复制到剪贴板。"))
+
+    def _export_summary_csv(self):
+        headers, rows = build_kinetics_summary_rows(self._summary_records(), lang=self._lang)
+        if not rows:
+            return
+        start_dir = prefs_mod.get_pref_dir("last_export_dir")
+        initial = (os.path.join(start_dir, "kinetics-summary.csv")
+                   if start_dir else "kinetics-summary.csv")
+        path, _ = QtWidgets.QFileDialog.getSaveFileName(
+            self, self._t("Export Kinetics Summary", "导出动力学汇总表"),
+            initial, "CSV (*.csv)")
+        if not path:
+            return
+        if not path.lower().endswith(".csv"):
+            path += ".csv"
+        prefs_mod.remember_pref_dir("last_export_dir", path)
+        try:
+            with open(path, "w", encoding="utf-8-sig", newline="") as handle:
+                writer = csv.writer(handle)
+                writer.writerow(headers)
+                writer.writerows(rows)
+        except OSError as exc:
+            QtWidgets.QMessageBox.warning(self, self._t("Export failed", "导出失败"), str(exc))
+        else:
+            self.status.setText(self._t("Summary CSV exported.", "汇总 CSV 已导出。"))
 
     def _render_parameter_values(self):
         by_name = {}
@@ -1267,6 +1782,18 @@ class KineticsFitDialog(QtWidgets.QDialog):
         ])
         self.result_tabs.setTabText(0, self._t("Parameters", "参数"))
         self.result_tabs.setTabText(1, self._t("Diagnostics", "诊断"))
+        self.result_tabs.setTabText(2, self._t("Summary Table", "汇总对比表"))
+        self.select_all_button.setText(self._t("Select All", "全选"))
+        self.clear_selection_button.setText(self._t("Clear", "清空"))
+        with QtCore.QSignalBlocker(self.batch_range_mode):
+            self.batch_range_mode.setItemText(0, self._t("Range: Per-curve", "区间：按各曲线"))
+            self.batch_range_mode.setItemText(1, self._t("Range: Shared", "区间：共享当前"))
+        self.batch_range_mode.setToolTip(self._t(
+            "Choose whether batch fitting uses each curve's own time span or the active shared fit range.",
+            "选择批量拟合时使用各曲线自身时间范围，还是强制共享当前输入的起止范围。"))
+        self.batch_fit_button.setText(self._t("Batch Fit Selected…", "批量拟合选中曲线…"))
+        self.copy_summary_button.setText(self._t("Copy Table", "复制表格"))
+        self.export_summary_button.setText(self._t("Export Summary CSV", "导出汇总 CSV"))
         self.log_scale.setText(self._t("Log time", "对数时间轴"))
         self.overlay_button.setText(self._t("Overlay", "叠加主图"))
         self.csv_button.setText(self._t("Export CSV", "导出 CSV"))
@@ -1291,8 +1818,16 @@ class KineticsFitDialog(QtWidgets.QDialog):
         for button in (self.run_button, self.compare_button):
             button.setEnabled(ready)
         self.preview_button.setEnabled(ready)
+        has_candidates = bool(self._candidates) and self._cancel is None
+        self.select_all_button.setEnabled(has_candidates)
+        self.clear_selection_button.setEnabled(has_candidates and bool(self._checked_candidates))
+        self.batch_range_mode.setEnabled(has_candidates)
+        self.batch_fit_button.setEnabled(has_candidates)
         self.stop_button.setEnabled(self._cancel is not None and not self._cancel.is_set())
         self.delete_button.setEnabled(self._selected_fit_id() is not None)
+        has_summary = bool(self._summary_records())
+        self.copy_summary_button.setEnabled(has_summary)
+        self.export_summary_button.setEnabled(has_summary)
         has_record = self._record is not None
         self.csv_button.setEnabled(has_record)
         self.copy_plot_button.setEnabled(has_record)

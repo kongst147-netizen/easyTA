@@ -28,6 +28,10 @@ _GLOBAL_DIAGNOSTICS_ZH = {
     "Too few usable samples for the free parameters.": "有效采样点太少，无法估计自由参数。",
     "Some selected wavelengths have no usable samples.": "部分所选波长没有有效采样点。",
     "Local Jacobian with the per-wavelength linear parameters projected out": "共享寿命的标准误由消去各波长线性参数后的局部雅可比矩阵估计。",
+    "Lifetimes are too close for a well-conditioned sequential EADS transformation.": "相邻寿命过于接近，串联 EADS 变换病态，已禁用。",
+    "Sequential EADS transformation is ill-conditioned for these lifetimes.": "当前寿命组合导致串联 EADS 变换条件数过大，已禁用。",
+    "Sequential EADS transformation is singular for these lifetimes.": "当前寿命组合存在简并，无法进行串联 EADS 变换。",
+    "Missing lifetime parameters for sequential EADS.": "缺少寿命参数，无法计算串联 EADS。",
 }
 
 
@@ -93,6 +97,10 @@ class GlobalKineticsFitDialog(QtWidgets.QDialog):
         self._job_input = None
         self._closed = False
         self._errors = []
+        self._spectrum_mode = "dads"
+        self._seq_view = None
+        self._svd_preview = None
+        self._svd_items = []
         self._heat_state = AppState(lang=lang)
         self._heat_state.view.unit_scale = 1.0
         self._heat_state.view.heatmap_time_scale = "linear"
@@ -121,7 +129,7 @@ class GlobalKineticsFitDialog(QtWidgets.QDialog):
         self.compare_button = self._button(self._t("Compare 1–3", "比较 1–3 指数"),
                                            lambda: self._start_fit(compare=True))
         self.stop_button = self._button(self._t("Stop", "停止"), self.cancel_fit)
-        self.export_button = self._button(self._t("Export DADS…", "导出 DADS…"), self._export)
+        self.export_button = self._button(ui_text(self._lang, "global_export_spectra"), self._export)
         self.copy_plot_button = self._button(ui_text(self._lang, "copy_plot"), self._copy_plot)
         self.copy_plot_button.setObjectName("global_kinetics_fit_copy_plot")
         self.save_figure_button = self._button(ui_text(self._lang, "save_figure"), self._save_figure)
@@ -199,6 +207,12 @@ class GlobalKineticsFitDialog(QtWidgets.QDialog):
         form.addRow(self.excl_wl_label, self.exclude_wavelength)
         self.point_info = self._label()
         form.addRow(self.point_info)
+        self.svd_preview_toggle = QtWidgets.QCheckBox(
+            ui_text(self._lang, "global_svd_preview"), self.input_box)
+        self.svd_preview_toggle.setObjectName("global_kinetics_svd_toggle")
+        self.svd_preview_toggle.setChecked(True)
+        self.svd_preview_toggle.toggled.connect(self._on_svd_toggled)
+        form.addRow(self.svd_preview_toggle)
         layout.addWidget(self.input_box)
 
         self.model_box = QtWidgets.QGroupBox(self._t("Model", "模型"), panel)
@@ -268,9 +282,40 @@ class GlobalKineticsFitDialog(QtWidgets.QDialog):
         self.heat.setObjectName("global_kinetics_heat")
         self.heat.picked.connect(self._pick_wavelength)
         upper.addWidget(self.heat)
-        self.dads_plot = pg.PlotWidget(upper, title="DADS")
+        self.spectra_container = QtWidgets.QWidget(upper)
+        spectra_layout = QtWidgets.QVBoxLayout(self.spectra_container)
+        spectra_layout.setContentsMargins(0, 0, 0, 0)
+        spectra_layout.setSpacing(4)
+        self.spectra_mode_bar = QtWidgets.QWidget(self.spectra_container)
+        mode_layout = QtWidgets.QHBoxLayout(self.spectra_mode_bar)
+        mode_layout.setContentsMargins(0, 0, 0, 0)
+        mode_layout.setSpacing(4)
+        self.spectra_mode_group = QtWidgets.QButtonGroup(self.spectra_mode_bar)
+        self.spectra_mode_group.setExclusive(True)
+        self.mode_dads_btn = QtWidgets.QPushButton(
+            ui_text(self._lang, "global_mode_dads"), self.spectra_mode_bar)
+        self.mode_dads_btn.setObjectName("global_fit_mode_dads")
+        self.mode_eads_btn = QtWidgets.QPushButton(
+            ui_text(self._lang, "global_mode_eads"), self.spectra_mode_bar)
+        self.mode_eads_btn.setObjectName("global_fit_mode_eads")
+        self.mode_conc_btn = QtWidgets.QPushButton(
+            ui_text(self._lang, "global_mode_conc"), self.spectra_mode_bar)
+        self.mode_conc_btn.setObjectName("global_fit_mode_conc")
+        for mode_name, btn in (("dads", self.mode_dads_btn),
+                               ("eads", self.mode_eads_btn),
+                               ("concentrations", self.mode_conc_btn)):
+            btn.setCheckable(True)
+            btn.setAutoDefault(False)
+            self.spectra_mode_group.addButton(btn)
+            btn.clicked.connect(lambda _checked=False, m=mode_name: self._set_spectrum_mode(m))
+            mode_layout.addWidget(btn)
+        self.mode_dads_btn.setChecked(True)
+        mode_layout.addStretch(1)
+        spectra_layout.addWidget(self.spectra_mode_bar)
+        self.dads_plot = pg.PlotWidget(self.spectra_container, title="DADS")
         self.dads_legend = self.dads_plot.addLegend(offset=(10, 10))
-        upper.addWidget(self.dads_plot)
+        spectra_layout.addWidget(self.dads_plot, 1)
+        upper.addWidget(self.spectra_container)
         upper.setSizes([520, 380])
         layout.addWidget(upper, 3)
 
@@ -402,20 +447,154 @@ class GlobalKineticsFitDialog(QtWidgets.QDialog):
         else:
             self._preview_timer.start()
 
+    def _on_svd_toggled(self, checked):
+        if self._record is not None:
+            if checked and self._source is not None:
+                self.record_combo.setCurrentIndex(0)
+            return
+        if self._source is not None:
+            self._show_input()
+
+    def _set_spectrum_mode(self, mode):
+        if mode not in ("dads", "eads", "concentrations"):
+            mode = "dads"
+        if mode in ("eads", "concentrations") and (
+                self._seq_view is None or not self._seq_view.get("available")):
+            mode = "dads"
+        self._spectrum_mode = mode
+        for key, btn in (("dads", self.mode_dads_btn),
+                         ("eads", self.mode_eads_btn),
+                         ("concentrations", self.mode_conc_btn)):
+            with QtCore.QSignalBlocker(btn):
+                btn.setChecked(key == mode)
+        self._render_dads()
+        self._apply_unit_labels()
+
+    def _clear_svd_items(self):
+        for graph, item in self._svd_items:
+            try:
+                graph.removeItem(item)
+            except Exception:  # noqa: BLE001
+                pass
+        self._svd_items.clear()
+
+    def _restore_record_curves(self):
+        self._clear_svd_items()
+        self.residual_plot.setXLink(self.trace_plot)
+        self.residual_plot.setTitle("")
+        self.trace_legend.clear()
+        for curve, label in (
+            (self.observed_curve, self._t("Observed", "实测")),
+            (self.fit_curve, self._t("Fit", "拟合")),
+            (self.used_curve, self._t("Fitted points", "参与拟合点")),
+        ):
+            curve.setVisible(True)
+            self.trace_legend.addItem(curve, label)
+        self.residual_curve.setVisible(True)
+        self.zero_line.setVisible(True)
+
+    def _render_svd_preview(self):
+        self._clear_svd_items()
+        self.dads_plot.clear()
+        self.dads_legend.clear()
+        self.spectra_mode_bar.setVisible(False)
+        if self._record is not None:
+            return
+        svd = self._svd_preview
+        show_svd = svd is not None and self.svd_preview_toggle.isChecked()
+        for widget in (self.spectra_container, self.trace_plot, self.residual_plot):
+            widget.setVisible(show_svd)
+        if not show_svd:
+            return
+        self.residual_plot.setXLink(None)
+        for curve in (self.observed_curve, self.fit_curve, self.used_curve,
+                      self.residual_curve, self.zero_line):
+            curve.setVisible(False)
+        self.trace_legend.clear()
+
+        spec = self._theme
+        s = svd["singular_values"]
+        if s.size:
+            idx = np.arange(1, s.size + 1, dtype=float)
+            log_s = np.log10(np.maximum(s, np.finfo(float).tiny))
+            self.dads_plot.plot(
+                idx, log_s,
+                pen=pg.mkPen(spec["accent"], width=2),
+                symbol="o", symbolSize=6,
+                symbolBrush=spec["accent"], symbolPen=None,
+                name="log₁₀(σₖ)",
+            )
+        self.dads_plot.setTitle(self._t("SVD Scree Plot", "SVD 奇异值陡降图"), color=spec["text"])
+        set_axis_label(self.dads_plot.getPlotItem(), "bottom",
+                       self._t("Component index k", "组分阶数 k"), spec)
+        set_axis_label(self.dads_plot.getPlotItem(), "left", "log₁₀(σ)", spec)
+        self.dads_plot.getViewBox().autoRange()
+
+        wl = svd["wavelengths"]
+        U = svd["left_vectors"]
+        evr = svd["explained_variance_ratio"]
+        for k in range(U.shape[1]):
+            color = spec["palette"][k % len(spec["palette"])]
+            lbl = f"U{k + 1} ({evr[k] * 100.0:.1f}%)"
+            item = self.trace_plot.plot(
+                wl, U[:, k],
+                pen=pg.mkPen(color, width=2),
+                connect="finite",
+            )
+            self._svd_items.append((self.trace_plot, item))
+            self.trace_legend.addItem(item, lbl)
+        self.trace_plot.setTitle(
+            self._t("Left Singular Vectors U(λ)", "左奇异向量 U(λ)（光谱主成分）"),
+            color=spec["text"],
+        )
+        set_axis_label(self.trace_plot.getPlotItem(), "bottom",
+                       self._t("Wavelength (nm)", "波长 (nm)"), spec)
+        set_axis_label(self.trace_plot.getPlotItem(), "left", "U(λ)", spec)
+        self.trace_plot.getViewBox().autoRange()
+
+        t = svd["times"]
+        Vt = svd["right_vectors"]
+        for k in range(Vt.shape[0]):
+            color = spec["palette"][k % len(spec["palette"])]
+            item = self.residual_plot.plot(
+                t, Vt[k, :],
+                pen=pg.mkPen(color, width=2),
+                connect="finite",
+            )
+            self._svd_items.append((self.residual_plot, item))
+        self.residual_plot.setTitle(
+            self._t("Right Singular Vectors V(t)", "右奇异向量 V(t)（动力学主成分）"),
+            color=spec["text"],
+        )
+        set_axis_label(self.residual_plot.getPlotItem(), "bottom",
+                       self._t("Time (ps)", "时间 (ps)"), spec)
+        set_axis_label(self.residual_plot.getPlotItem(), "left", "V(t)", spec)
+        self.residual_plot.getViewBox().autoRange()
+
     def _show_input(self):
         if self._record is not None or self._source is None:
             return
         source = self._source["source"]
         self.result_title.setText(self._t("Fit input · %s", "拟合输入 · %s") % source.get("label", ""))
+        self._svd_preview = None
         try:
             settings = self._selection()
             data = self._input_arrays(settings)
             mask = self._preview_mask(data, settings)
             self._show_heat(data["times"], data["wavelengths"],
                             np.where(mask, data["values"], np.nan), self._unit(source))
+            if self.svd_preview_toggle.isChecked():
+                from ...core.global_kinetics import compute_svd_preview
+
+                self._svd_preview = compute_svd_preview(
+                    self._source["times"], self._source["wavelengths"],
+                    self._source["values"], settings, max_components=10,
+                )
         except ValueError as exc:
             self.point_info.setText(str(exc))
             self.heat.set_placeholder(str(exc))
+        self._render_svd_preview()
+        self._render_diagnostics()
 
     def _preview_mask(self, data, settings):
         times, wavelengths = data["times"], data["wavelengths"]
@@ -456,9 +635,23 @@ class GlobalKineticsFitDialog(QtWidgets.QDialog):
         unit = self._unit(source)
         set_axis_label(self.heat.colorbar, "left", unit, self._theme)
         if record is not None:
-            for graph, label in ((self.dads_plot, unit), (self.trace_plot, unit),
-                                 (self.residual_plot, self._t("Residual", "残差") + f" ({unit})")):
-                set_axis_label(graph.getPlotItem(), "left", label, self._theme)
+            if self._spectrum_mode == "concentrations":
+                top_ylabel = ui_text(self._lang, "fit_fig_population")
+                top_xlabel = self._t("Time (ps)", "时间 (ps)")
+            elif self._spectrum_mode == "eads":
+                top_ylabel = f"EADS ({unit})"
+                top_xlabel = self._t("Wavelength (nm)", "波长 (nm)")
+            else:
+                top_ylabel = f"DADS ({unit})"
+                top_xlabel = self._t("Wavelength (nm)", "波长 (nm)")
+            set_axis_label(self.dads_plot.getPlotItem(), "left", top_ylabel, self._theme)
+            set_axis_label(self.dads_plot.getPlotItem(), "bottom", top_xlabel, self._theme)
+            set_axis_label(self.trace_plot.getPlotItem(), "left", unit, self._theme)
+            set_axis_label(self.trace_plot.getPlotItem(), "bottom", "", self._theme)
+            set_axis_label(self.residual_plot.getPlotItem(), "left",
+                           self._t("Residual", "残差") + f" ({unit})", self._theme)
+            set_axis_label(self.residual_plot.getPlotItem(), "bottom",
+                           self._t("Time (ps)", "时间 (ps)"), self._theme)
 
     def _start_fit(self, compare=False):
         if self._source is None or self._cancel is not None:
@@ -567,10 +760,12 @@ class GlobalKineticsFitDialog(QtWidgets.QDialog):
         record_id = self.record_combo.currentData()
         self._record = next((record for record in self._records if record["id"] == record_id), None)
         self._result_data = None
+        self._seq_view = None
         self._selected_wl_row = None
         self.lifetimes.setRowCount(0)
-        for widget in (self.lifetimes, self.dads_plot, self.trace_plot, self.residual_plot):
+        for widget in (self.lifetimes, self.spectra_container, self.trace_plot, self.residual_plot):
             widget.setVisible(self._record is not None)
+        self.spectra_mode_bar.setVisible(self._record is not None)
         self.observed_curve.setData([], [])
         self.fit_curve.setData([], [])
         self.used_curve.setData([], [])
@@ -580,10 +775,16 @@ class GlobalKineticsFitDialog(QtWidgets.QDialog):
             if self._source is not None:
                 self._show_input()
             else:
+                self._svd_preview = None
+                self._render_svd_preview()
                 message = self._t("No saved global fits", "没有已保存的全局拟合")
                 self.result_title.setText(message)
                 self.heat.set_placeholder(message)
         else:
+            from ...core.global_kinetics import compute_sequential_view
+
+            self._svd_preview = None
+            self._restore_record_curves()
             record = self._record
             result = record["result"]
             axes = {key: np.asarray(record["input"][key], dtype=float)
@@ -592,6 +793,24 @@ class GlobalKineticsFitDialog(QtWidgets.QDialog):
             mask = np.asarray(result["mask"], dtype=bool)
             residuals = np.where(mask, np.asarray(result["residuals"], dtype=float), np.nan)
             self._result_data = {**axes, "predicted": predicted, "residuals": residuals, "mask": mask}
+            self._seq_view = compute_sequential_view(axes["times"], result, record["settings"])
+            seq_ok = bool(self._seq_view.get("available"))
+            self.mode_eads_btn.setEnabled(seq_ok)
+            self.mode_conc_btn.setEnabled(seq_ok)
+            if not seq_ok:
+                tip = self._diagnostic(self._seq_view.get("reason") or "")
+                self.mode_eads_btn.setToolTip(tip)
+                self.mode_conc_btn.setToolTip(tip)
+                if self._spectrum_mode != "dads":
+                    self._spectrum_mode = "dads"
+            else:
+                self.mode_eads_btn.setToolTip("")
+                self.mode_conc_btn.setToolTip("")
+            for key, btn in (("dads", self.mode_dads_btn),
+                             ("eads", self.mode_eads_btn),
+                             ("concentrations", self.mode_conc_btn)):
+                with QtCore.QSignalBlocker(btn):
+                    btn.setChecked(key == self._spectrum_mode)
             self.result_title.setText(self._t("Residual map · %s", "残差图 · %s")
                                       % record["source"].get("label", ""))
             unit = self._unit(record["source"])
@@ -625,20 +844,74 @@ class GlobalKineticsFitDialog(QtWidgets.QDialog):
         self.lifetimes.setFixedHeight(height + sum(self.lifetimes.rowHeight(i) for i in range(len(lifetimes))))
 
     def _render_dads(self):
+        if self._record is None:
+            if self._svd_preview is not None and self.svd_preview_toggle.isChecked():
+                self._render_svd_preview()
+            else:
+                self.dads_plot.clear()
+                self.dads_legend.clear()
+            return
         self.dads_plot.clear()
         self.dads_legend.clear()
-        if self._record is None:
-            return
-        wavelength = np.asarray(self._record["input"]["wavelengths"], dtype=float)
-        order = np.argsort(wavelength, kind="stable")
         result = self._record["result"]
         lifetimes = [p["value"] for p in result["parameters"] if p["name"].startswith("tau")]
-        for index, (spectrum, tau) in enumerate(zip(result["dads"], lifetimes), 1):
-            color = self._theme["palette"][index - 1]
-            self.dads_plot.plot(wavelength[order], np.asarray(spectrum, dtype=float)[order],
-                                pen=pg.mkPen(color, width=2), symbol="o", symbolSize=3,
-                                symbolBrush=color, symbolPen=None,
-                                name=f"τ{index} = {_number(tau)} ps", connect="finite")
+        mode = self._spectrum_mode
+        if mode in ("eads", "concentrations") and (
+                self._seq_view is None or not self._seq_view.get("available")):
+            mode = "dads"
+
+        if mode == "concentrations":
+            times = np.asarray(self._record["input"]["times"], dtype=float)
+            t_order = np.argsort(times, kind="stable")
+            t_s = times[t_order]
+            conc = np.asarray(self._seq_view["concentrations"], dtype=float)
+            n_species = len(lifetimes)
+            for index in range(min(n_species, conc.shape[0])):
+                color = self._theme["palette"][index % len(self._theme["palette"])]
+                tau = lifetimes[index]
+                self.dads_plot.plot(
+                    t_s, conc[index, t_order],
+                    pen=pg.mkPen(color, width=2),
+                    name=f"S{index + 1} (τ{index + 1} = {_number(tau)} ps)",
+                    connect="finite",
+                )
+            self.dads_plot.setTitle(ui_text(self._lang, "global_mode_conc"), color=self._theme["text"])
+            self.dads_plot.getViewBox().autoRange()
+            return
+
+        wavelength = np.asarray(self._record["input"]["wavelengths"], dtype=float)
+        order = np.argsort(wavelength, kind="stable")
+        if mode == "eads":
+            spectra = self._seq_view["eads"]
+            bg_spec = self._seq_view.get("constant_offset")
+            prefix = "EADS"
+            title = ui_text(self._lang, "global_mode_eads")
+            bg_label = ui_text(self._lang, "fit_fig_background")
+        else:
+            spectra = result["dads"]
+            bg_spec = result.get("background_spectrum")
+            prefix = "DADS"
+            title = "DADS"
+            bg_label = ui_text(self._lang, "fit_fig_background")
+
+        for index, (spectrum, tau) in enumerate(zip(spectra, lifetimes), 1):
+            color = self._theme["palette"][(index - 1) % len(self._theme["palette"])]
+            self.dads_plot.plot(
+                wavelength[order], np.asarray(spectrum, dtype=float)[order],
+                pen=pg.mkPen(color, width=2), symbol="o", symbolSize=3,
+                symbolBrush=color, symbolPen=None,
+                name=f"{prefix}{index} (τ{index} = {_number(tau)} ps)" if mode == "eads"
+                else f"τ{index} = {_number(tau)} ps",
+                connect="finite",
+            )
+        if bg_spec is not None:
+            self.dads_plot.plot(
+                wavelength[order], np.asarray(bg_spec, dtype=float)[order],
+                pen=pg.mkPen(self._theme["axis"], width=1.5, style=QtCore.Qt.PenStyle.DashLine),
+                name=bg_label,
+                connect="finite",
+            )
+        self.dads_plot.setTitle(title, color=self._theme["text"])
         self.dads_plot.getViewBox().autoRange()
 
     def _pick_wavelength(self, wl_index, time_index):
@@ -687,6 +960,8 @@ class GlobalKineticsFitDialog(QtWidgets.QDialog):
             if not result["converged"]:
                 lines.append(self._t("Optimizer did not converge.", "优化未收敛。"))
             lines.extend(self._diagnostic(warning) for warning in result.get("warnings", ()))
+            if self._seq_view is not None and not self._seq_view.get("available"):
+                lines.append(self._diagnostic(self._seq_view.get("reason") or ""))
             if result.get("uncertainty_method"):
                 lines.append(self._diagnostic(result["uncertainty_method"]))
             batch = record.get("comparison_id")
@@ -696,6 +971,26 @@ class GlobalKineticsFitDialog(QtWidgets.QDialog):
                 score = peer["result"]
                 lines.append(self._t("%d exp · AIC %s · BIC %s", "%d 指数 · AIC %s · BIC %s") %
                              (peer["settings"]["components"], _number(score.get("aic")), _number(score.get("bic"))))
+        elif self._svd_preview is not None and self.svd_preview_toggle.isChecked():
+            svd = self._svd_preview
+            n_wl, n_t = svd["matrix_shape"]
+            num_rank = svd.get("numerical_rank", svd["total_rank"])
+            lines.append(self._t(
+                "SVD preview · %d × %d matrix (num. rank %d · %d modes)",
+                "SVD 判阶预览 · %d × %d 矩阵（数值秩 %d · %d 个奇异值）")
+                % (n_wl, n_t, num_rank, svd["total_rank"]))
+            if svd["had_missing"]:
+                lines.append(self._t(
+                    "Imputed %d masked/missing cell(s) along time for SVD rank preview.",
+                    "已对 %d 个缺失/排除点沿时间线性插值以进行 SVD 判阶预览。") % svd["imputed_points"])
+            for k, (sv, evr, cum) in enumerate(zip(
+                svd["singular_values"],
+                svd["explained_variance_ratio"],
+                svd["cumulative_variance_ratio"],
+            ), 1):
+                lines.append(
+                    f"σ{k} = {_number(sv)}  ({evr * 100.0:.2f}%, Σ = {cum * 100.0:.2f}%)"
+                )
         lines.extend(self._t("%d exp · %s", "%d 指数 · %s") % (count, self._diagnostic(message))
                      if count else self._diagnostic(message) for count, message in self._errors)
         self.diagnostics.setPlainText("\n".join(lines))
@@ -749,15 +1044,15 @@ class GlobalKineticsFitDialog(QtWidgets.QDialog):
         self.run_button.setText(self._t("Fit", "拟合"))
         self.compare_button.setText(self._t("Compare 1–3", "比较 1–3 指数"))
         self.stop_button.setText(self._t("Stop", "停止"))
-        self.export_button.setText(self._t("Export DADS…", "导出 DADS…"))
+        self.export_button.setText(ui_text(self._lang, "global_export_spectra"))
+        self.svd_preview_toggle.setText(ui_text(self._lang, "global_svd_preview"))
+        self.mode_dads_btn.setText(ui_text(self._lang, "global_mode_dads"))
+        self.mode_eads_btn.setText(ui_text(self._lang, "global_mode_eads"))
+        self.mode_conc_btn.setText(ui_text(self._lang, "global_mode_conc"))
         self.copy_plot_button.setText(ui_text(self._lang, "copy_plot"))
         self.save_figure_button.setText(ui_text(self._lang, "save_figure"))
         self.origin_button.setText(ui_text(self._lang, "send_to_origin"))
         self.close_button.setText(self._t("Close", "关闭"))
-        axes = ((self.dads_plot, "bottom", self._t("Wavelength (nm)", "波长 (nm)")),
-                (self.residual_plot, "bottom", self._t("Time (ps)", "时间 (ps)")))
-        for graph, side, label in axes:
-            set_axis_label(graph.getPlotItem(), side, label, self._theme)
         saved_row = self._selected_wl_row
         self.set_records(self._records)
         if saved_row is not None and self._result_data is not None and self._heat_order.size:
@@ -794,6 +1089,7 @@ class GlobalKineticsFitDialog(QtWidgets.QDialog):
                 plot_theme=style,
                 theme=theme,
                 lang=self._lang,
+                spectrum_mode=self._spectrum_mode,
             )
             _copy_fit_figure(self, fig, self._lang)
         except Exception as exc:  # noqa: BLE001
@@ -810,6 +1106,7 @@ class GlobalKineticsFitDialog(QtWidgets.QDialog):
                 plot_theme=style,
                 theme=theme,
                 lang=self._lang,
+                spectrum_mode=self._spectrum_mode,
             )
             _save_fit_figure(self, fig, "global-kinetics-fit.png", self._lang)
         except Exception as exc:  # noqa: BLE001
@@ -819,7 +1116,8 @@ class GlobalKineticsFitDialog(QtWidgets.QDialog):
         if self._record is None:
             return
         payload = origin_export.build_global_kinetics_fit_payload(
-            self._record, wavelength_index=self._selected_wl_row)
+            self._record, wavelength_index=self._selected_wl_row,
+            spectrum_mode=self._spectrum_mode)
         _send_fit_origin_payload(
             self, "global_kinetics_fit", payload,
             ui_text(self._lang, "global_kinetics_fit"), self._lang)
@@ -834,10 +1132,10 @@ class GlobalKineticsFitDialog(QtWidgets.QDialog):
         if self._record is None:
             return
         start_dir = prefs_mod.get_pref_dir("last_export_dir")
-        initial = (os.path.join(start_dir, "global-fit-dads.csv")
-                   if start_dir else "global-fit-dads.csv")
+        initial = (os.path.join(start_dir, "global-fit-spectra.csv")
+                   if start_dir else "global-fit-spectra.csv")
         path, _ = QtWidgets.QFileDialog.getSaveFileName(
-            self, self._t("Export DADS", "导出 DADS"), initial, "CSV (*.csv)")
+            self, self._t("Export DADS / EADS", "导出 DADS / EADS"), initial, "CSV (*.csv)")
         if not path:
             return
         if not path.lower().endswith(".csv"):
@@ -851,6 +1149,17 @@ class GlobalKineticsFitDialog(QtWidgets.QDialog):
         if result.get("background_spectrum") is not None:
             headers.append(f"Background ({unit})")
             spectra.append(result["background_spectrum"])
+        seq = self._seq_view
+        if seq is None:
+            from ...core.global_kinetics import compute_sequential_view
+
+            seq = compute_sequential_view(
+                self._record["input"]["times"], result, self._record["settings"]
+            )
+        if seq.get("available") and seq.get("eads") is not None:
+            for index, (ead, tau) in enumerate(zip(seq["eads"], lifetimes), 1):
+                headers.append(f"EADS{index} (tau={tau:.15g} ps, {unit})")
+                spectra.append(ead)
         try:
             with open(path, "w", encoding="utf-8-sig", newline="") as handle:
                 writer = csv.writer(handle)
@@ -858,6 +1167,6 @@ class GlobalKineticsFitDialog(QtWidgets.QDialog):
                 for row in zip(self._record["input"]["wavelengths"], *spectra):
                     writer.writerow([value if value is not None and np.isfinite(value) else "" for value in row])
         except OSError as exc:
-            self.status.setText(self._t("Could not export DADS. %s", "无法导出 DADS。%s") % exc)
+            self.status.setText(self._t("Could not export spectra. %s", "无法导出光谱。%s") % exc)
         else:
-            self.status.setText(self._t("DADS exported.", "已导出 DADS。"))
+            self.status.setText(self._t("Spectra exported.", "光谱已导出。"))
