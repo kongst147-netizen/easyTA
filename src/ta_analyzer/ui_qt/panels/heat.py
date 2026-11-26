@@ -282,6 +282,9 @@ class HeatPanel(QtWidgets.QFrame):
             tooltip = ui_text(lang, "heat_%s_tooltip" % mode)
             button.setToolTip(tooltip)
             button.setAccessibleName(tooltip)
+        with QtCore.QSignalBlocker(self.scale_combo):
+            for idx, key in enumerate(("scale_lin", "scale_log")):
+                self.scale_combo.setItemText(idx, ui_text(lang, key))
         scale_label = ui_text(lang, "heat_scale_tooltip")
         self.scale_combo.setToolTip(scale_label)
         self.scale_combo.setAccessibleName(scale_label)

@@ -391,10 +391,256 @@ def detach(write_log=None):
         return False
 
 
+def _safe_float_list(arr):
+    values = np.asarray(arr, dtype=float).ravel()
+    return [float(v) for v in values]
+
+
+def _format_tau(val):
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return "--"
+    return f"{num:.4g}" if np.isfinite(num) else "--"
+
+
+def build_kinetics_fit_payload(record):
+    """Build zero-COM multi-column Origin payload dict for single-curve fit."""
+    if not isinstance(record, dict):
+        return None
+    source = record.get("source") or {}
+    inp = record.get("input") or {}
+    res = record.get("result") or {}
+    unit = str(source.get("signal_unit") or "mOD")
+    curve_label = str(source.get("label") or "Kinetics")
+
+    times = np.asarray(inp.get("times", []), dtype=float).ravel()
+    obs = np.asarray(inp.get("values", []), dtype=float).ravel()
+    fit = np.asarray(res.get("predicted", []), dtype=float).ravel()
+    resid = np.asarray(res.get("residuals", []), dtype=float).ravel()
+    if times.size == 0 or obs.size != times.size:
+        return None
+
+    order = np.argsort(times, kind="stable")
+    columns = [_safe_float_list(times[order]), _safe_float_list(obs[order])]
+    labels = ["Time", "Observed"]
+    units = ["ps", unit]
+    axes = ["X", "Y"]
+
+    if fit.size == times.size:
+        columns.append(_safe_float_list(fit[order]))
+        labels.append("Fit")
+        units.append(unit)
+        axes.append("Y")
+
+    taus = [p.get("value") for p in (res.get("parameters") or ())
+            if str(p.get("name", "")).startswith("tau")]
+    raw_comps = res.get("components")
+    for idx, comp in enumerate(() if raw_comps is None else raw_comps, 1):
+        arr = np.asarray(comp, dtype=float).ravel()
+        if arr.size != times.size:
+            continue
+        tau_str = _format_tau(taus[idx - 1]) if idx - 1 < len(taus) else "--"
+        columns.append(_safe_float_list(arr[order]))
+        labels.append(f"Component {idx} (tau={tau_str} ps)")
+        units.append(unit)
+        axes.append("Y")
+
+    if resid.size == times.size:
+        columns.append(_safe_float_list(resid[order]))
+        labels.append("Residual")
+        units.append(unit)
+        axes.append("Y")
+
+    return {
+        "title": f"Kinetics Fit ({curve_label})",
+        "sheets": [
+            {
+                "name": f"Kinetics Fit ({curve_label})",
+                "columns": columns,
+                "labels": labels,
+                "units": units,
+                "axes": axes,
+                "plot": {
+                    "kind": "line",
+                    "y_cols": list(range(1, len(columns))),
+                },
+            }
+        ],
+    }
+
+
+def build_global_kinetics_fit_payload(record, wavelength_index=None):
+    """Build zero-COM multi-sheet Origin payload dict for global kinetics fit."""
+    if not isinstance(record, dict):
+        return None
+    source = record.get("source") or {}
+    inp = record.get("input") or {}
+    res = record.get("result") or {}
+    unit = str(source.get("signal_unit") or "mOD")
+    src_label = str(source.get("label") or "Global Fit")
+
+    times = np.asarray(inp.get("times", []), dtype=float).ravel()
+    wavelengths = np.asarray(inp.get("wavelengths", []), dtype=float).ravel()
+    values = np.asarray(inp.get("values", []), dtype=float)
+    predicted = np.asarray(res.get("predicted", []), dtype=float)
+    residuals = np.asarray(res.get("residuals", []), dtype=float)
+    raw_mask = res.get("mask")
+    mask = (np.asarray(raw_mask, dtype=bool)
+            if raw_mask is not None else np.isfinite(values))
+
+    n_wl = wavelengths.size
+    if n_wl == 0 or times.size == 0 or values.shape != (n_wl, times.size):
+        return None
+
+    wl_order = np.argsort(wavelengths, kind="stable")
+    taus = [p.get("value") for p in (res.get("parameters") or ())
+            if str(p.get("name", "")).startswith("tau")]
+
+    dads_cols = [_safe_float_list(wavelengths[wl_order])]
+    dads_labels = ["Wavelength"]
+    dads_units = ["nm"]
+    dads_axes = ["X"]
+    raw_dads = res.get("dads")
+    for idx, dad in enumerate(() if raw_dads is None else raw_dads, 1):
+        dad_arr = np.asarray(dad, dtype=float).ravel()
+        if dad_arr.size != n_wl:
+            continue
+        tau_str = _format_tau(taus[idx - 1]) if idx - 1 < len(taus) else "--"
+        dads_cols.append(_safe_float_list(dad_arr[wl_order]))
+        dads_labels.append(f"DADS tau{idx} ({tau_str} ps)")
+        dads_units.append(unit)
+        dads_axes.append("Y")
+    bg_spec = res.get("background_spectrum")
+    if bg_spec is not None:
+        bg_arr = np.asarray(bg_spec, dtype=float).ravel()
+        if bg_arr.size == n_wl:
+            dads_cols.append(_safe_float_list(bg_arr[wl_order]))
+            dads_labels.append("Background")
+            dads_units.append(unit)
+            dads_axes.append("Y")
+
+    if wavelength_index is not None and 0 <= int(wavelength_index) < n_wl:
+        wl_row = int(wavelength_index)
+    else:
+        fitted_rows = np.flatnonzero(mask.any(axis=1)) if mask.ndim == 2 else np.array([], dtype=int)
+        wl_row = int(fitted_rows[fitted_rows.size // 2]) if fitted_rows.size else n_wl // 2
+
+    t_order = np.argsort(times, kind="stable")
+    trace_cols = [
+        _safe_float_list(times[t_order]),
+        _safe_float_list(values[wl_row][t_order]),
+    ]
+    trace_labels = ["Time", f"Observed ({wavelengths[wl_row]:.1f} nm)"]
+    trace_units = ["ps", unit]
+    trace_axes = ["X", "Y"]
+    if predicted.shape == (n_wl, times.size):
+        trace_cols.append(_safe_float_list(predicted[wl_row][t_order]))
+        trace_labels.append("Fit")
+        trace_units.append(unit)
+        trace_axes.append("Y")
+    if residuals.shape == (n_wl, times.size):
+        trace_cols.append(_safe_float_list(residuals[wl_row][t_order]))
+        trace_labels.append("Residual")
+        trace_units.append(unit)
+        trace_axes.append("Y")
+
+    sheets = [
+        {
+            "name": f"DADS ({src_label})",
+            "columns": dads_cols,
+            "labels": dads_labels,
+            "units": dads_units,
+            "axes": dads_axes,
+            "plot": {"kind": "line", "y_cols": list(range(1, len(dads_cols)))},
+        },
+        {
+            "name": f"Trace {wavelengths[wl_row]:.1f} nm ({src_label})",
+            "columns": trace_cols,
+            "labels": trace_labels,
+            "units": trace_units,
+            "axes": trace_axes,
+            "plot": {"kind": "line", "y_cols": list(range(1, len(trace_cols)))},
+        },
+    ]
+    return {"title": f"Global Kinetics Fit ({src_label})", "sheets": sheets}
+
+
+def _normalize_export_sheets(payload):
+    """Normalize either legacy 5-tuple or dict multi-sheet payload into (title, sheets)."""
+    if payload is None:
+        raise RuntimeError("No visible data curves to export.")
+    if isinstance(payload, dict):
+        title = str(payload.get("title") or "Origin Export")
+        raw_sheets = payload.get("sheets")
+        if raw_sheets is None and "columns" in payload:
+            raw_sheets = [payload]
+        sheets = []
+        for idx, sheet in enumerate(raw_sheets or (), 1):
+            cols = sheet.get("columns") or ()
+            arrays = [np.asarray(col, dtype=float).ravel() for col in cols]
+            if not any(arr.size for arr in arrays):
+                continue
+            sheets.append({
+                "name": str(sheet.get("name") or (title if idx == 1 else f"{title} ({idx})")),
+                "arrays": arrays,
+                "labels": list(sheet.get("labels") or ()),
+                "units": list(sheet.get("units") or ()),
+                "axes": list(sheet.get("axes") or ()),
+                "plot": sheet.get("plot"),
+            })
+        if not sheets:
+            raise RuntimeError("No visible data curves to export.")
+        return title, sheets
+
+    title, columns, labels, units, axes = payload
+    arrays = [np.asarray(col, dtype=float).ravel() for col in columns]
+    if not any(arr.size for arr in arrays):
+        raise RuntimeError("No visible data curves to export.")
+    return str(title), [{
+        "name": str(title),
+        "arrays": arrays,
+        "labels": list(labels),
+        "units": list(units),
+        "axes": list(axes),
+        "plot": None,
+    }]
+
+
+def _plot_worksheet(op, worksheet, plot_spec, write_log=None, warnings_made=None):
+    """Best-effort graph creation for a populated Origin worksheet; never fails export."""
+    if not isinstance(plot_spec, dict):
+        return False
+    new_graph = getattr(op, "new_graph", None)
+    if not callable(new_graph):
+        return False
+    log = write_log or (lambda _text: None)
+    try:
+        template = plot_spec.get("template")
+        graph = new_graph(template=template) if template else new_graph()
+        if graph is None:
+            raise RuntimeError("new_graph returned None")
+        layer = graph[0]
+        y_cols = plot_spec.get("y_cols") or []
+        x_col = int(plot_spec.get("x_col", 0))
+        for y_col in y_cols:
+            layer.add_plot(worksheet, coly=int(y_col), colx=x_col)
+        rescale = getattr(layer, "rescale", None)
+        if callable(rescale):
+            rescale()
+        return True
+    except Exception as exc:  # noqa: BLE001 - 绘图失败只进 warning，不影响建表成功
+        msg = "Origin graph creation skipped (%s)" % exc
+        log("warning: " + msg)
+        if isinstance(warnings_made, list):
+            warnings_made.append(msg)
+        return False
+
+
 def export(payload, plot_key, log_path=None):
     """In-process COM export (called by the helper child).
 
-    payload = (title, columns, labels, units, axes) 或 None。
+    payload = (title, columns, labels, units, axes), dict multi-sheet payload, or None.
     attempts counts worksheet creation attempts. Column retries are logged separately.
     Returns v3.1.2-compatible result dict; never raises (except native crash,
     which is contained by the helper process boundary).
@@ -403,7 +649,7 @@ def export(payload, plot_key, log_path=None):
     started = time.perf_counter()
     result = {"ok": False, "error": None, "type": None, "hresult": None,
               "traceback": None, "title": None, "columns": None,
-              "elapsed_ms": None, "attempts": 0,
+              "sheets": 0, "elapsed_ms": None, "attempts": 0,
               "log": logger.path(), "warnings": []}
     pythoncom = None
     com_initialized = False
@@ -419,18 +665,16 @@ def export(payload, plot_key, log_path=None):
         except Exception as exc:    # noqa: BLE001 - COM 初始化失败进日志
             logger("warning: CoInitialize failed: %s" % exc)
             pythoncom = None
-        if payload is None:
-            raise RuntimeError("No visible data curves to export.")
-        title, columns, labels, units, axes = payload
-        arrays = [np.asarray(col, dtype=float).ravel() for col in columns]
-        if not any(arr.size for arr in arrays):
-            raise RuntimeError("No visible data curves to export.")
+        title, sheets = _normalize_export_sheets(payload)
+        first_sheet = sheets[0]
+        total_columns = sum(len(s["arrays"]) for s in sheets)
         result["title"] = title
-        result["columns"] = len(columns)
+        result["columns"] = total_columns
+        result["sheets"] = len(sheets)
         import originpro as op
         # 仅建表阶段可切换到专用实例。拿到工作表后，写列重试在同一张表完成。
         def create_worksheet():
-            return _new_worksheet(op, title)
+            return _new_worksheet(op, first_sheet["name"])
 
         create_label = "Origin %s" % plot_key
         force_dedicated = (
@@ -496,7 +740,19 @@ def export(payload, plot_key, log_path=None):
                 attempts += retry_attempts
             else:
                 raise
-        _fill_worksheet(worksheet, arrays, labels, units, axes, logger)
+        _fill_worksheet(
+            worksheet, first_sheet["arrays"], first_sheet["labels"],
+            first_sheet["units"], first_sheet["axes"], logger)
+        _plot_worksheet(op, worksheet, first_sheet.get("plot"), logger, warnings_made)
+        for extra_sheet in sheets[1:]:
+            extra_ws, extra_attempts = run_with_retry(
+                lambda name=extra_sheet["name"]: _new_worksheet(op, name),
+                logger, label=create_label, max_attempts=2)
+            attempts += extra_attempts
+            _fill_worksheet(
+                extra_ws, extra_sheet["arrays"], extra_sheet["labels"],
+                extra_sheet["units"], extra_sheet["axes"], logger)
+            _plot_worksheet(op, extra_ws, extra_sheet.get("plot"), logger, warnings_made)
         result.update({"ok": True, "attempts": attempts,
                        "warnings": warnings_made,
                        "dedicated_instance": dedicated_used})

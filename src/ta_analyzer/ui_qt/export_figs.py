@@ -31,6 +31,7 @@ v1 的 Figure 在隐藏 Tk 窗口且未处理 Tk 布局时保持创建参数 5.4
     figs = render_all(state)          # {"heat": ..., "tr": ..., "bl": ...}
 """
 import io
+import types
 from dataclasses import dataclass, field
 
 import matplotlib
@@ -50,6 +51,7 @@ from numpy import ma
 from .i18n import L
 from .normalization import current_spectrum_key, resolve_color_levels
 from .state import CURRENT_CURVE_KEY
+from .strings import ui_text
 from .theme import PALETTES
 
 # --------------------------------------------------------------------------- #
@@ -90,7 +92,8 @@ RETAINED_PALETTE = ("#1F77B4", "#FF7F0E", "#2CA02C", "#D62728", "#9467BD")
 PLOT_KEYS = ("heat", "tr", "bl")
 
 __all__ = ["ExportState", "render_heat", "render_tr", "render_bl",
-           "render_all", "figure_png_bytes"]
+           "render_all", "render_kinetics_fit", "render_global_kinetics_fit",
+           "figure_png_bytes"]
 
 
 # --------------------------------------------------------------------------- #
@@ -147,6 +150,7 @@ class ExportState:
         default_factory=lambda: {"mode": "none", "factors": {}})
     spectrum_norm: dict = field(
         default_factory=lambda: {"mode": "none", "factors": {}})
+    tr_fit_overlays: tuple = ()
 
     @classmethod
     def from_app_state(cls, state, **overrides):
@@ -195,8 +199,21 @@ class ExportState:
             auto_x_bl=getattr(ranges, "auto_x_bl", False),
             lock_all_x_tr=getattr(ranges, "lock_all_x_tr", False),
             lock_all_x_bl=getattr(ranges, "lock_all_x_bl", False),
+            tr_fit_overlays=getattr(state, "tr_fit_overlays", ()) or (),
         )
         values.update(overrides)
+        raw_overlays = values.get("tr_fit_overlays") or ()
+        normalized_overlays = []
+        for entry in raw_overlays:
+            if not entry or len(entry) < 3:
+                continue
+            ov_t, ov_y, ov_label = entry[0], entry[1], entry[2]
+            normalized_overlays.append((
+                np.asarray(ov_t, dtype=float),
+                np.asarray(ov_y, dtype=float),
+                str(ov_label),
+            ))
+        values["tr_fit_overlays"] = tuple(normalized_overlays)
         return cls(**values)
 
 
@@ -846,6 +863,33 @@ def render_tr(state):
     # 同一个 dict key 会互相覆盖、导致图例少一条。
     lines[("__current__", cur_label)] = cur_line
 
+    # 动力学拟合叠加线：不进图例与保留计数，不扩大观测数据边界（与屏幕 ignoreBounds=True 一致）
+    for entry in (getattr(state, "tr_fit_overlays", ()) or ()):
+        if not entry or len(entry) < 3:
+            continue
+        ov_t, ov_y, _ov_label = entry[0], entry[1], entry[2]
+        times_ov = np.asarray(ov_t, dtype=float).ravel()
+        pred_ov = np.asarray(ov_y, dtype=float).ravel()
+        if times_ov.size == 0 or pred_ov.size != times_ov.size:
+            continue
+        order = np.argsort(times_ov, kind="stable")
+        t_s = times_ov[order]
+        y_s = pred_ov[order]
+        m_ov = np.isfinite(t_s) & (t_s > 0) if log else np.isfinite(t_s)
+        if not np.any(m_ov):
+            continue
+        ax.plot(
+            t_s[m_ov],
+            y_s[m_ov],
+            color=theme["marker"],
+            linestyle="--",
+            linewidth=1.8,
+            zorder=4,
+            label="_nolegend_",
+            scalex=False,
+            scaley=False,
+        )
+
     if log:
         ax.set_xscale("log")
     else:
@@ -972,6 +1016,327 @@ def render_bl(state):
         )
         _style_plot_legend(legend, theme, theme["bl"], state.show_current_bl)
         _hide_legend_checkboxes(legend)
+    return fig
+
+
+# --------------------------------------------------------------------------- #
+# 单曲线与全局动力学拟合组合图（Topic 5.1.2：纯 Agg 离屏渲染，复用 4 套样式）
+# --------------------------------------------------------------------------- #
+def _fmt_metric(value, fmt=".4g"):
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return "--"
+    if not np.isfinite(num):
+        return "--"
+    return format(num, fmt)
+
+
+def _style_fit_legend(legend, spec):
+    if legend is None:
+        return
+    frame = legend.get_frame()
+    frame.set_facecolor(spec["legend_bg"])
+    frame.set_edgecolor(spec["legend_edge"])
+    try:
+        frame.set_alpha(0.92)
+    except Exception:  # noqa: BLE001
+        pass
+    for text in legend.get_texts():
+        text.set_color(spec["text"])
+
+
+def _apply_fit_grid(ax, spec):
+    if spec.get("grid"):
+        ax.grid(True, which="major", color=spec["grid_color"],
+                alpha=0.75, lw=0.6)
+    else:
+        ax.grid(False)
+
+
+def render_kinetics_fit(record, *, plot_theme="Original Modern", theme="light",
+                        lang="EN", log_time=False):
+    """Render publication-quality single-curve kinetics fit + residual composite."""
+    if not isinstance(record, dict):
+        raise ValueError("Kinetics fit record dict is required.")
+    lang_code = "ZH" if str(lang or "EN").strip().upper() == "ZH" else "EN"
+    stub = types.SimpleNamespace(
+        plot_theme=plot_theme or "Original Modern",
+        theme=str(theme or "light").lower(),
+    )
+    spec = _plot_theme_spec(stub)
+    fig = Figure(figsize=(6.8, 5.2), dpi=FIG_DPI)
+    FigureCanvasAgg(fig)
+    fig.set_facecolor(spec["figure_bg"])
+    gs = fig.add_gridspec(2, 1, height_ratios=[3, 1], hspace=0.08)
+    ax_top = fig.add_subplot(gs[0])
+    ax_res = fig.add_subplot(gs[1], sharex=ax_top)
+
+    source = record.get("source") or {}
+    inp = record.get("input") or {}
+    res = record.get("result") or {}
+    settings = record.get("settings") or {}
+    unit = str(source.get("signal_unit") or "mOD")
+    curve_label = str(source.get("label") or "")
+
+    times = np.asarray(inp.get("times", []), dtype=float).ravel()
+    values = np.asarray(inp.get("values", []), dtype=float).ravel()
+    predicted = np.asarray(res.get("predicted", []), dtype=float).ravel()
+    residuals = np.asarray(res.get("residuals", []), dtype=float).ravel()
+    raw_mask = res.get("mask")
+    mask = (np.asarray(raw_mask, dtype=bool).ravel()
+            if raw_mask is not None else np.isfinite(values))
+    raw_comps = res.get("components")
+    components = (
+        [np.asarray(c, dtype=float).ravel() for c in raw_comps]
+        if raw_comps is not None else []
+    )
+
+    order = np.argsort(times, kind="stable") if times.size else np.array([], dtype=int)
+    t_s = times[order] if order.size else times
+    v_s = values[order] if values.size == times.size else values
+    p_s = predicted[order] if predicted.size == times.size else predicted
+    r_s = residuals[order] if residuals.size == times.size else residuals
+    m_s = mask[order] if mask.size == times.size else np.ones_like(t_s, dtype=bool)
+
+    valid_x = ((np.isfinite(t_s) & (t_s > 0)) if log_time else np.isfinite(t_s))
+    if np.any(valid_x):
+        if v_s.size == t_s.size:
+            obs_m = valid_x & np.isfinite(v_s)
+            if np.any(obs_m):
+                ax_top.plot(t_s[obs_m], v_s[obs_m], color=spec["axis"],
+                            alpha=0.4, lw=1.0, ls=":",
+                            label=ui_text(lang_code, "fit_fig_observed"))
+            inc_m = valid_x & m_s & np.isfinite(v_s)
+            if np.any(inc_m):
+                ax_top.scatter(t_s[inc_m], v_s[inc_m], s=14,
+                               color=spec["palette"][0], alpha=0.8, zorder=3,
+                               label=ui_text(lang_code, "fit_fig_included"))
+
+        taus = [p.get("value") for p in (res.get("parameters") or ())
+                if str(p.get("name", "")).startswith("tau")]
+        for idx, comp in enumerate(components, 1):
+            if comp.size != times.size:
+                continue
+            comp_s = comp[order]
+            cm = valid_x & np.isfinite(comp_s)
+            if not np.any(cm):
+                continue
+            tau_str = _fmt_metric(taus[idx - 1]) if idx - 1 < len(taus) else "--"
+            ax_top.plot(
+                t_s[cm], comp_s[cm], ls="--", lw=1.25, alpha=0.85,
+                color=spec["palette"][idx % len(spec["palette"])],
+                label=ui_text(lang_code, "fit_fig_component").format(
+                    n=idx, tau=tau_str),
+            )
+
+        if p_s.size == t_s.size:
+            fit_m = valid_x & np.isfinite(p_s)
+            if np.any(fit_m):
+                ax_top.plot(t_s[fit_m], p_s[fit_m], color=spec["marker"],
+                            lw=2.0, zorder=5,
+                            label=ui_text(lang_code, "fit_fig_fit"))
+
+        ax_res.axhline(0.0, color=spec["axis"], lw=0.9, ls="--", alpha=0.8)
+        if r_s.size == t_s.size:
+            res_m = valid_x & m_s & np.isfinite(r_s)
+            if np.any(res_m):
+                ax_res.scatter(t_s[res_m], r_s[res_m], s=12, color=spec["tr"],
+                               alpha=0.85, zorder=3,
+                               label=ui_text(lang_code, "fit_fig_residual"))
+
+    if log_time and np.any(valid_x):
+        ax_top.set_xscale("log")
+        ax_res.set_xscale("log")
+    else:
+        ax_res.xaxis.set_minor_locator(AutoMinorLocator(2))
+        ax_top.yaxis.set_minor_locator(AutoMinorLocator(2))
+        ax_res.yaxis.set_minor_locator(AutoMinorLocator(2))
+
+    taus_text = ", ".join(
+        f"τ{idx}={_fmt_metric(p.get('value'))} ps"
+        for idx, p in enumerate(
+            [row for row in (res.get("parameters") or ())
+             if str(row.get("name", "")).startswith("tau")], 1)
+    )
+    stats_parts = [
+        f"RMSE={_fmt_metric(res.get('rmse'))} {unit}",
+        f"AIC={_fmt_metric(res.get('aic'), '.1f')}",
+        f"BIC={_fmt_metric(res.get('bic'), '.1f')}",
+    ]
+    n_comp = settings.get("components") or len(components) or 1
+    model_tag = f"{n_comp}×exp"
+    if settings.get("irf"):
+        model_tag += " + IRF"
+    if settings.get("background"):
+        model_tag += " + C"
+    title_top = f"{curve_label} · {model_tag}" if curve_label else model_tag
+    subtitle = "  |  ".join(part for part in (taus_text, " · ".join(stats_parts)) if part)
+    ax_top.set_title(f"{title_top}\n{subtitle}", fontsize=9.5,
+                     color=spec["text"], pad=8)
+
+    ax_top.set_ylabel(f"ΔA ({unit})")
+    ax_res.set_ylabel(ui_text(lang_code, "fit_fig_residual"))
+    ax_res.set_xlabel(ui_text(lang_code, "fit_fig_time_ps"))
+    _style_axes(ax_top, spec)
+    _style_axes(ax_res, spec)
+    _apply_fit_grid(ax_top, spec)
+    _apply_fit_grid(ax_res, spec)
+    ax_top.tick_params(labelbottom=False)
+    handles, _labels = ax_top.get_legend_handles_labels()
+    if handles:
+        _style_fit_legend(
+            ax_top.legend(fontsize=8.0, loc="best", frameon=True), spec)
+    fig.subplots_adjust(left=0.12, right=0.96, top=0.88, bottom=0.11)
+    return fig
+
+
+def render_global_kinetics_fit(record, *, wavelength_index=None,
+                               plot_theme="Original Modern", theme="light",
+                               lang="EN"):
+    """Render composite global-fit figure: DADS + representative trace + residuals."""
+    if not isinstance(record, dict):
+        raise ValueError("Global kinetics fit record dict is required.")
+    lang_code = "ZH" if str(lang or "EN").strip().upper() == "ZH" else "EN"
+    stub = types.SimpleNamespace(
+        plot_theme=plot_theme or "Original Modern",
+        theme=str(theme or "light").lower(),
+    )
+    spec = _plot_theme_spec(stub)
+    source = record.get("source") or {}
+    inp = record.get("input") or {}
+    res = record.get("result") or {}
+    settings = record.get("settings") or {}
+    unit = str(source.get("signal_unit") or "mOD")
+    src_label = str(source.get("label") or "")
+
+    times = np.asarray(inp.get("times", []), dtype=float).ravel()
+    wavelengths = np.asarray(inp.get("wavelengths", []), dtype=float).ravel()
+    values = np.asarray(inp.get("values", []), dtype=float)
+    predicted = np.asarray(res.get("predicted", []), dtype=float)
+    residuals = np.asarray(res.get("residuals", []), dtype=float)
+    raw_mask = res.get("mask")
+    mask = (np.asarray(raw_mask, dtype=bool)
+            if raw_mask is not None else np.isfinite(values))
+
+    n_wl = wavelengths.size
+    if n_wl == 0 or times.size == 0:
+        raise ValueError("Global kinetics fit record contains empty axes.")
+
+    if wavelength_index is not None and 0 <= int(wavelength_index) < n_wl:
+        wl_row = int(wavelength_index)
+    else:
+        fitted_rows = np.flatnonzero(mask.any(axis=1)) if mask.ndim == 2 else np.array([], dtype=int)
+        wl_row = int(fitted_rows[fitted_rows.size // 2]) if fitted_rows.size else n_wl // 2
+
+    fig = Figure(figsize=(7.4, 6.8), dpi=FIG_DPI)
+    FigureCanvasAgg(fig)
+    fig.set_facecolor(spec["figure_bg"])
+    outer = fig.add_gridspec(2, 1, height_ratios=[1.05, 1.55], hspace=0.34)
+    ax_dads = fig.add_subplot(outer[0])
+    inner = outer[1].subgridspec(2, 1, height_ratios=[2.4, 1.0], hspace=0.08)
+    ax_trace = fig.add_subplot(inner[0])
+    ax_res = fig.add_subplot(inner[1], sharex=ax_trace)
+
+    # Panel A: DADS spectra
+    wl_order = np.argsort(wavelengths, kind="stable")
+    wl_s = wavelengths[wl_order]
+    valid_wl = np.isfinite(wl_s)
+    taus = [p.get("value") for p in (res.get("parameters") or ())
+            if str(p.get("name", "")).startswith("tau")]
+    ax_dads.axhline(0.0, color=spec["axis"], lw=0.8, ls=":", alpha=0.7)
+    raw_dads = res.get("dads")
+    dads_list = (
+        [np.asarray(dad, dtype=float).ravel() for dad in raw_dads]
+        if raw_dads is not None else []
+    )
+    for idx, dad_arr in enumerate(dads_list, 1):
+        if dad_arr.size != n_wl:
+            continue
+        dad_s = dad_arr[wl_order]
+        if not np.any(valid_wl & np.isfinite(dad_s)):
+            continue
+        tau_str = _fmt_metric(taus[idx - 1]) if idx - 1 < len(taus) else "--"
+        color = spec["palette"][(idx - 1) % len(spec["palette"])]
+        ax_dads.plot(wl_s[valid_wl], dad_s[valid_wl], color=color, lw=1.8,
+                     marker="o", markersize=3.0,
+                     label=f"DADS τ{idx} = {tau_str} ps")
+    bg_spec = res.get("background_spectrum")
+    if bg_spec is not None:
+        bg_arr = np.asarray(bg_spec, dtype=float).ravel()
+        if bg_arr.size == n_wl:
+            bg_s = bg_arr[wl_order]
+            if np.any(valid_wl & np.isfinite(bg_s)):
+                ax_dads.plot(wl_s[valid_wl], bg_s[valid_wl], color=spec["axis"],
+                             lw=1.3, ls="--",
+                             label=ui_text(lang_code, "fit_fig_background"))
+    ax_dads.set_title("DADS", fontsize=10.0, color=spec["text"], pad=5)
+    ax_dads.set_xlabel(ui_text(lang_code, "fit_fig_wavelength_nm"))
+    ax_dads.set_ylabel(f"DADS ({unit})")
+
+    # Panel B & C: representative wavelength trace + shared-X residuals
+    t_order = np.argsort(times, kind="stable")
+    t_s = times[t_order]
+    row_obs = np.asarray(values[wl_row], dtype=float)[t_order]
+    row_pred = np.asarray(predicted[wl_row], dtype=float)[t_order]
+    row_res = np.asarray(residuals[wl_row], dtype=float)[t_order]
+    row_mask = np.asarray(mask[wl_row], dtype=bool)[t_order]
+
+    valid_obs = np.isfinite(t_s) & np.isfinite(row_obs)
+    if np.any(valid_obs):
+        ax_trace.plot(t_s[valid_obs], row_obs[valid_obs], color=spec["axis"],
+                      alpha=0.4, lw=1.0, ls=":",
+                      label=ui_text(lang_code, "fit_fig_observed"))
+    valid_inc = valid_obs & row_mask
+    if np.any(valid_inc):
+        ax_trace.scatter(t_s[valid_inc], row_obs[valid_inc], s=14,
+                         color=spec["palette"][0], alpha=0.8, zorder=3,
+                         label=ui_text(lang_code, "fit_fig_included"))
+    valid_pred = np.isfinite(t_s) & np.isfinite(row_pred)
+    if np.any(valid_pred):
+        ax_trace.plot(t_s[valid_pred], row_pred[valid_pred],
+                      color=spec["marker"], lw=2.0, zorder=5,
+                      label=ui_text(lang_code, "fit_fig_fit"))
+
+    ax_res.axhline(0.0, color=spec["axis"], lw=0.9, ls="--", alpha=0.8)
+    valid_res = np.isfinite(t_s) & row_mask & np.isfinite(row_res)
+    if np.any(valid_res):
+        ax_res.scatter(t_s[valid_res], row_res[valid_res], s=12,
+                         color=spec["tr"], alpha=0.85, zorder=3)
+
+    ax_trace.set_title(
+        ui_text(lang_code, "fit_fig_rep_trace").format(wl=f"{wavelengths[wl_row]:.1f}"),
+        fontsize=9.5, color=spec["text"], pad=5)
+    ax_trace.set_ylabel(f"ΔA ({unit})")
+    ax_res.set_ylabel(ui_text(lang_code, "fit_fig_residual"))
+    ax_res.set_xlabel(ui_text(lang_code, "fit_fig_time_ps"))
+
+    for axis in (ax_dads, ax_trace, ax_res):
+        _style_axes(axis, spec)
+        _apply_fit_grid(axis, spec)
+        axis.yaxis.set_minor_locator(AutoMinorLocator(2))
+    ax_dads.xaxis.set_minor_locator(AutoMinorLocator(2))
+    ax_res.xaxis.set_minor_locator(AutoMinorLocator(2))
+    ax_trace.tick_params(labelbottom=False)
+
+    for axis in (ax_dads, ax_trace):
+        handles, _ = axis.get_legend_handles_labels()
+        if handles:
+            _style_fit_legend(axis.legend(fontsize=8.0, loc="best", frameon=True), spec)
+
+    n_comp = settings.get("components") or len(dads_list) or 1
+    taus_summary = ", ".join(
+        f"τ{idx}={_fmt_metric(tau)} ps" for idx, tau in enumerate(taus, 1)
+    )
+    stats_line = (
+        f"RMSE={_fmt_metric(res.get('rmse'))} {unit} · "
+        f"AIC={_fmt_metric(res.get('aic'), '.1f')} · "
+        f"BIC={_fmt_metric(res.get('bic'), '.1f')}"
+    )
+    header = f"{src_label} · Global {n_comp}×exp" if src_label else f"Global {n_comp}×exp"
+    sub = "  |  ".join(part for part in (taus_summary, stats_line) if part)
+    fig.suptitle(f"{header}\n{sub}", fontsize=10.0, color=spec["text"], y=0.98)
+    fig.subplots_adjust(left=0.11, right=0.96, top=0.88, bottom=0.08)
     return fig
 
 

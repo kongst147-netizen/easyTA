@@ -17,6 +17,7 @@ from PySide6 import QtCore, QtGui, QtWidgets
 from ..i18n import t
 from ..plotting import (WavelengthAxisItem, apply_wl_axis_mode,
                         set_axis_label, signal_label, wl_axis_label)
+from ..strings import ui_text
 from .profile import ProfilePanel, PickPlotWidget  # noqa: F401
 
 
@@ -74,9 +75,8 @@ class SpectrumPanel(ProfilePanel):
     def set_sync_scale_enabled(self, enabled):
         self.sync_scale_button.setEnabled(enabled)
         self.sync_scale_button.setToolTip(
-            "" if enabled else
-            "Normalized spectrum values (a.u.) are incompatible with the "
-            "heatmap's signal units. Clear spectrum normalization to sync.")
+            ui_text(self._lang, "spectrum_sync_tip") if enabled
+            else ui_text(self._lang, "spectrum_sync_incompat"))
 
     def _emit_entry(self):
         text = self.sel_entry.text().strip()
@@ -139,5 +139,17 @@ class SpectrumPanel(ProfilePanel):
 
     def retranslate(self, lang):
         super().retranslate(lang)
-        self.plot_item.setLabel("bottom", wl_axis_label("nm"))
-        self.plot_item.setLabel("left", signal_label(1000.0))
+        self.sync_scale_button.setText(ui_text(lang, "spectrum_sync_btn"))
+        self.sync_scale_button.setToolTip(
+            ui_text(lang, "spectrum_sync_tip")
+            if self.sync_scale_button.isEnabled()
+            else ui_text(lang, "spectrum_sync_incompat"))
+        self.sel_entry.setToolTip(ui_text(lang, "profile_sel_tip_bl"))
+        self.show_check.setText(ui_text(lang, "profile_show_cur_bl"))
+        self.show_check.setToolTip(ui_text(lang, "profile_show_cur_tip"))
+        wl_mode = (self._state.view.wl_mode
+                   if getattr(self, "_state", None) is not None else "nm")
+        unit_scale = (self._state.view.unit_scale
+                      if getattr(self, "_state", None) is not None else 1000.0)
+        self.plot_item.setLabel("bottom", wl_axis_label(wl_mode))
+        self.plot_item.setLabel("left", signal_label(unit_scale))

@@ -645,6 +645,11 @@ class LegendWidget(QtWidgets.QFrame):
     # ------------------------------------------------------------------ #
     # 主题 / 内容
     # ------------------------------------------------------------------ #
+    def set_language(self, lang):
+        from ..strings import ui_text
+        if getattr(self, "_close", None) is not None:
+            self._close.setToolTip(ui_text(lang, "legend_close_tooltip"))
+
     def set_spec(self, spec):
         self._spec = spec
         self._colors = _colors_from_spec(spec)

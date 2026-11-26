@@ -462,12 +462,23 @@ def set_project_settings(app, settings):
         app.set_theme(theme, persist=False)
     lang = settings.get("lang")
     if lang in ("EN", "ZH"):
-        app.set_language(lang)
+        setter = getattr(app, "set_language", None)
+        if callable(setter):
+            try:
+                setter(lang, persist=False)
+            except TypeError:
+                setter(lang)
     app.view.show_current_tr = bool(
         settings.get("show_current_kinetics", True))
     app.view.show_current_bl = bool(
         settings.get("show_current_spectrum", True))
     app.controls_panel.set_cmap(app.view.cmap_name)
+    sync_unit = getattr(app, "_sync_unit_actions", None)
+    if callable(sync_unit):
+        sync_unit()
+    sync_wl = getattr(app, "_sync_wl_actions", None)
+    if callable(sync_wl):
+        sync_wl()
     app._sync_toolbars()
     app._update_status()
 

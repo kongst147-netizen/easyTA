@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """Compare two datasets with linked heat maps and profile slices."""
+import time
 from dataclasses import replace
 
 import numpy as np
@@ -9,14 +10,19 @@ from PySide6 import QtCore, QtWidgets
 from ...core.data import Dataset
 from ...core.ops.difference import prepare_pair, result_from_pair
 from ...core.pipeline import dataset_from_op_result
+from .. import icons
 from ..panels.heat import HeatPanel
-from ..panels.profile import PickPlotWidget
+from ..panels.kinetics import KineticsPanel
+from ..panels.profile import PickPlotWidget, box_selection_item, range_tool_button
 from ..plotting import (DEFAULT_CROSSHAIR_T, DEFAULT_CROSSHAIR_WL,
-                        WavelengthAxisItem, apply_plot_style,
-                        apply_wl_axis_mode, set_axis_label, signal_label,
-                        wl_axis_label)
+                        WavelengthAxisItem, apply_plot_style, apply_time_axis,
+                        apply_wl_axis_mode, axis_band_at, full_range,
+                        plot_to_data_y, set_axis_label, signal_label,
+                        transform_time_axes, wheel_zoom_axes, wl_axis_label,
+                        zoom_interval)
 from ..scaled_difference import robust_limits
 from ..state import AppState, RangeState
+from ..strings import ui_text
 from . import DialogBase, show_error, strings
 
 TITLE = "Scaled Difference"
@@ -29,21 +35,24 @@ class DifferenceSelectDialog(DialogBase):
 
     def __init__(self, parent, app, datasets):
         table = strings(app)
+        lang = getattr(app, "lang", "EN")
         super().__init__(
-            parent, "Select Datasets for Difference",
-            "Choose two opened datasets: the difference is A − B.",
+            parent, ui_text(lang, "diff_select_title"),
+            ui_text(lang, "diff_select_sub"),
             resizable=False, minsize=(620, 300))
         self.setObjectName(self.OBJECT_NAME)
+        self._lang = lang
         self._datasets = list(datasets)
         self._table = table
         self.setMinimumWidth(680)
-        self.combo_a = self._combo_row("Data A:", "difference_select_combo_a",
-                                       0)
-        self.combo_b = self._combo_row("Data B:", "difference_select_combo_b",
+        self.combo_a = self._combo_row(ui_text(lang, "diff_data_a"),
+                                       "difference_select_combo_a", 0)
+        self.combo_b = self._combo_row(ui_text(lang, "diff_data_b"),
+                                       "difference_select_combo_b",
                                        1 if len(self._datasets) > 1 else 0)
         self.add_footer_buttons([
             (table["cancel"], self.reject, False),
-            ("Continue", self._accept, True),
+            (ui_text(lang, "diff_continue"), self._accept, True),
         ])
 
     def _combo_row(self, label, object_name, default_index):
@@ -75,8 +84,8 @@ class DifferenceSelectDialog(DialogBase):
 
     def _accept(self):
         if self.selected_datasets() is None:
-            show_error(self, "Scaled Difference",
-                       "Choose two different datasets (A and B).")
+            show_error(self, ui_text(self._lang, "diff_title"),
+                       ui_text(self._lang, "diff_need_two"))
             return None
         self.accept()
         return True
@@ -96,21 +105,32 @@ class ScaledDifferenceDialog(DialogBase):
 
     def __init__(self, parent, app, pair, dataset_a, dataset_b):
         table = strings(app)
-        subtitle = (
-            "B is aligned to A's wavelength and time grid. Drag either line "
-            "or the intersection on any heat map, or pick a coordinate on "
-            "either curve plot.")
-        super().__init__(parent, TITLE, subtitle, resizable=True,
-                         minsize=(980, 680))
+        lang = getattr(app, "lang", "EN")
+        subtitle = ui_text(lang, "diff_sub")
+        super().__init__(parent, ui_text(lang, "diff_title"), subtitle,
+                         resizable=True, minsize=(980, 680))
         self.setObjectName(self.OBJECT_NAME)
         self.resize(1280, 760)
         self.app = app
+        self._lang = lang
         self._inputs = (dataset_a, dataset_b)
         self._pair = pair
         self._times = pair["times"]
         self._wavelengths = pair["wavelengths"]
         self._result = None
         self._applied_scales = None
+        self._kinetics_scale = (
+            "log" if getattr(app.view, "tr_scale", "linear") == "log"
+            else "linear")
+        self._kinetics_xlim = None
+        self._kinetics_ylim = None
+        self._kinetics_box_armed = False
+        self._kinetics_box_cancelled = False
+        self._kinetics_box_start = None
+        self._kinetics_box_start_scene = None
+        self._kinetics_box_rect = None
+        self._pre_press_selection = None
+        self._kinetics_curve_colors = tuple(app._plot_spec()["palette"][:3])
         self._state = AppState(lang=app.lang, view=replace(
             app.view, heatmap_mode="common", heatmap_time_scale="linear",
             show_crosshair=True))
@@ -145,33 +165,42 @@ class ScaledDifferenceDialog(DialogBase):
         self.scale_a_edit = self._scale_edit("A")
         self.scale_b_edit = self._scale_edit("B")
         card_a, _ = self._panel(self.preview_a, "A · %s" % dataset_a.name,
-                               "Scale A:", self.scale_a_edit)
-        aligned = "B (aligned to A)" if pair["resampled"] else "B"
+                               ui_text(lang, "diff_scale_a"), self.scale_a_edit)
+        aligned = (ui_text(lang, "diff_aligned_b") if pair["resampled"]
+                   else ui_text(lang, "diff_label_b"))
         card_b, _ = self._panel(self.preview_b, "%s · %s" % (aligned, dataset_b.name),
-                               "Scale B:", self.scale_b_edit)
-        card_diff, self.difference_title = self._panel(self.preview_diff, "Difference")
+                               ui_text(lang, "diff_scale_b"), self.scale_b_edit)
+        card_diff, self.difference_title = self._panel(
+            self.preview_diff, ui_text(lang, "diff_card_diff"))
         for key, card in zip(("a", "b", "diff"), (card_a, card_b, card_diff)):
             card.setObjectName("difference_preview_%s" % key)
         grid.addWidget(card_a, 0, 0)
         grid.addWidget(card_b, 0, 1)
         grid.addWidget(card_diff, 1, 0, 1, 2)
 
-        self.spectrum_plot, self.spectrum_curves, self._spectrum_marker = (
+        (self.spectrum_plot, self.spectrum_curves,
+         self._spectrum_marker, self._spectrum_legend) = (
             self._profile_plot("spectrum", self._wavelengths, wavelength=True))
-        self.kinetics_plot, self.kinetics_curves, self._kinetics_marker = (
+        (self.kinetics_plot, self.kinetics_curves,
+         self._kinetics_marker, self._kinetics_legend) = (
             self._profile_plot("kinetics", self._times))
-        spectrum_card, self._spectrum_title = self._panel(self.spectrum_plot, "Spectrum")
-        kinetics_card, self._kinetics_title = self._panel(self.kinetics_plot, "Kinetics")
+        spectrum_card, self._spectrum_title = self._panel(
+            self.spectrum_plot, ui_text(lang, "diff_card_spec"))
+        kinetics_toolbar = self._build_kinetics_toolbar()
+        kinetics_card, self._kinetics_title = self._panel(
+            self.kinetics_plot, ui_text(lang, "diff_card_kin"),
+            header_widget=kinetics_toolbar)
         grid.addWidget(spectrum_card, 0, 2)
         grid.addWidget(kinetics_card, 1, 2)
 
+        add_btn_label = ui_text(lang, "diff_add_btn")
         self.add_footer_buttons([
             (table["close"], self.cancel, False),
-            ("Add Difference to Project", self.add_to_project, False),
-            ("Update Difference", self.update_difference, True),
+            (add_btn_label, self.add_to_project, False),
+            (ui_text(lang, "diff_update_btn"), self.update_difference, True),
         ])
-        self.footer_buttons["Add Difference to Project"].setToolTip(
-            "Add the last calculated difference as a dataset.")
+        self.footer_buttons[add_btn_label].setToolTip(
+            ui_text(lang, "diff_add_tip"))
 
         for panel, key, source in zip(self._maps, ("data_a", "data_b"), self._inputs):
             dataset = Dataset.derived(self._times, self._wavelengths, pair[key], source.name)
@@ -182,11 +211,11 @@ class ScaledDifferenceDialog(DialogBase):
         edit = QtWidgets.QLineEdit("1", self)
         edit.setObjectName("difference_scale_%s" % name.lower())
         edit.setFixedWidth(90)
-        edit.setToolTip("Scale factor applied to dataset %s (default 1)" % name)
+        edit.setToolTip(ui_text(self._lang, "diff_scale_tip").format(name=name))
         return edit
 
     @staticmethod
-    def _panel(plot, heading, scale_label=None, edit=None):
+    def _panel(plot, heading, scale_label=None, edit=None, header_widget=None):
         panel = QtWidgets.QWidget(plot.parent())
         layout = QtWidgets.QVBoxLayout(panel)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -198,7 +227,15 @@ class ScaledDifferenceDialog(DialogBase):
         font = title.font()
         font.setBold(True)
         title.setFont(font)
-        layout.addWidget(title)
+        if header_widget is not None:
+            header = QtWidgets.QHBoxLayout()
+            header.setContentsMargins(0, 0, 0, 0)
+            header.setSpacing(6)
+            header.addWidget(title, 1)
+            header.addWidget(header_widget, 0, QtCore.Qt.AlignVCenter)
+            layout.addLayout(header)
+        else:
+            layout.addWidget(title)
         layout.addWidget(plot, 1)
         if edit is not None:
             row = QtWidgets.QHBoxLayout()
@@ -208,6 +245,69 @@ class ScaledDifferenceDialog(DialogBase):
             row.addStretch(1)
             layout.addLayout(row)
         return panel, title
+
+    def _build_kinetics_toolbar(self):
+        bar = QtWidgets.QWidget(self.body)
+        bar.setObjectName("difference_kinetics_toolbar")
+        row = QtWidgets.QHBoxLayout(bar)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(6)
+
+        group = QtWidgets.QFrame(bar)
+        group.setObjectName("range_group")
+        group.setFrameShape(QtWidgets.QFrame.NoFrame)
+        group_layout = QtWidgets.QHBoxLayout(group)
+        group_layout.setContentsMargins(4, 2, 4, 2)
+        group_layout.setSpacing(1)
+        group_layout.setAlignment(QtCore.Qt.AlignVCenter)
+
+        normal = self._colors.get("muted") or self._colors.get("text") or "#64748B"
+        active = self._colors.get("accent") or self._colors.get("tr") or "#2563EB"
+
+        self.kinetics_auto_y_btn = range_tool_button(
+            group, "difference_kinetics_auto_y_btn", QtCore.Qt.PointingHandCursor)
+        self.kinetics_auto_y_btn.setIcon(icons.axis_range_icon("y_all", normal, active))
+        self.kinetics_auto_y_btn.setToolTip(ui_text(self._lang, "diff_auto_y_tip"))
+        self.kinetics_auto_y_btn.clicked.connect(self._reset_kinetics_y)
+        group_layout.addWidget(self.kinetics_auto_y_btn, 0, QtCore.Qt.AlignVCenter)
+
+        self.kinetics_auto_x_btn = range_tool_button(
+            group, "difference_kinetics_auto_x_btn", QtCore.Qt.PointingHandCursor)
+        self.kinetics_auto_x_btn.setIcon(icons.axis_range_icon("x_all", normal, active))
+        self.kinetics_auto_x_btn.setToolTip(ui_text(self._lang, "diff_auto_x_tip"))
+        self.kinetics_auto_x_btn.clicked.connect(self._reset_kinetics_x)
+        group_layout.addWidget(self.kinetics_auto_x_btn, 0, QtCore.Qt.AlignVCenter)
+
+        divider = QtWidgets.QFrame(group)
+        divider.setObjectName("range_divider")
+        divider.setFrameShape(QtWidgets.QFrame.NoFrame)
+        divider.setFixedSize(1, 18)
+        group_layout.addWidget(divider, 0, QtCore.Qt.AlignVCenter)
+
+        self.kinetics_box_btn = range_tool_button(
+            group, "difference_kinetics_box_btn", QtCore.Qt.CrossCursor)
+        self.kinetics_box_btn.setIcon(icons.axis_range_icon("box", normal, active))
+        self.kinetics_box_btn.setToolTip(ui_text(self._lang, "diff_box_tip"))
+        self.kinetics_box_btn.clicked.connect(
+            lambda _checked=False: self.set_kinetics_box_zoom(not self._kinetics_box_armed))
+        group_layout.addWidget(self.kinetics_box_btn, 0, QtCore.Qt.AlignVCenter)
+
+        row.addWidget(group, 0, QtCore.Qt.AlignVCenter)
+
+        self.kinetics_scale_combo = QtWidgets.QComboBox(bar)
+        self.kinetics_scale_combo.setObjectName("difference_kinetics_scale_combo")
+        for key, (_en_lbl, val) in zip(("scale_lin", "scale_log"),
+                                       KineticsPanel.SCALE_OPTIONS):
+            self.kinetics_scale_combo.addItem(ui_text(self._lang, key), val)
+        self.kinetics_scale_combo.setMinimumWidth(60)
+        self.kinetics_scale_combo.setFixedHeight(28)
+        self.kinetics_scale_combo.setCurrentIndex(
+            1 if self._kinetics_scale == "log" else 0)
+        self.kinetics_scale_combo.currentIndexChanged.connect(
+            lambda idx: self.set_kinetics_scale(
+                KineticsPanel.SCALE_OPTIONS[int(idx)][1]))
+        row.addWidget(self.kinetics_scale_combo, 0, QtCore.Qt.AlignVCenter)
+        return bar
 
     def _profile_plot(self, name, axis, wavelength=False):
         plot = PickPlotWidget(
@@ -226,7 +326,8 @@ class ScaledDifferenceDialog(DialogBase):
         else:
             set_axis_label(item, "bottom", "Time (ps)", colors)
         item.setXRange(float(np.min(axis)), float(np.max(axis)), padding=0.025)
-        item.enableAutoRange(axis=pg.ViewBox.YAxis)
+        if wavelength:
+            item.enableAutoRange(axis=pg.ViewBox.YAxis)
 
         legend = item.addLegend(offset=(-8, 8), brush=colors["legend_bg"],
                                 pen=colors["legend_edge"])
@@ -240,24 +341,28 @@ class ScaledDifferenceDialog(DialogBase):
         item.addItem(marker, ignoreBounds=True)
 
         view_box = item.getViewBox()
+        if wavelength:
+            def pick(scene_pos):
+                if not view_box.sceneBoundingRect().contains(scene_pos):
+                    return
+                x = view_box.mapSceneToView(scene_pos).x()
+                if not np.isfinite(x):
+                    return
+                index = int(np.argmin(np.abs(axis - x)))
+                self._select_sample(index, self._state.data.t_idx)
 
-        def pick(scene_pos):
-            if not view_box.sceneBoundingRect().contains(scene_pos):
-                return
-            x = view_box.mapSceneToView(scene_pos).x()
-            if not np.isfinite(x):
-                return
-            index = int(np.argmin(np.abs(axis - x)))
-            selected = self._state.data
-            if wavelength:
-                self._select_sample(index, selected.t_idx)
-            else:
-                self._select_sample(selected.wl_idx, index)
-
-        plot.pressed.connect(pick)
-        plot.dragged.connect(pick)
-        plot.released.connect(pick)
-        return plot, curves, marker
+            plot.pressed.connect(pick)
+            plot.dragged.connect(pick)
+            plot.released.connect(pick)
+        else:
+            plot.pressed.connect(self._on_kinetics_pressed)
+            plot.dragged.connect(self._on_kinetics_dragged)
+            plot.released.connect(self._on_kinetics_released)
+            plot.hovered.connect(self._on_kinetics_hovered)
+            plot.pointer_left.connect(self._on_kinetics_pointer_left)
+            plot.double_clicked.connect(self._on_kinetics_double_click)
+            plot.wheel_zoomed.connect(self._on_kinetics_wheel_zoom)
+        return plot, curves, marker, legend
 
     def _render_heatmap(self, panel, dataset, symmetric=False):
         unit = self._state.view.unit_scale
@@ -274,19 +379,579 @@ class ScaledDifferenceDialog(DialogBase):
             panel.update_crosshair(wl_idx, t_idx)
         self._update_profiles()
 
-    def _update_profiles(self):
-        wl_idx, t_idx = self._state.data.wl_idx, self._state.data.t_idx
-        wavelength, delay = self._wavelengths[wl_idx], self._times[t_idx]
-        self._spectrum_marker.setPos(wavelength)
-        self._kinetics_marker.setPos(delay)
-        self._spectrum_title.setText("Spectrum · %.3f ps" % delay)
-        self._kinetics_title.setText("Kinetics · %.2f nm" % wavelength)
+    def _active_scales(self):
+        scales = self._applied_scales or {}
+        return (float(scales.get("scale_a", 1.0)),
+                float(scales.get("scale_b", 1.0)))
+
+    @staticmethod
+    def _curve_label(prefix, scale):
+        val = float(scale)
+        if val == 0.0:
+            val = 0.0
+        return prefix if val == 1.0 else "%s × %g" % (prefix, val)
+
+    def _update_curve_labels(self, scale_a, scale_b):
+        labels = (
+            self._curve_label("A", scale_a),
+            self._curve_label("B", scale_b),
+            "Difference",
+        )
+        for curves, legend in (
+            (self.spectrum_curves, self._spectrum_legend),
+            (self.kinetics_curves, self._kinetics_legend),
+        ):
+            for curve, label in zip(curves, labels):
+                curve.opts["name"] = label
+                label_item = legend.getLabel(curve)
+                if label_item is not None:
+                    label_item.setText(label)
+            legend.updateSize()
+
+    def _sync_kinetics_toolbar(self):
+        self.kinetics_auto_y_btn.setChecked(self._kinetics_ylim is None)
+        self.kinetics_auto_x_btn.setChecked(self._kinetics_xlim is None)
+        self.kinetics_box_btn.setChecked(bool(self._kinetics_box_armed))
+        idx = 1 if self._kinetics_scale == "log" else 0
+        if self.kinetics_scale_combo.currentIndex() != idx:
+            self.kinetics_scale_combo.blockSignals(True)
+            self.kinetics_scale_combo.setCurrentIndex(idx)
+            self.kinetics_scale_combo.blockSignals(False)
+
+    def _update_spectrum_profile(self):
+        if self._result is None:
+            return
+        t_idx = self._state.data.t_idx
+        delay = self._times[t_idx]
+        self._spectrum_marker.setPos(self._wavelengths[self._state.data.wl_idx])
+        self._spectrum_title.setText(
+            "%s · %.3f ps" % (ui_text(self._lang, "diff_card_spec"), delay))
         unit = self._state.view.unit_scale
-        matrices = (self._pair["data_a"], self._pair["data_b"], self._result["data"])
-        for spectrum, kinetics, data in zip(
-                self.spectrum_curves, self.kinetics_curves, matrices):
-            spectrum.setData(self._wavelengths, data[:, t_idx] * unit)
-            kinetics.setData(self._times, data[wl_idx, :] * unit)
+        scale_a, scale_b = self._active_scales()
+        series = (
+            self._pair["data_a"][:, t_idx] * (scale_a * unit),
+            self._pair["data_b"][:, t_idx] * (scale_b * unit),
+            self._result["data"][:, t_idx] * unit,
+        )
+        for curve, values in zip(self.spectrum_curves, series):
+            curve.setData(self._wavelengths, values)
+        ylo, yhi = full_range(np.concatenate(series))
+        self.spectrum_plot.getPlotItem().setYRange(ylo, yhi, padding=0)
+
+    def _normalize_kinetics_xlim_for_scale(self, times):
+        """Keep manual kinetics X limits valid and consistent with display scale."""
+        if self._kinetics_xlim is None:
+            return
+        try:
+            lo, hi = sorted(float(v) for v in self._kinetics_xlim)
+        except (TypeError, ValueError):
+            self._kinetics_xlim = None
+            return
+        if not (np.isfinite(lo) and np.isfinite(hi)):
+            self._kinetics_xlim = None
+            return
+        if self._kinetics_scale == "log":
+            if hi <= 0.0:
+                self._kinetics_xlim = None
+                return
+            if lo <= 0.0:
+                pos = times[np.isfinite(times) & (times > 0.0)]
+                floor = float(pos.min()) if pos.size > 0 else None
+                lo = floor if (floor is not None and floor < hi) else hi / 10.0
+            if not (np.isfinite(lo) and lo > 0.0 and hi > lo):
+                self._kinetics_xlim = None
+                return
+        elif hi <= lo:
+            pad = max(abs(lo) * 0.05, 0.5)
+            lo, hi = lo - pad, hi + pad
+        self._kinetics_xlim = (lo, hi)
+
+    def _apply_kinetics_x_range(self, item, times):
+        self._normalize_kinetics_xlim_for_scale(times)
+        if self._kinetics_scale == "log":
+            if self._kinetics_xlim is not None:
+                lo, hi = self._kinetics_xlim
+                l_lo, l_hi = float(np.log10(lo)), float(np.log10(hi))
+                if l_lo == l_hi:
+                    item.setXRange(l_lo - 0.5, l_hi + 0.5, padding=0)
+                else:
+                    item.setXRange(l_lo, l_hi, padding=0)
+                return
+            pos = times[np.isfinite(times) & (times > 0.0)]
+            if pos.size == 0:
+                item.setXRange(-1.0, 1.0, padding=0)
+                return
+            floor = float(pos.min())
+            ceil = float(pos.max())
+            if floor == ceil:
+                center = float(np.log10(floor))
+                item.setXRange(center - 0.5, center + 0.5, padding=0)
+            else:
+                item.setXRange(float(np.log10(floor)), float(np.log10(ceil)),
+                               padding=0.025)
+            return
+
+        if self._kinetics_xlim is not None:
+            lo, hi = self._kinetics_xlim
+            item.setXRange(lo, hi, padding=0)
+            return
+
+        finite = times[np.isfinite(times)]
+        if finite.size == 0:
+            item.setXRange(-1.0, 1.0, padding=0)
+            return
+        lo, hi = float(finite.min()), float(finite.max())
+        if lo == hi:
+            pad = max(abs(lo) * 0.05, 0.5)
+            item.setXRange(lo - pad, hi + pad, padding=0)
+        else:
+            item.setXRange(lo, hi, padding=0.025)
+
+    def _update_kinetics_profile(self):
+        if self._result is None:
+            return
+        wl_idx, t_idx = self._state.data.wl_idx, self._state.data.t_idx
+        wavelength = self._wavelengths[wl_idx]
+        self._kinetics_title.setText(
+            "%s · %.2f nm" % (ui_text(self._lang, "diff_card_kin"), wavelength))
+        unit = self._state.view.unit_scale
+        scale_a, scale_b = self._active_scales()
+        times = np.asarray(self._times, dtype=float)
+        x_plot = transform_time_axes(times, self._kinetics_scale)
+        x_valid = np.isfinite(x_plot)
+        x_draw = x_plot[x_valid]
+        series = (
+            self._pair["data_a"][wl_idx, :] * (scale_a * unit),
+            self._pair["data_b"][wl_idx, :] * (scale_b * unit),
+            self._result["data"][wl_idx, :] * unit,
+        )
+        plotted_ys = []
+        for curve, color, values in zip(
+                self.kinetics_curves, self._kinetics_curve_colors, series):
+            arr = np.asarray(values, dtype=float)
+            y_draw = arr[x_valid]
+            finite_y = np.isfinite(y_draw)
+            has_segment = (
+                bool(np.any(finite_y[:-1] & finite_y[1:]))
+                if finite_y.size >= 2 else False
+            )
+            if bool(np.any(finite_y)) and not has_segment:
+                curve.setData(
+                    x_draw, y_draw,
+                    symbol="o", symbolSize=6,
+                    symbolPen=pg.mkPen(color), symbolBrush=pg.mkBrush(color),
+                )
+            else:
+                curve.setData(x_draw, y_draw, symbol=None)
+            if np.any(finite_y):
+                plotted_ys.append(y_draw[finite_y])
+
+        marker_x = float(transform_time_axes(
+            times[t_idx:t_idx + 1], self._kinetics_scale)[0])
+        if np.isfinite(marker_x):
+            self._kinetics_marker.setPos(marker_x)
+            self._kinetics_marker.setVisible(True)
+        else:
+            self._kinetics_marker.setVisible(False)
+
+        item = self.kinetics_plot.getPlotItem()
+        self._apply_kinetics_x_range(item, times)
+        if self._kinetics_ylim is not None:
+            ylo, yhi = sorted(float(v) for v in self._kinetics_ylim)
+            if np.isfinite(ylo) and np.isfinite(yhi) and yhi > ylo:
+                item.setYRange(ylo, yhi, padding=0)
+        else:
+            merged = (np.concatenate(plotted_ys) if plotted_ys
+                      else np.array([], dtype=float))
+            ylo, yhi = full_range(merged)
+            item.setYRange(ylo, yhi, padding=0)
+
+        x_range = item.getViewBox().viewRange()[0]
+        apply_time_axis(item, float(x_range[0]), float(x_range[1]),
+                        self._kinetics_scale, self._colors, side="bottom")
+        self._sync_kinetics_toolbar()
+
+    def _update_profiles(self):
+        if self._result is None:
+            return
+        scale_a, scale_b = self._active_scales()
+        self._update_curve_labels(scale_a, scale_b)
+        self._update_spectrum_profile()
+        self._update_kinetics_profile()
+
+    def set_kinetics_scale(self, scale):
+        """Switch the kinetics time axis between linear and logarithmic."""
+        normalized = "log" if str(scale).strip().lower() == "log" else "linear"
+        self._kinetics_scale = normalized
+        idx = 1 if normalized == "log" else 0
+        if self.kinetics_scale_combo.currentIndex() != idx:
+            self.kinetics_scale_combo.blockSignals(True)
+            self.kinetics_scale_combo.setCurrentIndex(idx)
+            self.kinetics_scale_combo.blockSignals(False)
+        if self._result is not None:
+            self._update_kinetics_profile()
+
+    def _reset_kinetics_y(self):
+        self._kinetics_ylim = None
+        self._update_kinetics_profile()
+
+    def _reset_kinetics_x(self):
+        self._kinetics_xlim = None
+        self._update_kinetics_profile()
+
+    def reset_kinetics_zoom(self):
+        """Clear manual X/Y limits on the kinetics plot and refit."""
+        self._kinetics_xlim = None
+        self._kinetics_ylim = None
+        self._update_profiles()
+
+    def set_kinetics_box_zoom(self, armed):
+        """Arm or disarm one-shot box zoom on the kinetics plot."""
+        armed = bool(armed)
+        if not armed and (
+                self._kinetics_box_start is not None
+                or (self._kinetics_box_armed
+                    and getattr(self.kinetics_plot, "_pressed", False))):
+            self._kinetics_box_cancelled = True
+        self._kinetics_box_armed = armed
+        self.kinetics_box_btn.setChecked(self._kinetics_box_armed)
+        self.kinetics_plot.setCursor(
+            QtCore.Qt.CrossCursor if self._kinetics_box_armed
+            else QtCore.Qt.ArrowCursor)
+        if not self._kinetics_box_armed:
+            self._clear_kinetics_box()
+
+    def is_kinetics_box_zoom(self):
+        return bool(self._kinetics_box_armed)
+
+    def _kinetics_scene_to_data_x(self, scene_pos):
+        view_box = self.kinetics_plot.getPlotItem().getViewBox()
+        if not view_box.sceneBoundingRect().contains(scene_pos):
+            return None
+        x = float(view_box.mapSceneToView(scene_pos).x())
+        if not np.isfinite(x):
+            return None
+        if self._kinetics_scale == "log" and abs(x) > 300.0:
+            return None
+        t_data = float(plot_to_data_y(x, self._kinetics_scale))
+        if not np.isfinite(t_data):
+            return None
+        return t_data
+
+    def _nearest_kinetics_time_index(self, t_data):
+        times = np.asarray(self._times, dtype=float)
+        if times.size == 0 or not np.isfinite(t_data):
+            return None
+        if self._kinetics_scale == "log":
+            candidates = np.flatnonzero(np.isfinite(times) & (times > 0.0))
+            if candidates.size == 0:
+                return None
+            if t_data > 0.0:
+                distances = np.abs(
+                    np.log10(times[candidates]) - float(np.log10(t_data)))
+            else:
+                distances = np.abs(times[candidates] - float(t_data))
+            return int(candidates[int(np.argmin(distances))])
+        candidates = np.flatnonzero(np.isfinite(times))
+        if candidates.size == 0:
+            return None
+        return int(candidates[int(np.argmin(np.abs(times[candidates] - float(t_data))))])
+
+    def _capture_pre_press_selection(self, seq):
+        self._pre_press_selection = {
+            "seq": int(seq),
+            "time": time.monotonic(),
+            "wl_idx": int(self._state.data.wl_idx),
+            "t_idx": int(self._state.data.t_idx),
+        }
+
+    def _on_kinetics_pressed(self, scene_pos):
+        self._kinetics_box_cancelled = False
+        if self._kinetics_box_armed:
+            self._begin_kinetics_box(scene_pos)
+            return
+        t_data = self._kinetics_scene_to_data_x(scene_pos)
+        if t_data is None:
+            return
+        index = self._nearest_kinetics_time_index(t_data)
+        if index is None:
+            return
+        self._capture_pre_press_selection(int(self.kinetics_plot._press_seq))
+        self._select_sample(self._state.data.wl_idx, index)
+
+    def _on_kinetics_dragged(self, scene_pos):
+        if self._kinetics_box_cancelled:
+            return
+        if self._kinetics_box_armed:
+            if self._kinetics_box_start is not None:
+                self._update_kinetics_box(scene_pos)
+            return
+        t_data = self._kinetics_scene_to_data_x(scene_pos)
+        if t_data is None:
+            return
+        index = self._nearest_kinetics_time_index(t_data)
+        if index is None:
+            return
+        self._select_sample(self._state.data.wl_idx, index)
+
+    def _on_kinetics_released(self, scene_pos):
+        if self._kinetics_box_cancelled:
+            self._kinetics_box_cancelled = False
+            return
+        if self._kinetics_box_armed:
+            self._finish_kinetics_box(scene_pos)
+            return
+        t_data = self._kinetics_scene_to_data_x(scene_pos)
+        if t_data is None:
+            return
+        index = self._nearest_kinetics_time_index(t_data)
+        if index is None:
+            return
+        self._select_sample(self._state.data.wl_idx, index)
+
+    def _on_kinetics_hovered(self, scene_pos):
+        view_box = self.kinetics_plot.getPlotItem().getViewBox()
+        if self._kinetics_box_armed or view_box.sceneBoundingRect().contains(scene_pos):
+            self.kinetics_plot.setCursor(QtCore.Qt.CrossCursor)
+        else:
+            self.kinetics_plot.setCursor(QtCore.Qt.ArrowCursor)
+
+    def _on_kinetics_pointer_left(self):
+        self.kinetics_plot.setCursor(
+            QtCore.Qt.CrossCursor if self._kinetics_box_armed
+            else QtCore.Qt.ArrowCursor)
+
+    def _ask_range(self, title, lo, hi):
+        helper = getattr(self.app, "_ask_range", None)
+        if callable(helper):
+            try:
+                value = helper(title, float(lo), float(hi), parent=self)
+            except TypeError:
+                value = helper(title, float(lo), float(hi))
+        else:
+            from ..app import _RangeDialog
+
+            dialog = _RangeDialog(self, title, float(lo), float(hi))
+            if dialog.exec() != QtWidgets.QDialog.Accepted:
+                return None
+            value = (dialog.low_value(), dialog.high_value())
+        if value is None:
+            return None
+        try:
+            low, high = float(value[0]), float(value[1])
+        except (TypeError, ValueError, IndexError):
+            return None
+        if not (np.isfinite(low) and np.isfinite(high)) or high <= low:
+            return None
+        return (low, high)
+
+    def _on_kinetics_double_click(self, scene_pos):
+        if self._kinetics_box_armed:
+            self.set_kinetics_box_zoom(False)
+            return
+        item = self.kinetics_plot.getPlotItem()
+        view_box = item.getViewBox()
+        band = axis_band_at(item, view_box, scene_pos, pad=6.0)
+        if band == "x":
+            self._normalize_kinetics_xlim_for_scale(
+                np.asarray(self._times, dtype=float))
+            if self._kinetics_xlim is not None:
+                cur_x = tuple(sorted(float(v) for v in self._kinetics_xlim))
+            else:
+                xr = view_box.viewRange()[0]
+                if self._kinetics_scale == "log":
+                    x0 = max(min(float(xr[0]), 300.0), -300.0)
+                    x1 = max(min(float(xr[1]), 300.0), -300.0)
+                    cur_x = tuple(sorted(
+                        float(v) for v in plot_to_data_y([x0, x1], "log")))
+                else:
+                    cur_x = tuple(sorted((float(xr[0]), float(xr[1]))))
+            value = self._ask_range(
+                ui_text(self._lang, "diff_kin_t_range"), cur_x[0], cur_x[1])
+            if value is None:
+                return
+            lo, hi = sorted((float(value[0]), float(value[1])))
+            if self._kinetics_scale == "log" and hi <= 0.0:
+                show_error(self, ui_text(self._lang, "diff_title"),
+                           ui_text(self._lang, "diff_log_err"))
+                return
+            self._kinetics_xlim = (lo, hi)
+            self._normalize_kinetics_xlim_for_scale(
+                np.asarray(self._times, dtype=float))
+            self._update_kinetics_profile()
+            return
+        if band == "y":
+            if self._kinetics_ylim is not None:
+                cur_y = tuple(sorted(float(v) for v in self._kinetics_ylim))
+            else:
+                yr = view_box.viewRange()[1]
+                cur_y = tuple(sorted((float(yr[0]), float(yr[1]))))
+            value = self._ask_range(
+                ui_text(self._lang, "diff_kin_y_range"), cur_y[0], cur_y[1])
+            if value is None:
+                return
+            lo, hi = sorted((float(value[0]), float(value[1])))
+            if not (np.isfinite(lo) and np.isfinite(hi)) or hi <= lo:
+                return
+            self._kinetics_ylim = (lo, hi)
+            self._update_kinetics_profile()
+            return
+        if not view_box.sceneBoundingRect().contains(scene_pos):
+            return
+        snap = self._pre_press_selection
+        self._pre_press_selection = None
+        if snap is not None:
+            try:
+                interval_ms = QtWidgets.QApplication.doubleClickInterval()
+            except Exception:       # noqa: BLE001
+                interval_ms = 400
+            max_age = max(float(interval_ms) / 1000.0 + 0.25, 1.0)
+            if (int(snap.get("seq", -1)) == int(self.kinetics_plot._press_seq)
+                    and (time.monotonic() - float(snap.get("time", 0.0))) <= max_age):
+                self._state.data.wl_idx = int(snap["wl_idx"])
+                self._state.data.t_idx = int(snap["t_idx"])
+                for panel in self._maps:
+                    panel.update_crosshair(
+                        self._state.data.wl_idx, self._state.data.t_idx)
+        self.reset_kinetics_zoom()
+
+    def _on_kinetics_wheel_zoom(self, scene_pos, steps, modifiers):
+        if (self._times.size == 0 or self._result is None
+                or self._kinetics_box_start is not None
+                or self._kinetics_box_rect is not None):
+            return
+        item = self.kinetics_plot.getPlotItem()
+        view_box = item.getViewBox()
+        band = axis_band_at(item, view_box, scene_pos, pad=6.0)
+        inside = view_box.sceneBoundingRect().contains(scene_pos)
+        shift = bool(modifiers & QtCore.Qt.ShiftModifier)
+        ctrl = bool(modifiers & QtCore.Qt.ControlModifier)
+        zoom_x, zoom_y = wheel_zoom_axes(band, inside, shift=shift, ctrl=ctrl)
+        if not (zoom_x or zoom_y):
+            return
+        view_pos = view_box.mapSceneToView(scene_pos)
+        anchor_x = float(view_pos.x())
+        anchor_y = float(view_pos.y())
+        if not (np.isfinite(anchor_x) and np.isfinite(anchor_y)):
+            return
+        x_cur, y_cur = view_box.viewRange()
+        changed = False
+        if zoom_x:
+            is_log_x = self._kinetics_scale == "log"
+            x_bounds = (-15.0, 15.0) if is_log_x else None
+            new_x_plot = zoom_interval(
+                x_cur[0], x_cur[1], anchor_x, steps,
+                bounds=x_bounds, min_span=1e-6)
+            x_data = np.asarray(
+                plot_to_data_y(np.asarray(new_x_plot, dtype=float),
+                               self._kinetics_scale),
+                dtype=float)
+            if np.all(np.isfinite(x_data)):
+                xlo, xhi = sorted(float(v) for v in x_data)
+                if xhi > xlo and (not is_log_x or xlo > 0.0):
+                    self._kinetics_xlim = (xlo, xhi)
+                    changed = True
+        if zoom_y:
+            ylo, yhi = zoom_interval(
+                y_cur[0], y_cur[1], anchor_y, steps, min_span=1e-9)
+            if np.isfinite(ylo) and np.isfinite(yhi) and yhi > ylo:
+                self._kinetics_ylim = (float(ylo), float(yhi))
+                changed = True
+        if changed:
+            self._update_kinetics_profile()
+
+    def _begin_kinetics_box(self, scene_pos):
+        if not self._kinetics_box_armed:
+            return False
+        item = self.kinetics_plot.getPlotItem()
+        view_box = item.getViewBox()
+        if not view_box.sceneBoundingRect().contains(scene_pos):
+            return False
+        pos = view_box.mapSceneToView(scene_pos)
+        self._kinetics_box_start = (float(pos.x()), float(pos.y()))
+        self._kinetics_box_start_scene = scene_pos
+        accent = self._colors.get("accent") or self._colors.get("tr") or "#2563EB"
+        rect_item = box_selection_item(
+            QtCore.QRectF(pos, QtCore.QSizeF(0.0, 0.0)), accent)
+        item.addItem(rect_item)
+        self._kinetics_box_rect = rect_item
+        return True
+
+    def _update_kinetics_box(self, scene_pos):
+        if self._kinetics_box_start is None or self._kinetics_box_rect is None:
+            return
+        view_box = self.kinetics_plot.getPlotItem().getViewBox()
+        pos = view_box.mapSceneToView(scene_pos)
+        x0, y0 = self._kinetics_box_start
+        x1, y1 = float(pos.x()), float(pos.y())
+        self._kinetics_box_rect.setRect(QtCore.QRectF(
+            min(x0, x1), min(y0, y1), abs(x1 - x0), abs(y1 - y0)))
+
+    def _finish_kinetics_box(self, scene_pos):
+        if self._kinetics_box_start is None:
+            self.set_kinetics_box_zoom(False)
+            self._kinetics_box_cancelled = False
+            self._on_kinetics_hovered(scene_pos)
+            return
+        item = self.kinetics_plot.getPlotItem()
+        view_box = item.getViewBox()
+        pos = view_box.mapSceneToView(scene_pos)
+        x0, y0 = self._kinetics_box_start
+        x1, y1 = float(pos.x()), float(pos.y())
+        start_scene = self._kinetics_box_start_scene
+        self._clear_kinetics_box()
+        x_range, y_range = view_box.viewRange()
+        span_x = abs(x_range[1] - x_range[0])
+        span_y = abs(y_range[1] - y_range[0])
+        if start_scene is None:
+            start_scene = view_box.mapViewToScene(QtCore.QPointF(x0, y0))
+        px0 = self.kinetics_plot.mapFromScene(start_scene)
+        px1 = self.kinetics_plot.mapFromScene(scene_pos)
+        applied = (abs(px1.x() - px0.x()) > 4
+                   and abs(px1.y() - px0.y()) > 4
+                   and abs(x1 - x0) > span_x * 1e-4
+                   and abs(y1 - y0) > span_y * 1e-4)
+        self.set_kinetics_box_zoom(False)
+        self._kinetics_box_cancelled = False
+        if applied:
+            is_log_x = self._kinetics_scale == "log"
+            if not is_log_x or (abs(x0) <= 300.0 and abs(x1) <= 300.0):
+                x_data = np.asarray(
+                    plot_to_data_y(np.asarray([x0, x1], dtype=float),
+                                   self._kinetics_scale),
+                    dtype=float)
+                if np.all(np.isfinite(x_data)):
+                    xlo, xhi = sorted(float(v) for v in x_data)
+                    ylo, yhi = sorted((y0, y1))
+                    if (xhi > xlo and yhi > ylo
+                            and np.isfinite(ylo) and np.isfinite(yhi)
+                            and (not is_log_x or xlo > 0.0)):
+                        self._kinetics_xlim = (xlo, xhi)
+                        self._kinetics_ylim = (ylo, yhi)
+                        self._update_kinetics_profile()
+        self._on_kinetics_hovered(scene_pos)
+
+    def _clear_kinetics_box(self):
+        self._kinetics_box_start = None
+        self._kinetics_box_start_scene = None
+        rect_item, self._kinetics_box_rect = self._kinetics_box_rect, None
+        if rect_item is not None:
+            try:
+                self.kinetics_plot.getPlotItem().removeItem(rect_item)
+            except Exception:       # noqa: BLE001 - scene destroyed
+                pass
+
+    def keyPressEvent(self, event):
+        if event.key() == QtCore.Qt.Key_Escape and self.is_kinetics_box_zoom():
+            self.set_kinetics_box_zoom(False)
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+    def _cleanup(self):
+        self._kinetics_box_cancelled = False
+        self._clear_kinetics_box()
+        super()._cleanup()
 
     def _scales(self):
         try:

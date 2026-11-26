@@ -21,11 +21,30 @@
 渲染一次，show/resize 后再按控件尺寸重画。
 """
 import numpy as np
+from matplotlib import font_manager, rcParams
 from matplotlib.backends.backend_agg import FigureCanvasAgg
 from matplotlib.figure import Figure
 from PySide6 import QtCore, QtGui, QtWidgets
 
 from .theme import PALETTES, normalize_theme
+
+_CJK_FONT_CANDIDATES = ("Microsoft YaHei", "SimHei", "Noto Sans SC",
+                        "Noto Sans CJK SC", "Source Han Sans SC",
+                        "Source Han Serif SC", "PingFang SC", "DengXian")
+try:
+    _INSTALLED_FONTS = {entry.name for entry in font_manager.fontManager.ttflist}
+except Exception:  # pragma: no cover - 字体缓存损坏不应阻断预览
+    _INSTALLED_FONTS = set()
+_CJK_FALLBACK_FONTS = [name for name in _CJK_FONT_CANDIDATES
+                       if name in _INSTALLED_FONTS]
+if _CJK_FALLBACK_FONTS:
+    _existing_sans = list(rcParams.get("font.sans-serif") or [])
+    _base = ["Arial"] + _CJK_FALLBACK_FONTS
+    rcParams["font.family"] = list(_base)
+    rcParams["font.sans-serif"] = _base + [
+        f for f in _existing_sans if f not in _base
+    ]
+rcParams["axes.unicode_minus"] = False
 
 # Figure 的逻辑 DPI：控件尺寸（逻辑像素）→ inches 的换算基准；HiDPI 时
 # redraw 会把 Figure 的实际 dpi 乘 devicePixelRatio，再给 QPixmap 还原比例。

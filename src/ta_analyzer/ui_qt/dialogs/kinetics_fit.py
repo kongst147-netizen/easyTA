@@ -2,17 +2,91 @@
 """Modeless kinetics fitting on a frozen set of plotted curves."""
 from copy import deepcopy
 import csv
+import os
 import threading
 from uuid import uuid4
 
 import numpy as np
 import pyqtgraph as pg
-from PySide6 import QtCore, QtWidgets
+from PySide6 import QtCore, QtGui, QtWidgets
 
 from ...core.kernel import json_safe
-from .. import icons
+from ...io import prefs as prefs_mod
+from .. import icons, origin_export
+from ..export_figs import figure_png_bytes, render_kinetics_fit
 from ..plotting import (apply_plot_style, apply_time_axis, plot_theme_spec,
                         set_axis_label, transform_time_axes)
+from ..strings import ui_text
+
+
+def _host_plot_style_and_theme(dialog):
+    host = dialog.parent()
+    style = getattr(host, "plot_style", "Original Modern") if host is not None else "Original Modern"
+    theme = getattr(host, "theme_mode", "light") if host is not None else "light"
+    return style, theme
+
+
+def _close_mpl_figure(fig):
+    if fig is None:
+        return
+    try:
+        import matplotlib.pyplot as plt
+        plt.close(fig)
+    except Exception:  # noqa: BLE001 - Offscreen/pyplot cleanup fallback
+        fig.clear()
+
+
+def _copy_fit_figure(dialog, fig, lang):
+    try:
+        png = figure_png_bytes(fig, dpi=300)
+    finally:
+        _close_mpl_figure(fig)
+    image = QtGui.QImage.fromData(png, "PNG")
+    if image.isNull():
+        raise RuntimeError("Rendered PNG image is empty.")
+    clipboard = QtWidgets.QApplication.clipboard()
+    if clipboard is not None:
+        clipboard.setImage(image)
+    dialog.status.setText(ui_text(lang, "copy_plot_copied"))
+
+
+def _save_fit_figure(dialog, fig, default_name, lang):
+    try:
+        start_dir = prefs_mod.get_pref_dir("last_export_dir")
+        initial = os.path.join(start_dir, default_name) if start_dir else default_name
+        path, _ = QtWidgets.QFileDialog.getSaveFileName(
+            dialog,
+            ui_text(lang, "save_figure_title"),
+            initial,
+            "PNG images (*.png);;PDF (*.pdf);;SVG (*.svg)",
+        )
+        if not path:
+            return None
+        if not os.path.splitext(path)[1]:
+            path += ".png"
+        prefs_mod.remember_pref_dir("last_export_dir", path)
+        options = {"bbox_inches": "tight", "facecolor": fig.get_facecolor()}
+        if path.lower().endswith(".png"):
+            options["dpi"] = 300
+        fig.savefig(path, **options)
+        dialog.status.setText(ui_text(lang, "save_figure_done"))
+        return path
+    finally:
+        _close_mpl_figure(fig)
+
+
+def _send_fit_origin_payload(dialog, plot_key, payload, log_label, lang):
+    if payload is None:
+        dialog.status.setText(ui_text(lang, "origin_no_curves"))
+        return False
+    host = dialog.parent()
+    exporter = getattr(host, "export_origin_payload", None)
+    if not callable(exporter):
+        win = dialog.window()
+        exporter = getattr(win, "export_origin_payload", None)
+    if callable(exporter):
+        return bool(exporter(plot_key, payload, log_label=log_label))
+    return False
 
 
 _NAMES = ("tau1", "A1", "tau2", "A2", "tau3", "A3", "C", "t0", "fwhm")
@@ -191,11 +265,12 @@ class KineticsFitDialog(QtWidgets.QDialog):
             self._t("Compare 1–3", "比较 1–3 指数"), lambda: self._start_fit(compare=True))
         self.preview_button = self._button(self._t("Preview parameters", "预览参数"), self._preview_model)
         self.stop_button = self._button(self._t("Stop", "停止"), self.cancel_fit)
+        self.close_button = self._button(self._t("Close", "关闭"), self.reject)
         self.run_button.setObjectName("kinetics_fit_run")
         self.run_button.setProperty("primary", True)
         self.stop_button.setObjectName("kinetics_fit_stop")
-        for button in (self.preview_button, self.run_button, self.compare_button, self.stop_button,
-                       self._button(self._t("Close", "关闭"), self.reject)):
+        for button in (self.preview_button, self.run_button, self.compare_button,
+                       self.stop_button, self.close_button):
             actions.addWidget(button)
         layout.addLayout(actions)
 
@@ -232,13 +307,14 @@ class KineticsFitDialog(QtWidgets.QDialog):
         form = QtWidgets.QFormLayout()
         form.setRowWrapPolicy(QtWidgets.QFormLayout.RowWrapPolicy.WrapLongRows)
         column.addLayout(form)
+        self.curve_label = QtWidgets.QLabel(self._t("Curve", "曲线"), panel)
         self.curve_combo = QtWidgets.QComboBox(panel)
         self.curve_combo.setObjectName("kinetics_fit_curve")
         self.curve_combo.setSizeAdjustPolicy(QtWidgets.QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.curve_combo.setMinimumContentsLength(16)
         self.curve_combo.addItems([str(item["label"]) for item in self._candidates])
         self.curve_combo.currentIndexChanged.connect(self._source_changed)
-        form.addRow(self._t("Curve", "曲线"), self.curve_combo)
+        form.addRow(self.curve_label, self.curve_combo)
         self.source_info = QtWidgets.QLabel(panel)
         self.source_info.setTextFormat(QtCore.Qt.TextFormat.PlainText)
         self.source_info.setWordWrap(True)
@@ -253,7 +329,8 @@ class KineticsFitDialog(QtWidgets.QDialog):
             limits.addWidget(edit, 1)
         self.start_edit.setAccessibleName(self._t("Start time", "起始时间"))
         self.end_edit.setAccessibleName(self._t("End time", "终止时间"))
-        form.addRow(self._t("Fit range (ps)", "拟合范围 (ps)"), limits)
+        self.fit_range_label = QtWidgets.QLabel(self._t("Fit range (ps)", "拟合范围 (ps)"), panel)
+        form.addRow(self.fit_range_label, limits)
         self.point_info = QtWidgets.QLabel(panel)
         form.addRow(self.point_info)
 
@@ -268,12 +345,15 @@ class KineticsFitDialog(QtWidgets.QDialog):
         self.exclusions.itemChanged.connect(self._settings_changed)
         column.addWidget(self.exclusions)
         exclude_buttons = QtWidgets.QHBoxLayout()
-        exclude_buttons.addWidget(self._button(
-            self._t("Add exclusion", "添加排除区间"), self._add_exclusion))
-        exclude_buttons.addWidget(self._button(self._t("Remove", "移除"), self._remove_exclusion))
+        self.add_excl_button = self._button(
+            self._t("Add exclusion", "添加排除区间"), self._add_exclusion)
+        self.rm_excl_button = self._button(self._t("Remove", "移除"), self._remove_exclusion)
+        exclude_buttons.addWidget(self.add_excl_button)
+        exclude_buttons.addWidget(self.rm_excl_button)
         column.addLayout(exclude_buttons)
 
-        fits = QtWidgets.QGroupBox(self._t("Curve fits", "曲线拟合列表"), panel)
+        self.fits_group = QtWidgets.QGroupBox(self._t("Curve fits", "曲线拟合列表"), panel)
+        fits = self.fits_group
         fits_layout = QtWidgets.QVBoxLayout(fits)
         fits_layout.setContentsMargins(0, 0, 0, 0)
         self.delete_button = self._button("", self._remove_selected_fit)
@@ -307,7 +387,8 @@ class KineticsFitDialog(QtWidgets.QDialog):
         panel = QtWidgets.QWidget(tabs)
         column = QtWidgets.QVBoxLayout(panel)
         options = QtWidgets.QHBoxLayout()
-        model_label = QtWidgets.QLabel(self._t("Fit model", "拟合模型"), panel)
+        self.model_label = QtWidgets.QLabel(self._t("Fit model", "拟合模型"), panel)
+        model_label = self.model_label
         self.model = QtWidgets.QComboBox(panel)
         self.model.addItems([self._t("1 exponential", "单指数"),
                              self._t("2 exponentials", "双指数"),
@@ -379,8 +460,17 @@ class KineticsFitDialog(QtWidgets.QDialog):
         self.overlay_button = self._button(
             self._t("Overlay", "叠加主图"), lambda: self.overlay_requested.emit(self._record))
         self.csv_button = self._button(self._t("Export CSV", "导出 CSV"), self._export_csv)
+        self.copy_plot_button = self._button(ui_text(self._lang, "copy_plot"), self._copy_plot)
+        self.copy_plot_button.setObjectName("kinetics_fit_copy_plot")
+        self.save_figure_button = self._button(ui_text(self._lang, "save_figure"), self._save_figure)
+        self.save_figure_button.setObjectName("kinetics_fit_save_figure")
+        self.origin_button = self._button(ui_text(self._lang, "send_to_origin"), self._send_to_origin)
+        self.origin_button.setObjectName("kinetics_fit_send_origin")
         top.addWidget(self.overlay_button)
         top.addWidget(self.csv_button)
+        top.addWidget(self.copy_plot_button)
+        top.addWidget(self.save_figure_button)
+        top.addWidget(self.origin_button)
         column.addLayout(top)
         vertical = QtWidgets.QSplitter(QtCore.Qt.Orientation.Vertical, panel)
         column.addWidget(vertical, 1)
@@ -1133,6 +1223,69 @@ class KineticsFitDialog(QtWidgets.QDialog):
                     cell.setToolTip(self._t("Fixed in this fit", "该次拟合中固定"))
                 self.params.setItem(row, col, cell)
 
+    def set_language(self, lang):
+        """Retranslate open dialog controls dynamically."""
+        self._lang = "ZH" if str(lang or "EN").strip().upper() == "ZH" else "EN"
+        self.setWindowTitle(self._t("Kinetics Fit", "动力学拟合"))
+        self.curve_label.setText(self._t("Curve", "曲线"))
+        self.fit_range_label.setText(self._t("Fit range (ps)", "拟合范围 (ps)"))
+        self.start_edit.setPlaceholderText(self._t("Auto", "自动"))
+        self.end_edit.setPlaceholderText(self._t("Auto", "自动"))
+        self.start_edit.setAccessibleName(self._t("Start time", "起始时间"))
+        self.end_edit.setAccessibleName(self._t("End time", "终止时间"))
+        self.exclusions.setHorizontalHeaderLabels(
+            [self._t("From (ps)", "起始 (ps)"), self._t("To (ps)", "终止 (ps)")])
+        self.add_excl_button.setText(self._t("Add exclusion", "添加排除区间"))
+        self.rm_excl_button.setText(self._t("Remove", "移除"))
+        self.fits_group.setTitle(self._t("Curve fits", "曲线拟合列表"))
+        del_tip = self._t("Delete selected fit", "删除选中的拟合")
+        self.delete_button.setAccessibleName(del_tip)
+        self.delete_button.setToolTip(del_tip)
+        self.fit_list.setHorizontalHeaderLabels(
+            [self._t("File / curve", "文件 / 曲线"), self._t("Fit model", "拟合模型")])
+        self.model_label.setText(self._t("Fit model", "拟合模型"))
+        with QtCore.QSignalBlocker(self.model):
+            cur_idx = self.model.currentIndex()
+            for idx, (en_lbl, zh_lbl) in enumerate((
+                ("1 exponential", "单指数"),
+                ("2 exponentials", "双指数"),
+                ("3 exponentials", "三指数"),
+            )):
+                self.model.setItemText(idx, self._t(en_lbl, zh_lbl))
+            if cur_idx >= 0:
+                self.model.setCurrentIndex(cur_idx)
+        self.background.setText(self._t("Constant background", "常数背景"))
+        self.irf.setText(self._t("Gaussian IRF", "高斯 IRF 卷积"))
+        self.irf.setToolTip(self._t(
+            "Enter the calibrated FWHM in ps. A fixed width and t₀ are the default.",
+            "填写标定的 FWHM（ps）。默认固定宽度和 t₀。"))
+        self.params.setHorizontalHeaderLabels([
+            self._t("Initial", "初值"), self._t("Lower", "下限"),
+            self._t("Upper", "上限"), self._t("Fixed", "固定"),
+            self._t("Fit value", "拟合值"), self._t("A share", "A 占比"),
+            self._t("Std. error", "标准误"), self._t("Boundary", "边界"),
+        ])
+        self.result_tabs.setTabText(0, self._t("Parameters", "参数"))
+        self.result_tabs.setTabText(1, self._t("Diagnostics", "诊断"))
+        self.log_scale.setText(self._t("Log time", "对数时间轴"))
+        self.overlay_button.setText(self._t("Overlay", "叠加主图"))
+        self.csv_button.setText(self._t("Export CSV", "导出 CSV"))
+        self.copy_plot_button.setText(ui_text(self._lang, "copy_plot"))
+        self.save_figure_button.setText(ui_text(self._lang, "save_figure"))
+        self.origin_button.setText(ui_text(self._lang, "send_to_origin"))
+        self.preview_button.setText(self._t("Preview parameters", "预览参数"))
+        self.run_button.setText(self._t("Fit", "拟合"))
+        self.compare_button.setText(self._t("Compare 1–3", "比较 1–3 指数"))
+        self.stop_button.setText(self._t("Stop", "停止"))
+        self.close_button.setText(self._t("Close", "关闭"))
+        legend_labels = (self._t("Input", "输入"), self._t("Included", "参与拟合"), self._t("Fit", "拟合"))
+        for (_sample, text_item), new_lbl in zip(self.legend.items, legend_labels):
+            text_item.setText(new_lbl)
+        self.set_records(self._records)
+        self._render_result()
+        self._refresh()
+        self._update_buttons()
+
     def _update_buttons(self):
         ready = self._active_source() is not None and self._cancel is None
         for button in (self.run_button, self.compare_button):
@@ -1142,6 +1295,9 @@ class KineticsFitDialog(QtWidgets.QDialog):
         self.delete_button.setEnabled(self._selected_fit_id() is not None)
         has_record = self._record is not None
         self.csv_button.setEnabled(has_record)
+        self.copy_plot_button.setEnabled(has_record)
+        self.save_figure_button.setEnabled(has_record)
+        self.origin_button.setEnabled(has_record)
         saved = next((row for row in self._records
                       if has_record and row["id"] == self._record["id"]), None)
         matching = saved is None or saved["source"].get("overlay_available", True)
@@ -1151,17 +1307,60 @@ class KineticsFitDialog(QtWidgets.QDialog):
             "原曲线已缺失，或当前曲线与保存时的输入不同。") if not matching
             else self._t("Show or hide this fit on the main plot.", "在主图显示或隐藏此拟合。"))
 
+    def _copy_plot(self):
+        if self._record is None:
+            return
+        style, theme = _host_plot_style_and_theme(self)
+        try:
+            fig = render_kinetics_fit(
+                self._record,
+                plot_theme=style,
+                theme=theme,
+                lang=self._lang,
+                log_time=self.log_scale.isChecked(),
+            )
+            _copy_fit_figure(self, fig, self._lang)
+        except Exception as exc:  # noqa: BLE001
+            self.status.setText(ui_text(self._lang, "export_fit_failed").format(error=exc))
+
+    def _save_figure(self):
+        if self._record is None:
+            return
+        style, theme = _host_plot_style_and_theme(self)
+        try:
+            fig = render_kinetics_fit(
+                self._record,
+                plot_theme=style,
+                theme=theme,
+                lang=self._lang,
+                log_time=self.log_scale.isChecked(),
+            )
+            _save_fit_figure(self, fig, "kinetics-fit.png", self._lang)
+        except Exception as exc:  # noqa: BLE001
+            self.status.setText(ui_text(self._lang, "export_fit_failed").format(error=exc))
+
+    def _send_to_origin(self):
+        if self._record is None:
+            return
+        payload = origin_export.build_kinetics_fit_payload(self._record)
+        _send_fit_origin_payload(
+            self, "kinetics_fit", payload,
+            ui_text(self._lang, "kinetics_fit"), self._lang)
+
     def _export_csv(self):
         record = self._record
         if record is None:
             return
+        start_dir = prefs_mod.get_pref_dir("last_export_dir")
+        initial = os.path.join(start_dir, "kinetics-fit.csv") if start_dir else "kinetics-fit.csv"
         path, _ = QtWidgets.QFileDialog.getSaveFileName(
             self, self._t("Export Kinetics Fit", "导出动力学拟合"),
-            "kinetics-fit.csv", "CSV (*.csv)")
+            initial, "CSV (*.csv)")
         if not path:
             return
         if not path.lower().endswith(".csv"):
             path += ".csv"
+        prefs_mod.remember_pref_dir("last_export_dir", path)
         try:
             source, result = record["input"], record["result"]
             with open(path, "w", encoding="utf-8-sig", newline="") as handle:

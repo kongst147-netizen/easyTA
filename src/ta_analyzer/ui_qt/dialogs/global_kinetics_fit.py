@@ -2,6 +2,7 @@
 """Fit shared lifetimes to a frozen wavelength-by-time TA matrix."""
 from copy import deepcopy
 import csv
+import os
 import threading
 from types import SimpleNamespace
 from uuid import uuid4
@@ -10,11 +11,16 @@ import numpy as np
 import pyqtgraph as pg
 from PySide6 import QtCore, QtWidgets
 
-from .. import icons
+from ...io import prefs as prefs_mod
+from .. import icons, origin_export
+from ..export_figs import render_global_kinetics_fit
 from ..panels.heat import HeatPanel
 from ..plotting import apply_plot_style, plot_theme_spec, set_axis_label
 from ..state import AppState
-from .kinetics_fit import _DIAGNOSTICS_ZH, _number
+from ..strings import ui_text
+from .kinetics_fit import (_DIAGNOSTICS_ZH, _copy_fit_figure,
+                           _host_plot_style_and_theme, _number,
+                           _save_fit_figure, _send_fit_origin_payload)
 
 
 _GLOBAL_DIAGNOSTICS_ZH = {
@@ -81,6 +87,7 @@ class GlobalKineticsFitDialog(QtWidgets.QDialog):
         self._records = []
         self._record = None
         self._result_data = None
+        self._selected_wl_row = None
         self._heat_order = np.empty(0, dtype=int)
         self._cancel = None
         self._job_input = None
@@ -115,8 +122,17 @@ class GlobalKineticsFitDialog(QtWidgets.QDialog):
                                            lambda: self._start_fit(compare=True))
         self.stop_button = self._button(self._t("Stop", "停止"), self.cancel_fit)
         self.export_button = self._button(self._t("Export DADS…", "导出 DADS…"), self._export)
-        for button in (self.run_button, self.compare_button, self.stop_button, self.export_button,
-                       self._button(self._t("Close", "关闭"), self.reject)):
+        self.copy_plot_button = self._button(ui_text(self._lang, "copy_plot"), self._copy_plot)
+        self.copy_plot_button.setObjectName("global_kinetics_fit_copy_plot")
+        self.save_figure_button = self._button(ui_text(self._lang, "save_figure"), self._save_figure)
+        self.save_figure_button.setObjectName("global_kinetics_fit_save_figure")
+        self.origin_button = self._button(ui_text(self._lang, "send_to_origin"), self._send_to_origin)
+        self.origin_button.setObjectName("global_kinetics_fit_send_origin")
+        self.close_button = self._button(self._t("Close", "关闭"), self.reject)
+        for button in (self.run_button, self.compare_button, self.stop_button,
+                       self.export_button, self.copy_plot_button,
+                       self.save_figure_button, self.origin_button,
+                       self.close_button):
             footer.addWidget(button)
         layout.addLayout(footer)
 
@@ -168,15 +184,19 @@ class GlobalKineticsFitDialog(QtWidgets.QDialog):
         self.source_label = self._label()
         form.addRow(self.source_label)
         self.time_edits = self._range_row(form, self._t("Time (ps)", "时间 (ps)"))
+        self.time_range_label = form.labelForField(self.time_edits[0].parentWidget() or self.time_edits[0])
         self.wavelength_edits = self._range_row(form, self._t("Wavelength (nm)", "波长 (nm)"))
+        self.wavelength_range_label = form.labelForField(self.wavelength_edits[0].parentWidget() or self.wavelength_edits[0])
         self.exclude_time = QtWidgets.QLineEdit(self.input_box, placeholderText="1:2, 10:12")
         self.exclude_wavelength = QtWidgets.QLineEdit(self.input_box, placeholderText="510:530")
         for edit in (self.exclude_time, self.exclude_wavelength):
             edit.setToolTip(self._t("Enter comma-separated start:end intervals.",
                                     "用起点:终点表示区间，多个区间用逗号分隔。"))
             edit.textEdited.connect(self._input_changed)
-        form.addRow(self._t("Exclude (ps)", "排除 (ps)"), self.exclude_time)
-        form.addRow(self._t("Exclude (nm)", "排除 (nm)"), self.exclude_wavelength)
+        self.excl_time_label = QtWidgets.QLabel(self._t("Exclude (ps)", "排除 (ps)"), self.input_box)
+        self.excl_wl_label = QtWidgets.QLabel(self._t("Exclude (nm)", "排除 (nm)"), self.input_box)
+        form.addRow(self.excl_time_label, self.exclude_time)
+        form.addRow(self.excl_wl_label, self.exclude_wavelength)
         self.point_info = self._label()
         form.addRow(self.point_info)
         layout.addWidget(self.input_box)
@@ -187,7 +207,8 @@ class GlobalKineticsFitDialog(QtWidgets.QDialog):
         self.model = QtWidgets.QComboBox(self.model_box)
         for count in (1, 2, 3):
             self.model.addItem(self._t("%d exponential", "%d 指数") % count, count)
-        form.addRow(self._t("Components", "分量"), self.model)
+        self.components_label = QtWidgets.QLabel(self._t("Components", "分量"), self.model_box)
+        form.addRow(self.components_label, self.model)
         self.background = QtWidgets.QCheckBox(self._t("Fit a constant per wavelength", "各波长拟合常数背景"))
         self.irf = QtWidgets.QCheckBox(self._t("Gaussian IRF", "高斯 IRF"))
         self.irf.toggled.connect(self._input_changed)
@@ -200,11 +221,14 @@ class GlobalKineticsFitDialog(QtWidgets.QDialog):
         self.t0.textEdited.connect(self._input_changed)
         self.fwhm.setEnabled(False)
         self.irf.toggled.connect(self.fwhm.setEnabled)
-        form.addRow(self._t("Fixed t₀ (ps)", "固定 t₀ (ps)"), self.t0)
-        form.addRow(self._t("Fixed FWHM (ps)", "固定 FWHM (ps)"), self.fwhm)
+        self.t0_label = QtWidgets.QLabel(self._t("Fixed t₀ (ps)", "固定 t₀ (ps)"), self.model_box)
+        self.fwhm_label = QtWidgets.QLabel(self._t("Fixed FWHM (ps)", "固定 FWHM (ps)"), self.model_box)
+        form.addRow(self.t0_label, self.t0)
+        form.addRow(self.fwhm_label, self.fwhm)
         layout.addWidget(self.model_box)
 
-        fits = QtWidgets.QGroupBox(self._t("Global fits", "全局拟合记录"), panel)
+        self.fits_group = QtWidgets.QGroupBox(self._t("Global fits", "全局拟合记录"), panel)
+        fits = self.fits_group
         fits_layout = QtWidgets.QHBoxLayout(fits)
         self.record_combo = QtWidgets.QComboBox(fits)
         self.record_combo.setSizeAdjustPolicy(QtWidgets.QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
@@ -543,6 +567,7 @@ class GlobalKineticsFitDialog(QtWidgets.QDialog):
         record_id = self.record_combo.currentData()
         self._record = next((record for record in self._records if record["id"] == record_id), None)
         self._result_data = None
+        self._selected_wl_row = None
         self.lifetimes.setRowCount(0)
         for widget in (self.lifetimes, self.dads_plot, self.trace_plot, self.residual_plot):
             widget.setVisible(self._record is not None)
@@ -575,7 +600,9 @@ class GlobalKineticsFitDialog(QtWidgets.QDialog):
             self._apply_unit_labels()
             fitted = np.flatnonzero(mask.any(axis=1))
             if fitted.size:
-                heat_index = int(np.flatnonzero(self._heat_order == fitted[fitted.size // 2])[0])
+                mid_row = int(fitted[fitted.size // 2])
+                self._selected_wl_row = mid_row
+                heat_index = int(np.flatnonzero(self._heat_order == mid_row)[0])
                 self._pick_wavelength(heat_index, len(axes["times"]) // 2)
         self._render_dads()
         self._render_diagnostics()
@@ -618,7 +645,8 @@ class GlobalKineticsFitDialog(QtWidgets.QDialog):
         if self._result_data is None:
             return
         data = self._result_data
-        row = self._heat_order[wl_index]
+        row = int(self._heat_order[wl_index])
+        self._selected_wl_row = row
         self.heat.update_crosshair(wl_index, time_index)
         order = np.argsort(data["times"], kind="stable")
         times = data["times"][order]
@@ -672,6 +700,74 @@ class GlobalKineticsFitDialog(QtWidgets.QDialog):
                      if count else self._diagnostic(message) for count, message in self._errors)
         self.diagnostics.setPlainText("\n".join(lines))
 
+    def set_language(self, lang):
+        """Retranslate open global kinetics fit dialog controls dynamically."""
+        self._lang = "ZH" if str(lang or "EN").strip().upper() == "ZH" else "EN"
+        self.setWindowTitle(self._title(self._lang))
+        self._heat_state.lang = self._lang
+        self.heat.retranslate(self._lang)
+        self.input_box.setTitle(self._t("Fit input", "拟合输入"))
+        if self.time_range_label is not None:
+            self.time_range_label.setText(self._t("Time (ps)", "时间 (ps)"))
+        if self.wavelength_range_label is not None:
+            self.wavelength_range_label.setText(self._t("Wavelength (nm)", "波长 (nm)"))
+        self.excl_time_label.setText(self._t("Exclude (ps)", "排除 (ps)"))
+        self.excl_wl_label.setText(self._t("Exclude (nm)", "排除 (nm)"))
+        excl_tip = self._t("Enter comma-separated start:end intervals.",
+                           "用起点:终点表示区间，多个区间用逗号分隔。")
+        self.exclude_time.setToolTip(excl_tip)
+        self.exclude_wavelength.setToolTip(excl_tip)
+        self.model_box.setTitle(self._t("Model", "模型"))
+        self.components_label.setText(self._t("Components", "分量"))
+        with QtCore.QSignalBlocker(self.model):
+            cur_idx = self.model.currentIndex()
+            for idx, count in enumerate((1, 2, 3)):
+                self.model.setItemText(idx, self._t("%d exponential", "%d 指数") % count)
+            if cur_idx >= 0:
+                self.model.setCurrentIndex(cur_idx)
+        self.background.setText(self._t("Fit a constant per wavelength", "各波长拟合常数背景"))
+        self.irf.setText(self._t("Gaussian IRF", "高斯 IRF"))
+        self.t0_label.setText(self._t("Fixed t₀ (ps)", "固定 t₀ (ps)"))
+        self.fwhm_label.setText(self._t("Fixed FWHM (ps)", "固定 FWHM (ps)"))
+        self.fits_group.setTitle(self._t("Global fits", "全局拟合记录"))
+        del_tip = self._t("Delete selected fit", "删除选中的拟合")
+        self.delete_button.setToolTip(del_tip)
+        self.delete_button.setAccessibleName(del_tip)
+        self.diagnostics.setPlaceholderText(self._t("Fit diagnostics", "拟合诊断"))
+        self.lifetimes.setHorizontalHeaderLabels(
+            [self._t("Lifetime", "寿命"), self._t("Value (ps)", "数值 (ps)"),
+             self._t("Std. error (ps)", "标准误 (ps)"), self._t("Status", "状态")])
+        for curve, new_lbl in (
+            (self.observed_curve, self._t("Observed", "实测")),
+            (self.fit_curve, self._t("Fit", "拟合")),
+            (self.used_curve, self._t("Fitted points", "参与拟合点")),
+        ):
+            curve.opts["name"] = new_lbl
+            lbl_item = self.trace_legend.getLabel(curve)
+            if lbl_item is not None:
+                lbl_item.setText(new_lbl)
+        self.run_button.setText(self._t("Fit", "拟合"))
+        self.compare_button.setText(self._t("Compare 1–3", "比较 1–3 指数"))
+        self.stop_button.setText(self._t("Stop", "停止"))
+        self.export_button.setText(self._t("Export DADS…", "导出 DADS…"))
+        self.copy_plot_button.setText(ui_text(self._lang, "copy_plot"))
+        self.save_figure_button.setText(ui_text(self._lang, "save_figure"))
+        self.origin_button.setText(ui_text(self._lang, "send_to_origin"))
+        self.close_button.setText(self._t("Close", "关闭"))
+        axes = ((self.dads_plot, "bottom", self._t("Wavelength (nm)", "波长 (nm)")),
+                (self.residual_plot, "bottom", self._t("Time (ps)", "时间 (ps)")))
+        for graph, side, label in axes:
+            set_axis_label(graph.getPlotItem(), side, label, self._theme)
+        saved_row = self._selected_wl_row
+        self.set_records(self._records)
+        if saved_row is not None and self._result_data is not None and self._heat_order.size:
+            hits = np.flatnonzero(self._heat_order == int(saved_row))
+            if hits.size:
+                self._pick_wavelength(int(hits[0]), len(self._result_data["times"]) // 2)
+        self._apply_unit_labels()
+        self._render_diagnostics()
+        self._update_buttons()
+
     def _update_buttons(self):
         active = self._cancel is not None
         ready = self._source is not None and not active
@@ -681,7 +777,52 @@ class GlobalKineticsFitDialog(QtWidgets.QDialog):
         self.compare_button.setEnabled(ready)
         self.stop_button.setEnabled(active and not self._cancel.is_set())
         self.delete_button.setEnabled(self._record is not None and not active)
-        self.export_button.setEnabled(self._record is not None)
+        has_record = self._record is not None
+        self.export_button.setEnabled(has_record)
+        self.copy_plot_button.setEnabled(has_record)
+        self.save_figure_button.setEnabled(has_record)
+        self.origin_button.setEnabled(has_record)
+
+    def _copy_plot(self):
+        if self._record is None:
+            return
+        style, theme = _host_plot_style_and_theme(self)
+        try:
+            fig = render_global_kinetics_fit(
+                self._record,
+                wavelength_index=self._selected_wl_row,
+                plot_theme=style,
+                theme=theme,
+                lang=self._lang,
+            )
+            _copy_fit_figure(self, fig, self._lang)
+        except Exception as exc:  # noqa: BLE001
+            self.status.setText(ui_text(self._lang, "export_fit_failed").format(error=exc))
+
+    def _save_figure(self):
+        if self._record is None:
+            return
+        style, theme = _host_plot_style_and_theme(self)
+        try:
+            fig = render_global_kinetics_fit(
+                self._record,
+                wavelength_index=self._selected_wl_row,
+                plot_theme=style,
+                theme=theme,
+                lang=self._lang,
+            )
+            _save_fit_figure(self, fig, "global-kinetics-fit.png", self._lang)
+        except Exception as exc:  # noqa: BLE001
+            self.status.setText(ui_text(self._lang, "export_fit_failed").format(error=exc))
+
+    def _send_to_origin(self):
+        if self._record is None:
+            return
+        payload = origin_export.build_global_kinetics_fit_payload(
+            self._record, wavelength_index=self._selected_wl_row)
+        _send_fit_origin_payload(
+            self, "global_kinetics_fit", payload,
+            ui_text(self._lang, "global_kinetics_fit"), self._lang)
 
     def _remove_selected(self):
         if self._record is not None:
@@ -692,12 +833,16 @@ class GlobalKineticsFitDialog(QtWidgets.QDialog):
     def _export(self):
         if self._record is None:
             return
+        start_dir = prefs_mod.get_pref_dir("last_export_dir")
+        initial = (os.path.join(start_dir, "global-fit-dads.csv")
+                   if start_dir else "global-fit-dads.csv")
         path, _ = QtWidgets.QFileDialog.getSaveFileName(
-            self, self._t("Export DADS", "导出 DADS"), "global-fit-dads.csv", "CSV (*.csv)")
+            self, self._t("Export DADS", "导出 DADS"), initial, "CSV (*.csv)")
         if not path:
             return
         if not path.lower().endswith(".csv"):
             path += ".csv"
+        prefs_mod.remember_pref_dir("last_export_dir", path)
         result = self._record["result"]
         unit = self._unit(self._record["source"])
         spectra = list(result["dads"])

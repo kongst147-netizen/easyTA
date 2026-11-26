@@ -258,7 +258,8 @@ class ControlsPanel(QtWidgets.QFrame):
         top_layout.setContentsMargins(0, 0, 0, 0)
         top_layout.setSpacing(8)
 
-        self.open_csv_button = QtWidgets.QPushButton(OPEN_BUTTON_TEXT, top_row)
+        self.open_csv_button = QtWidgets.QPushButton(
+            ui_text(self._lang, "ctrl_open_file"), top_row)
         self.open_csv_button.setObjectName("open_csv_button")
         # v3.2.0：主按钮强调（QSS QPushButton[primary="true"]）；文本/信号不变。
         self.open_csv_button.setProperty("primary", True)
@@ -275,12 +276,12 @@ class ControlsPanel(QtWidgets.QFrame):
         # v3.4.1（用户需求）：右下角新增"相减"入口——选择两个文件，弹出双热图 +
         # 比例 + 差值预览对话框（A × a − B × b）。
         # v3.4.8（用户需求）：由 "−" 图标改为文字按钮（与顶行其他控件同高）。
-        self.difference_button = QtWidgets.QPushButton(DIFFERENCE_BUTTON_TEXT,
-                                                       top_row)
+        self.difference_button = QtWidgets.QPushButton(
+            ui_text(self._lang, "ctrl_difference"), top_row)
         self.difference_button.setObjectName("difference_button")
         self.difference_button.setMinimumHeight(26)
         self.difference_button.setToolTip(
-            "Scaled difference of two data sets (A × a − B × b)...")
+            ui_text(self._lang, "ctrl_difference_tip"))
         self.difference_button.setCursor(QtCore.Qt.PointingHandCursor)
         self.difference_button.clicked.connect(
             lambda _checked=False: self.difference_requested.emit())
@@ -292,7 +293,7 @@ class ControlsPanel(QtWidgets.QFrame):
         self.delete_button.setProperty("role", "icon")
         self.delete_button.setFixedSize(26, 26)
         self.delete_button.setIconSize(QtCore.QSize(17, 17))
-        self.delete_button.setToolTip("Delete selected dataset")
+        self.delete_button.setToolTip(ui_text(self._lang, "ctrl_delete_one"))
         self.delete_button.setCursor(QtCore.Qt.PointingHandCursor)
         self.delete_button.setEnabled(False)
         self.delete_button.clicked.connect(
@@ -333,7 +334,8 @@ class ControlsPanel(QtWidgets.QFrame):
         cmap_row = QtWidgets.QHBoxLayout()
         cmap_row.setContentsMargins(0, 0, 0, 0)
         cmap_row.setSpacing(8)
-        self.cmap_label = QtWidgets.QLabel("COLOR MAP", self)
+        self.cmap_label = QtWidgets.QLabel(
+            ui_text(self._lang, "ctrl_cmap_label"), self)
         self.cmap_label.setObjectName("cmap_label")
         self.cmap_combo = QtWidgets.QComboBox(self)
         self.cmap_combo.setObjectName("cmap_combo")
@@ -647,8 +649,9 @@ class ControlsPanel(QtWidgets.QFrame):
                 "QToolButton:hover { color: %s; }"
                 % (self._tokens.get("muted", "#6B7280"),
                    self._tokens.get("accent", "#2563EB")))
-            button.setToolTip("Collapse this data set"
-                              if expanded else "Show the intermediate results")
+            button.setToolTip(
+                ui_text(self._lang, "ctrl_fold_collapse") if expanded
+                else ui_text(self._lang, "ctrl_fold_expand"))
             button.move(
                 rect.left() + self.ROW_PAD
                 + int((self.EXPAND_COLUMN_WIDTH - button.width()) / 2),
@@ -711,9 +714,10 @@ class ControlsPanel(QtWidgets.QFrame):
         selected = len(self.file_list.selectedItems())
         if selected > 1:
             self.delete_button.setToolTip(
-                "Delete %d selected data sets" % selected)
+                ui_text(self._lang, "ctrl_delete_many").format(n=selected))
         else:
-            self.delete_button.setToolTip("Delete selected data set")
+            self.delete_button.setToolTip(
+                ui_text(self._lang, "ctrl_delete_one"))
 
     # ------------------------------------------------------------------ #
     # 空态 overlay
@@ -774,8 +778,14 @@ class ControlsPanel(QtWidgets.QFrame):
         self.file_count_label.setText(text)
 
     def set_language(self, lang):
-        """Retranslate the dynamic parts of the card (counter / empty state)."""
+        """Retranslate the dynamic parts of the card (buttons / counter / empty state)."""
         self._lang = lang
+        self.open_csv_button.setText(ui_text(lang, "ctrl_open_file"))
+        self.difference_button.setText(ui_text(lang, "ctrl_difference"))
+        self.difference_button.setToolTip(ui_text(lang, "ctrl_difference_tip"))
+        self.cmap_label.setText(ui_text(lang, "ctrl_cmap_label"))
+        self._update_delete_state()
+        self._sync_fold_buttons()
         self.set_file_count(len(getattr(self, "_all_files", []) or []))
         self._delegate.set_language(lang)
         self._empty_state.set_language(lang)

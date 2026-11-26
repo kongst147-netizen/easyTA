@@ -253,7 +253,9 @@ def build_menu(app):
                     handler=lambda _checked=False: app.show_pipeline_panel("chirp"))
     app._add_action(menu, "pipeline", "clear", "Clear Pipeline",
                     handler=lambda _checked=False: app.clear_pipeline())
-    advanced = menu.addMenu("Advanced")
+    advanced = menu.addMenu(ui_text(app.lang, "menu_pipeline_advanced"))
+    advanced.setObjectName("submenu_pipeline_advanced")
+    app._menus["pipeline_advanced"] = advanced
     app._add_action(advanced, "pipeline", "replay", "Rebuild Results",
                     handler=lambda _checked=False: app.replay_pipeline(keep_view=True))
     app._add_action(advanced, "pipeline", "apply_to_new_files",
@@ -445,24 +447,111 @@ def build_menu(app):
     menubar.setCornerWidget(app.lang_button, QtCore.Qt.TopRightCorner)
 
 
+_RETRANSLATABLE_MENUS = (
+    ("file", "menu_file"),
+    ("project", "menu_project"),
+    ("pipeline", "menu_pipeline"),
+    ("analysis", "menu_analysis"),
+    ("retain", "menu_retain"),
+    ("settings", "menu_settings"),
+    ("pipeline_advanced", "menu_pipeline_advanced"),
+)
+
+_RETRANSLATABLE_ACTIONS = (
+    ("action_file_open", "act_file_open"),
+    ("action_file_open_pipeline", "act_file_open_pipeline"),
+    ("action_file_open_recent", "open_recent"),
+    ("action_file_save_pipeline", "act_file_save_pipeline"),
+    ("action_file_save_pipeline_as", "save_pipeline_as"),
+    ("action_file_export_spectrum", "act_file_export_spectrum"),
+    ("action_file_export_kinetics", "act_file_export_kinetics"),
+    ("action_file_save_heatmap", "act_file_save_heatmap"),
+    ("action_file_export_plots_new_ppt", "act_file_export_plots_new_ppt"),
+    ("action_file_export_plots_existing_ppt", "act_file_export_plots_existing_ppt"),
+    ("action_file_export_full_dataset", "act_file_export_full_dataset"),
+    ("action_file_exit", "act_file_exit"),
+    ("action_project_new", "act_project_new"),
+    ("action_project_open", "act_project_open"),
+    ("action_project_save", "act_project_save"),
+    ("action_project_save_as", "act_project_save_as"),
+    ("action_pipeline_undo", "act_pipeline_undo"),
+    ("action_pipeline_redo", "act_pipeline_redo"),
+    ("action_pipeline_show_panel", "act_pipeline_show_panel"),
+    ("action_pipeline_apply_chirp", "act_pipeline_apply_chirp"),
+    ("action_pipeline_clear", "act_pipeline_clear"),
+    ("action_pipeline_replay", "act_pipeline_replay"),
+    ("action_pipeline_apply_to_new_files", "act_pipeline_apply_to_new_files"),
+    ("action_analysis_average_multiple", "act_analysis_average_multiple"),
+    ("action_analysis_sum_multiple", "act_analysis_sum_multiple"),
+    ("action_analysis_subtract_multiple", "act_analysis_subtract_multiple"),
+    ("action_analysis_average_kinetics", "act_analysis_average_kinetics"),
+    ("action_analysis_average_spectrum", "act_analysis_average_spectrum"),
+    ("action_analysis_kinetics_fit", "kinetics_fit"),
+    ("action_analysis_global_kinetics_fit", "global_kinetics_fit"),
+    ("action_analysis_chirp_correction", "act_analysis_chirp_correction"),
+    ("action_analysis_heatmap_mode", "act_analysis_heatmap_mode"),
+    ("action_analysis_heatmap_mode_common", "act_analysis_heatmap_mode_common"),
+    ("action_analysis_heatmap_mode_per_wavelength", "act_analysis_heatmap_mode_per_wavelength"),
+    ("action_analysis_heatmap_time_axis_scale", "act_analysis_heatmap_time_axis_scale"),
+    ("action_analysis_heatmap_time_axis_scale_logarithmic", "act_analysis_heatmap_time_axis_scale_logarithmic"),
+    ("action_analysis_heatmap_time_axis_scale_linear", "act_analysis_heatmap_time_axis_scale_linear"),
+    ("action_analysis_manual_chirp_fit", "act_analysis_manual_chirp_fit"),
+    ("action_analysis_background_correction", "act_analysis_background_correction"),
+    ("action_analysis_time_zero_correction", "act_analysis_time_zero_correction"),
+    ("action_analysis_smooth_data", "act_analysis_smooth_data"),
+    ("action_retain_retain_kinetics", "act_retain_retain_kinetics"),
+    ("action_retain_retain_spectrum", "act_retain_retain_spectrum"),
+    ("action_retain_remove_current_kinetics", "act_retain_remove_current_kinetics"),
+    ("action_retain_remove_current_spectrum", "act_retain_remove_current_spectrum"),
+    ("action_retain_remove_last_kinetics", "act_retain_remove_last_kinetics"),
+    ("action_retain_remove_last_spectrum", "act_retain_remove_last_spectrum"),
+    ("action_retain_clear_kinetics", "act_retain_clear_kinetics"),
+    ("action_retain_clear_spectra", "act_retain_clear_spectra"),
+    ("action_retain_show_all", "act_retain_show_all"),
+    ("action_settings_signal_unit", "act_settings_signal_unit"),
+    ("action_settings_signal_unit_od", "act_settings_signal_unit_od"),
+    ("action_settings_signal_unit_mod", "act_settings_signal_unit_mod"),
+    ("action_settings_wavelength_unit", "act_settings_wavelength_unit"),
+    ("action_settings_wavelength_unit_nm", "act_settings_wavelength_unit_nm"),
+    ("action_settings_wavelength_unit_ev", "act_settings_wavelength_unit_ev"),
+    ("action_settings_plot_style", "act_settings_plot_style"),
+    ("action_settings_plot_style_original_modern", "act_settings_plot_style_original_modern"),
+    ("action_settings_plot_style_nature_classic", "act_settings_plot_style_nature_classic"),
+    ("action_settings_plot_style_nature_bright", "act_settings_plot_style_nature_bright"),
+    ("action_settings_plot_style_nature_muted", "act_settings_plot_style_nature_muted"),
+    ("action_settings_theme", "act_settings_theme"),
+    ("action_settings_theme_light", "act_settings_theme_light"),
+    ("action_settings_theme_dark", "act_settings_theme_dark"),
+    ("action_settings_language", "act_settings_language"),
+    ("action_settings_language_en", "act_settings_language_en"),
+    ("action_settings_language_zh", "act_settings_language_zh"),
+    ("action_settings_show_legend", "act_settings_show_legend"),
+    ("action_settings_clear_spectra", "act_settings_clear_spectra"),
+    ("action_settings_clear_kinetics", "act_settings_clear_kinetics"),
+)
+
+
 def retranslate_menus(app):
-    """Refresh language-dependent dynamic menu actions."""
+    """Refresh all top-level menus, submenus, actions, tooltips, and MRU entries."""
     lang = getattr(app, "lang", "EN")
-    kfit = getattr(app, "_kinetics_fit_action", None)
-    if kfit is not None:
-        kfit.setText(ui_text(lang, "kinetics_fit"))
-    gfit = getattr(app, "_global_kinetics_fit_action", None)
-    if gfit is not None:
-        gfit.setText(ui_text(lang, "global_kinetics_fit"))
-    recent_cascade = app._actions.get("action_file_open_recent")
-    if recent_cascade is not None:
-        recent_cascade.setText(ui_text(lang, "open_recent"))
+    for menu_key, text_key in _RETRANSLATABLE_MENUS:
+        menu = getattr(app, "_menus", {}).get(menu_key)
+        if menu is not None:
+            menu.setTitle(ui_text(lang, text_key))
+    actions = getattr(app, "_actions", {})
+    for obj_name, text_key in _RETRANSLATABLE_ACTIONS:
+        act = actions.get(obj_name)
+        if act is not None:
+            act.setText(ui_text(lang, text_key))
+            sub = act.menu()
+            if sub is not None:
+                sub.setTitle(ui_text(lang, text_key))
+    legend_act = actions.get("action_settings_show_legend")
+    if legend_act is not None:
+        legend_act.setToolTip(ui_text(lang, "act_settings_show_legend_tooltip"))
     recent_menu = getattr(app, "_recent_menu", None)
     if recent_menu is not None:
         recent_menu.setTitle(ui_text(lang, "open_recent"))
-    save_as = app._actions.get("action_file_save_pipeline_as")
-    if save_as is not None:
-        save_as.setText(ui_text(lang, "save_pipeline_as"))
     rebuild_recent_menu(app)
 
 

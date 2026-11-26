@@ -29,6 +29,7 @@ from PySide6 import QtWidgets
 
 from ...core.kernel import COMBINE_OPS, TIME_AXIS_TOLERANCE_PS
 from . import DialogBase, parent_window, strings
+from ..strings import ui_text
 
 TITLE = "Apply Pipeline to New Files"
 RUN_LABEL = "▶ Run"
@@ -41,30 +42,31 @@ class BatchDialog(DialogBase):
 
     def __init__(self, parent, app, paths=None, source_ids=None):
         table = strings(app)
+        lang = getattr(app, "lang", "EN")
         self._table = table
+        self._lang = lang
         self.app = app
         self._paths = [str(path) for path in (paths or [])]
         self._source_ids = [str(value) for value in (source_ids or [])]
         need = len(self._source_ids)
-        subtitle = ("%d pipeline step(s) will be applied to the selected files. "
-                    "One run consumes %d source CSV file(s)."
-                    % (len(app.pipeline), need))
-        super().__init__(parent, TITLE, subtitle, resizable=True,
-                         minsize=(700, 520))
+        subtitle = ui_text(lang, "batch_sub").format(
+            steps=len(app.pipeline), need=need)
+        super().__init__(parent, ui_text(lang, "batch_title"), subtitle,
+                         resizable=True, minsize=(700, 520))
         self.setObjectName(self.OBJECT_NAME)
         self._need = need
 
         # ---- Grouping（v1 三个单选；默认 recorded 当 need>1）----
-        group_box = QtWidgets.QGroupBox("Grouping", self)
+        group_box = QtWidgets.QGroupBox(ui_text(lang, "batch_grouping"), self)
         group_layout = QtWidgets.QVBoxLayout(group_box)
         self._group_modes = {}
         self._group_buttons = {}
         group_default = "recorded" if need > 1 else "single"
         options = (
-            ("single", "One file per run", "batch_group_single"),
-            ("recorded", "%d file(s) per run (as recorded)" % need,
+            ("single", ui_text(lang, "batch_group_single"), "batch_group_single"),
+            ("recorded", ui_text(lang, "batch_group_recorded").format(need=need),
              "batch_group_recorded"),
-            ("all", "All selected files in one run", "batch_group_all"),
+            ("all", ui_text(lang, "batch_group_all"), "batch_group_all"),
         )
         self._group_group = QtWidgets.QButtonGroup(group_box)
         for mode, label, object_name in options:
@@ -89,33 +91,34 @@ class BatchDialog(DialogBase):
                 current_tolerance = params["time_tolerance"]
             if params.get("resample") == "linear":
                 recorded_resample = True
-        tolerance_box = QtWidgets.QGroupBox("Grid Tolerance / Resampling", self)
+        tolerance_box = QtWidgets.QGroupBox(
+            ui_text(lang, "batch_tolerance_group"), self)
         tolerance_layout = QtWidgets.QVBoxLayout(tolerance_box)
         tolerance_row = QtWidgets.QHBoxLayout()
         tolerance_row.setContentsMargins(0, 0, 0, 0)
         tolerance_row.addWidget(QtWidgets.QLabel(
-            "Combining accepts time axes within (ps):", tolerance_box))
+            ui_text(lang, "batch_tol_prompt"), tolerance_box))
         self.tolerance_edit = QtWidgets.QLineEdit(
             "%g" % current_tolerance, tolerance_box)
         self.tolerance_edit.setObjectName("batch_tolerance_edit")
         self.tolerance_edit.setFixedWidth(90)
         tolerance_row.addWidget(self.tolerance_edit)
         note = QtWidgets.QLabel(
-            "(wavelength axis must still match exactly)", tolerance_box)
+            ui_text(lang, "batch_tol_note"), tolerance_box)
         note.setStyleSheet("color: #64748B;")
         tolerance_row.addWidget(note)
         tolerance_row.addStretch(1)
         tolerance_layout.addLayout(tolerance_row)
         self.resample_check = QtWidgets.QCheckBox(
-            "Otherwise linear-interpolate onto the first file's time axis",
-            tolerance_box)
+            ui_text(lang, "batch_resample"), tolerance_box)
         self.resample_check.setObjectName("batch_resample_check")
         self.resample_check.setChecked(bool(recorded_resample))
         tolerance_layout.addWidget(self.resample_check)
         self.body_layout.addWidget(tolerance_box)
 
         # ---- Output Folder（v1 默认第一个输入文件的目录；必须已存在）----
-        output_box = QtWidgets.QGroupBox("Output Folder", self)
+        output_box = QtWidgets.QGroupBox(
+            ui_text(lang, "batch_outdir_group"), self)
         output_layout = QtWidgets.QHBoxLayout(output_box)
         output_layout.setContentsMargins(8, 6, 8, 6)
         default_outdir = (os.path.dirname(self._paths[0])
@@ -123,21 +126,24 @@ class BatchDialog(DialogBase):
         self.outdir_edit = QtWidgets.QLineEdit(default_outdir, output_box)
         self.outdir_edit.setObjectName("batch_outdir_edit")
         output_layout.addWidget(self.outdir_edit, 1)
-        self.browse_button = QtWidgets.QPushButton("Browse...", output_box)
+        self.browse_button = QtWidgets.QPushButton(
+            ui_text(lang, "batch_browse"), output_box)
         self.browse_button.setObjectName("batch_browse_button")
         self.browse_button.clicked.connect(self._choose_outdir)
         output_layout.addWidget(self.browse_button)
         self.body_layout.addWidget(output_box)
 
         self.files_label = QtWidgets.QLabel(
-            "%d file(s) selected; the suffix chain is '%s'."
-            % (len(self._paths), app._pipeline_suffix_chain() or "(none)"),
+            ui_text(lang, "batch_files_summary").format(
+                n=len(self._paths),
+                chain=app._pipeline_suffix_chain() or ui_text(lang, "batch_chain_none")),
             self)
         self.files_label.setObjectName("batch_files_label")
         self.body_layout.addWidget(self.files_label)
 
         # ---- Progress（v1 内联 determinate 进度条 + 当前文件名/计数）----
-        progress_box = QtWidgets.QGroupBox("Progress", self)
+        progress_box = QtWidgets.QGroupBox(
+            ui_text(lang, "batch_progress_group"), self)
         progress_layout = QtWidgets.QVBoxLayout(progress_box)
         self.progress_bar = QtWidgets.QProgressBar(progress_box)
         self.progress_bar.setObjectName("batch_progress_bar")
@@ -145,17 +151,19 @@ class BatchDialog(DialogBase):
         self.progress_bar.setMaximum(max(1, len(self._paths)))
         self.progress_bar.setValue(0)
         progress_layout.addWidget(self.progress_bar)
-        self.progress_label = QtWidgets.QLabel("Idle.", progress_box)
+        self.progress_label = QtWidgets.QLabel(
+            ui_text(lang, "batch_idle"), progress_box)
         self.progress_label.setObjectName("batch_progress_label")
         self.progress_label.setWordWrap(True)
         progress_layout.addWidget(self.progress_label)
         self.body_layout.addWidget(progress_box, 1)
 
+        run_label = ui_text(lang, "batch_run_btn")
         self.add_footer_buttons([
             (table["cancel"], self.cancel, False),
-            (RUN_LABEL, self.run_now, True),
+            (run_label, self.run_now, True),
         ])
-        self._run_button = self.footer_buttons[RUN_LABEL]
+        self._run_button = self.footer_buttons[run_label]
         self._cancel_button = self.footer_buttons[table["cancel"]]
 
     # ------------------------------------------------------------------ #
@@ -197,7 +205,7 @@ class BatchDialog(DialogBase):
 
     def _choose_outdir(self):
         directory = QtWidgets.QFileDialog.getExistingDirectory(
-            self, "Output Folder", self.outdir())
+            self, ui_text(self._lang, "batch_outdir_group"), self.outdir())
         if directory:
             self.outdir_edit.setText(directory)
 
@@ -232,28 +240,25 @@ class BatchDialog(DialogBase):
     def run_now(self, confirm=True):
         """Run the recorded pipeline over the selected files (v1 run)。"""
         if not self._paths:
-            return self._fail("No input files selected.")
+            return self._fail(ui_text(self._lang, "batch_no_files"))
         outdir = self.outdir()
         if not outdir or not os.path.isdir(outdir):
-            return self._fail("Please choose an existing output folder.")
+            return self._fail(ui_text(self._lang, "batch_no_outdir"))
         tolerance = self.tolerance_value()
         if tolerance is None or tolerance < 0:
-            return self._fail(
-                "The grid tolerance must be a positive number of ps.")
+            return self._fail(ui_text(self._lang, "batch_bad_tol"))
         mode = self.group_mode()
         if mode == "single" and self._need > 1 and confirm:
             answer = QtWidgets.QMessageBox.question(
-                self, "Batch Pipeline",
-                "The recorded pipeline needs %d files per run, but the "
-                "grouping is one file per run. Every run will fail. Continue?"
-                % self._need)
+                self, ui_text(self._lang, "batch_confirm_title"),
+                ui_text(self._lang, "batch_confirm_body").format(need=self._need))
             if answer != QtWidgets.QMessageBox.Yes:
                 return None
         groups, _notes = self.app._group_paths(
             self._paths, self._need, mode)
         self.progress_bar.setMaximum(max(1, len(groups)))
         self.progress_bar.setValue(0)
-        self.progress_label.setText("Starting ...")
+        self.progress_label.setText(ui_text(self._lang, "batch_starting"))
         self.set_status("")
         return self._finish(mode, outdir, tolerance)
 

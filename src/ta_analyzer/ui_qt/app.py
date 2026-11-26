@@ -116,7 +116,7 @@ class QtApp(QtWidgets.QMainWindow):
     # Origin 导出在后台线程完成；用 Qt 信号回主线程收尾（跨线程安全）
     origin_export_finished = QtCore.Signal(object)
 
-    def __init__(self, parent=None, theme_mode=None, lang="EN", load_paths=None):
+    def __init__(self, parent=None, theme_mode=None, lang=None, load_paths=None):
         super().__init__(parent)
         self.state = AppState()
         self.data = self.state.data
@@ -125,11 +125,19 @@ class QtApp(QtWidgets.QMainWindow):
         self.retained = self.state.retained
         self.pipeline_state = self.state.pipeline
         self.L = L                     # v1 对话框按 app.L[app.lang] 取文案
-        self.lang = lang if lang in L else "EN"
+        user_prefs = prefs_mod.load_user_prefs()
+        self._startup_prefs = user_prefs
+        resolved_lang = user_prefs["lang"] if lang is None else lang
+        self.lang = resolved_lang if resolved_lang in L else "EN"
         self.state.lang = self.lang
-        initial_theme = preferred_theme() if theme_mode is None else theme_mode
+        initial_theme = user_prefs["theme"] if theme_mode is None else theme_mode
         self.theme_mode = normalize_theme(initial_theme)
         self.state.theme = self.theme_mode
+        self.view.unit_scale = user_prefs["unit_scale"]
+        self.view.wl_mode = user_prefs["wl_mode"]
+        from .theme import CMAP_CHOICES
+        if user_prefs["default_cmap"] in CMAP_CHOICES:
+            self.view.cmap_name = user_prefs["default_cmap"]
         self._actions = {}
         self._menus = {}
         self._theme_actions = {}
@@ -148,10 +156,8 @@ class QtApp(QtWidgets.QMainWindow):
         self._chirp_main_view_snapshot = None
         self._batch_dialog = None
         self._toast_text = None
-        # v3.8.1：Settings -> Show Legends 全局图例开关（不写入项目/偏好）
-        self._legend_visible = True
-        # B6 gap-ui：Plot Style 四模式 + 归一化冻结比例缓存 + Box 框选状态
-        self.plot_style = "Original Modern"
+        self._legend_visible = bool(user_prefs["show_legends"])
+        self.plot_style = user_prefs["plot_style"]
         self._plot_style_actions = {}
         # 动力学与光谱分别保存参考点及逐曲线比例。
         self.kinetics_norm = normalization_mod.empty_state()
@@ -191,12 +197,17 @@ class QtApp(QtWidgets.QMainWindow):
         self._connect_panels()
         menus_shortcuts.install_shortcuts(self)
         self.set_theme(self.theme_mode, persist=False)
+        self.controls_panel.set_cmap(self.view.cmap_name)
+        self._sync_unit_actions()
+        self._sync_wl_actions()
+        self._sync_plot_style_actions()
+        self._sync_language_actions()
+        self.set_legends_visible(self._legend_visible, persist=False)
         self._retranslate()
         self.redraw_all()
         if load_paths:
             self.load_paths(list(load_paths), show_errors=False)
         self._mark_workspace_clean()
-        self._sync_plot_style_actions()
         smoke_hooks.attach(self)
 
     # ------------------------------------------------------------------ #
@@ -270,10 +281,24 @@ class QtApp(QtWidgets.QMainWindow):
         return menus_shortcuts.rebuild_recent_menu(self)
 
     def closeEvent(self, event):
-        """关闭主窗口前检查未保存修改，并收起独立图例浮窗。"""
+        """关闭主窗口前检查未保存修改，保存窗口几何状态并收起独立图例浮窗。"""
         if not self._confirm_discard_or_save():
             event.ignore()
             return
+        try:
+            maximized = bool(self.isMaximized())
+            rect = self.normalGeometry() if maximized else self.geometry()
+            if not rect.isValid() or rect.width() <= 0 or rect.height() <= 0:
+                rect = QtCore.QRect(self.pos(), self.size())
+            prefs_mod.write_prefs(window_geometry={
+                "x": int(rect.x()),
+                "y": int(rect.y()),
+                "width": int(rect.width()),
+                "height": int(rect.height()),
+                "maximized": maximized,
+            })
+        except Exception:       # noqa: BLE001 - 关闭窗口时写入失败不阻断退出
+            pass
         self._close_kinetics_fit_dialog()
         self._close_global_kinetics_fit_dialog()
         for panel in (getattr(self, "tr_panel", None),
@@ -322,11 +347,43 @@ class QtApp(QtWidgets.QMainWindow):
         return cls.MIN_WINDOW_WIDTH, cls.MIN_WINDOW_HEIGHT
 
     def _apply_initial_geometry(self):
-        width, height = self._initial_size()
         self.setMinimumSize(self.MIN_WINDOW_WIDTH, self.MIN_WINDOW_HEIGHT)
+        geom = getattr(self, "_startup_prefs", {}).get("window_geometry")
+        if self._geometry_fits_any_screen(geom):
+            w = max(self.MIN_WINDOW_WIDTH, int(geom["width"]))
+            h = max(self.MIN_WINDOW_HEIGHT, int(geom["height"]))
+            self.setGeometry(int(geom["x"]), int(geom["y"]), w, h)
+            self._frame_centered = True
+            if geom.get("maximized"):
+                self.setWindowState(self.windowState() | QtCore.Qt.WindowMaximized)
+            return
+        width, height = self._initial_size()
         self.resize(width, height)
         self._frame_centered = False
         self._center_frame()
+
+    @staticmethod
+    def _geometry_fits_any_screen(geom):
+        if not isinstance(geom, dict):
+            return False
+        try:
+            rect = QtCore.QRect(
+                int(geom["x"]), int(geom["y"]),
+                int(geom["width"]), int(geom["height"]),
+            )
+        except (KeyError, TypeError, ValueError):
+            return False
+        if rect.width() < 320 or rect.height() < 240:
+            return False
+        screens = QtGui.QGuiApplication.screens() or []
+        if not screens:
+            return True
+        for screen in screens:
+            avail = screen.availableGeometry()
+            inter = avail.intersected(rect)
+            if inter.width() >= 100 and inter.height() >= 80:
+                return True
+        return False
 
     def _center_frame(self):
         """Center the native frame (not the client rect) on the usable screen."""
@@ -534,13 +591,15 @@ class QtApp(QtWidgets.QMainWindow):
     def _on_plot_style_action(self, style_name, _checked=False):
         self.set_plot_style(style_name)
 
-    def set_plot_style(self, style_name):
+    def set_plot_style(self, style_name, persist=True):
         """切换 Plot Style 并全量重绘（v1 _on_plot_theme_changed）。"""
         from .plotting import PLOT_STYLE_NAMES
 
         if style_name not in PLOT_STYLE_NAMES:
             return
         self.plot_style = style_name
+        if persist:
+            prefs_mod.write_prefs(plot_style=self.plot_style)
         self._sync_plot_style_actions()
         colors = self._plot_spec()
         pg.setConfigOptions(background=colors["axes_bg"],
@@ -563,9 +622,11 @@ class QtApp(QtWidgets.QMainWindow):
         """Settings -> Show Legends（v3.8.1）：勾选 = 显示图例。"""
         self.set_legends_visible(bool(checked))
 
-    def set_legends_visible(self, visible):
+    def set_legends_visible(self, visible, persist=True):
         """显示或隐藏两张浮窗图例。"""
         self._legend_visible = bool(visible)
+        if persist:
+            prefs_mod.write_prefs(show_legends=self._legend_visible)
         action = self._actions.get("action_settings_show_legend")
         if action is not None and action.isChecked() != self._legend_visible:
             action.blockSignals(True)
@@ -584,12 +645,14 @@ class QtApp(QtWidgets.QMainWindow):
         self.set_legends_visible(True)
         panel.show_floating_legend()
 
-    def set_language(self, lang):
-        """Switch interface language (menus stay English, difference D3)."""
+    def set_language(self, lang, persist=True):
+        """Switch interface language and persist preference when requested."""
         if lang not in L:
             return
         self.lang = lang
         self.state.lang = lang
+        if persist:
+            prefs_mod.write_prefs(lang=self.lang)
         self._retranslate()
 
     def _toggle_language(self):
@@ -616,6 +679,12 @@ class QtApp(QtWidgets.QMainWindow):
             "Switch language / 切换语言 (current: %s)" % self.lang)
         self.lang_button.setAccessibleName(
             "Language switch (current: %s)" % self.lang)
+        for dlg in (self._kinetics_fit_dialog, self._global_kinetics_fit_dialog):
+            if dlg is not None and callable(getattr(dlg, "set_language", None)):
+                try:
+                    dlg.set_language(self.lang)
+                except RuntimeError:
+                    pass
         if self.data.dataset is not None:
             self.redraw_all()
 
@@ -625,10 +694,13 @@ class QtApp(QtWidgets.QMainWindow):
     def open_files(self, _checked=False, paths=None):
         """File→Open：多选数据文件（CSV/UFS）；也可由拖放/测试传入 paths。"""
         if paths is None:
+            start_dir = prefs_mod.get_pref_dir("last_open_dir")
             paths, _selected = QtWidgets.QFileDialog.getOpenFileNames(
-                self, "Select Transient Absorption Data File", "",
+                self, ui_text(self.lang, "open_csv_file_title"), start_dir,
                 "Data files (*.csv *.ufs);;CSV files (*.csv);;"
                 "UFS files (*.ufs);;All files (*.*)")
+            if paths:
+                prefs_mod.remember_pref_dir("last_open_dir", paths[0])
         return self.load_paths(paths)
 
     def load_paths(self, paths, show_errors=True):
@@ -1950,6 +2022,7 @@ class QtApp(QtWidgets.QMainWindow):
     # ------------------------------------------------------------------ #
     def _on_cmap_selected(self, name):
         self.view.cmap_name = str(name)
+        prefs_mod.write_prefs(default_cmap=self.view.cmap_name)
         self.controls_panel.set_cmap(self.view.cmap_name)
         self.heat_panel.set_cmap(self.view.cmap_name)
         if self.data.dataset is not None:
@@ -1963,6 +2036,7 @@ class QtApp(QtWidgets.QMainWindow):
             return
         ratio = new_scale / old_scale
         self.view.unit_scale = new_scale
+        prefs_mod.write_prefs(unit_scale=self.view.unit_scale)
         ranges = self.ranges
         if ranges.vmin is not None:
             ranges.vmin *= ratio
@@ -1990,6 +2064,7 @@ class QtApp(QtWidgets.QMainWindow):
 
     def _on_wl_mode_action(self, mode, _checked=False):
         self.view.wl_mode = "eV" if str(mode).lower() == "ev" else "nm"
+        prefs_mod.write_prefs(wl_mode=self.view.wl_mode)
         self._sync_wl_actions()
         if self.data.dataset is not None:
             self.redraw_heatmap()
@@ -2595,12 +2670,17 @@ class QtApp(QtWidgets.QMainWindow):
             return None
         return times, np.where(mask, predicted * (scale / saved_scale), np.nan), label
 
-    def _render_kinetics_fit_overlays(self, colors):
+    def _active_kinetics_fit_overlays(self):
+        """Build active fit overlay (times, y, label) tuples shared by screen & export."""
         active = [record for record in self.state.kinetics_fits if record.get("overlay")]
-        curves = ({key: rest for key, *rest in self._visible_kinetics_fit_curves()}
-                  if active else {})
-        overlays = [item for record in active
-                    if (item := self._kinetics_fit_overlay(record, curves)) is not None]
+        if not active:
+            return []
+        curves = {key: rest for key, *rest in self._visible_kinetics_fit_curves()}
+        return [item for record in active
+                if (item := self._kinetics_fit_overlay(record, curves)) is not None]
+
+    def _render_kinetics_fit_overlays(self, colors):
+        overlays = self._active_kinetics_fit_overlays()
         self.tr_panel.render_fit_overlays(overlays, self.state, colors)
 
     def _kinetics_fit_history(self):
@@ -3733,10 +3813,13 @@ class QtApp(QtWidgets.QMainWindow):
                 "The pipeline does not reference any source CSV file.")
             return None
         if paths is None:
+            start_dir = prefs_mod.get_pref_dir("last_open_dir")
             paths, _selected = QtWidgets.QFileDialog.getOpenFileNames(
-                self, "Select New Data Files for the Pipeline", "",
+                self, ui_text(self.lang, "act_pipeline_apply_to_new_files"), start_dir,
                 "Data files (*.csv *.ufs);;CSV files (*.csv);;"
                 "UFS files (*.ufs);;All files (*.*)")
+            if paths:
+                prefs_mod.remember_pref_dir("last_open_dir", paths[0])
         if not paths:
             return None
         return self._open_batch_dialog(list(paths), source_ids)
@@ -4128,7 +4211,7 @@ class QtApp(QtWidgets.QMainWindow):
         """
         if hi is None and hasattr(lo, "__len__") and len(lo) == 2:
             lo, hi = float(lo[0]), float(lo[1])
-        dialog = _RangeDialog(parent or self, title, float(lo), float(hi))
+        dialog = _RangeDialog(parent or self, title, float(lo), float(hi), lang=self.lang)
         self._polish_dialog(dialog)
         if dialog.exec() != QtWidgets.QDialog.Accepted:
             return None
@@ -4965,17 +5048,17 @@ class QtApp(QtWidgets.QMainWindow):
             fit_action = menu.addAction(ui_text(self.lang, "kinetics_fit"),
                                         self.open_kinetics_fit_dialog)
             fit_action.setEnabled(self._kinetics_fit_enabled())
-            menu.addAction("Retain Current Kinetics  (Ctrl+X)",
+            menu.addAction(ui_text(self.lang, "ctx_retain_kinetics"),
                            self.retain_kinetics)
             menu.addSeparator()
             self._add_normalization_menu(menu, "tr")
-            axis_menu = menu.addMenu("Kinetics Time Axis")
-            common = axis_menu.addAction("Common t")
+            axis_menu = menu.addMenu(ui_text(self.lang, "ctx_kinetics_time_axis"))
+            common = axis_menu.addAction(ui_text(self.lang, "ctx_common_t"))
             common.setCheckable(True)
             common.setChecked(self.chirp_kinetics_mode == "common")
             common.triggered.connect(
                 lambda _checked=False: self._on_chirp_mode_action("common"))
-            per = axis_menu.addAction("Per-wavelength t")
+            per = axis_menu.addAction(ui_text(self.lang, "ctx_per_wl_t"))
             per.setCheckable(True)
             per.setChecked(self.chirp_kinetics_mode == "individual")
             per.setEnabled(self._individual_times_available())
@@ -4984,15 +5067,15 @@ class QtApp(QtWidgets.QMainWindow):
             menu.addSeparator()
             if getattr(self.tr_panel, "legend_window", None) is not None:
                 menu.addAction(
-                    "Show Legend Window",
+                    ui_text(self.lang, "ctx_show_legend_window"),
                     lambda _checked=False: self.show_legend_window("tr"))
         elif which == "spectrum":
-            menu.addAction("Retain Current Spectrum  (Ctrl+S)",
+            menu.addAction(ui_text(self.lang, "ctx_retain_spectrum"),
                            self.retain_spectrum)
             menu.addSeparator()
             self._add_normalization_menu(menu, "bl")
             menu.addSeparator()
-            menu.addAction("Show Legend Window",
+            menu.addAction(ui_text(self.lang, "ctx_show_legend_window"),
                            lambda: self.show_legend_window("bl"))
         elif which == "heatmap":
             fit_action = menu.addAction(ui_text(self.lang, "global_kinetics_fit"),
@@ -5002,51 +5085,55 @@ class QtApp(QtWidgets.QMainWindow):
                                         self.heat_panel.reset_zoom)
             reset_zoom.setEnabled(self.heat_panel.can_reset_zoom())
             menu.addSeparator()
-            axis_menu = menu.addMenu("Heatmap Time Axis")
-            common = axis_menu.addAction("Common time axis (interpolated)")
+            axis_menu = menu.addMenu(ui_text(self.lang, "ctx_heatmap_time_axis"))
+            common = axis_menu.addAction(
+                ui_text(self.lang, "act_analysis_heatmap_mode_common"))
             common.setCheckable(True)
             common.setChecked(self.view.heatmap_mode == "common")
             common.triggered.connect(
                 lambda _checked=False: self._on_heatmap_mode_action("common"))
             per = axis_menu.addAction(
-                "Per-wavelength time axis (no interpolation)")
+                ui_text(self.lang, "act_analysis_heatmap_mode_per_wavelength"))
             per.setCheckable(True)
             per.setChecked(self.view.heatmap_mode == "individual")
             per.setEnabled(self._individual_times_available())
             per.triggered.connect(
                 lambda _checked=False: self._on_heatmap_mode_action(
                     "individual"))
-            scale_menu = menu.addMenu("Time Axis Scale")
-            log_action = scale_menu.addAction("Logarithmic (default)")
+            scale_menu = menu.addMenu(ui_text(self.lang, "ctx_time_axis_scale"))
+            log_action = scale_menu.addAction(
+                ui_text(self.lang, "act_analysis_heatmap_time_axis_scale_logarithmic"))
             log_action.setCheckable(True)
             log_action.setChecked(self.view.heatmap_time_scale == "log")
             log_action.triggered.connect(
                 lambda _checked=False: self._on_heatmap_scale_action("log"))
-            lin_action = scale_menu.addAction("Linear")
+            lin_action = scale_menu.addAction(
+                ui_text(self.lang, "act_analysis_heatmap_time_axis_scale_linear"))
             lin_action.setCheckable(True)
             lin_action.setChecked(self.view.heatmap_time_scale == "linear")
             lin_action.triggered.connect(
                 lambda _checked=False: self._on_heatmap_scale_action("linear"))
             menu.addSeparator()
-            menu.addAction("Copy to Clipboard", self._copy_heatmap)
-            menu.addAction("Copy Selection", self._copy_selection)
+            menu.addAction(ui_text(self.lang, "ctx_copy_clipboard"), self._copy_heatmap)
+            menu.addAction(ui_text(self.lang, "ctx_copy_selection"), self._copy_selection)
             menu.addSeparator()
             menu.addAction(
-                "Export Data to Origin...",
+                ui_text(self.lang, "ctx_export_origin"),
                 lambda: self._export_data_to_origin("heatmap"))
             self._add_plot_image_actions(menu, which)
             return menu
         else:
             return menu
         smooth_action = menu.addAction(
-            "Smooth Data...", lambda _checked=False: self.open_smooth_dialog(which))
+            ui_text(self.lang, "ctx_smooth_data"),
+            lambda _checked=False: self.open_smooth_dialog(which))
         smooth_action.setEnabled(self.data.dataset is not None)
         copy_method = (self._copy_kinetics if which == "kinetics"
                        else self._copy_spectrum)
-        menu.addAction("Copy to Clipboard", copy_method)
+        menu.addAction(ui_text(self.lang, "ctx_copy_clipboard"), copy_method)
         menu.addSeparator()
         menu.addAction(
-            "Export Data to Origin...",
+            ui_text(self.lang, "ctx_export_origin"),
             lambda: self._export_data_to_origin(which))
         self._add_plot_image_actions(menu, which)
         return menu
@@ -5063,39 +5150,39 @@ class QtApp(QtWidgets.QMainWindow):
         copy.setEnabled(has_data)
 
     def _add_normalization_menu(self, menu, which):
-        norm = QtWidgets.QMenu("Normalize", menu)
+        norm = QtWidgets.QMenu(ui_text(self.lang, "ctx_norm_menu"), menu)
         menu.addMenu(norm)
         if which == "tr":
             coordinate = self._normalization_time()
-            axis = "Time"
+            axis = ui_text(self.lang, "ctx_norm_axis_time")
+            unavail_key = "ctx_norm_unavail_time"
             selected = self.retained.tr_selected
             reference = "%.4g ps"
             apply = self.normalize_kinetics_at_selection
             clear = self.clear_kinetics_normalization
         else:
             coordinate = self._normalization_wavelength()
-            axis = "Wavelength"
+            axis = ui_text(self.lang, "ctx_norm_axis_wl")
+            unavail_key = "ctx_norm_unavail_wl"
             selected = self.retained.bl_selected
             reference = "%.6g nm"
             apply = self.normalize_spectrum_at_selection
             clear = self.clear_spectrum_normalization
         if coordinate is None:
-            action = norm.addAction(
-                "Unavailable: No reference %s selected" % axis.lower())
+            action = norm.addAction(ui_text(self.lang, unavail_key))
             action.setEnabled(False)
         else:
             count = len(self._normalize_targets(which))
-            scope = "selected" if selected else "visible"
-            label = "At Selected %s (%s) — %d %s curve(s)" % (
-                axis, reference % coordinate, count, scope)
+            scope = ui_text(self.lang, "ctx_norm_scope_selected" if selected else "ctx_norm_scope_visible")
+            label = ui_text(self.lang, "ctx_norm_at_selected").format(
+                axis=axis, coord=reference % coordinate, count=count, scope=scope)
             if count:
                 norm.addAction(label, apply)
             else:
-                reason = ("No selected curves are visible" if selected
-                          else "No curves are visible")
+                reason = ui_text(self.lang, "ctx_norm_no_sel_vis" if selected else "ctx_norm_no_vis")
                 norm.addAction("%s — %s" % (label, reason)).setEnabled(False)
         norm.addSeparator()
-        clear_action = norm.addAction("Clear Normalization", clear)
+        clear_action = norm.addAction(ui_text(self.lang, "ctx_norm_clear"), clear)
         clear_action.setEnabled(
             self._norm_active(which) or bool(self._norm_state(which).get("factors")))
 
@@ -5241,14 +5328,16 @@ class QtApp(QtWidgets.QMainWindow):
     def _show_retained_curve_menu(self, which, label, global_pos):
         kinetics = which == "tr"
         profile = "kinetics" if kinetics else "spectrum"
+        profile_display = ui_text(
+            self.lang, "diff_card_kin" if kinetics else "diff_card_spec")
         menu = QtWidgets.QMenu(self)
         menu.setObjectName("retained_%s_menu" % profile)
         fit_action = None
         if kinetics:
             fit_action = menu.addAction(ui_text(self.lang, "fit_this_curve"))
             fit_action.setEnabled(label not in self.retained.tr_hidden)
-        copy_action = menu.addAction("Copy This Curve")
-        remove_action = menu.addAction("Remove This Curve")
+        copy_action = menu.addAction(ui_text(self.lang, "ctx_copy_curve"))
+        remove_action = menu.addAction(ui_text(self.lang, "ctx_remove_curve"))
         chosen = menu.exec_(global_pos)
         menu.deleteLater()
         if kinetics and chosen is fit_action:
@@ -5257,7 +5346,9 @@ class QtApp(QtWidgets.QMainWindow):
             copy = (self._copy_retained_kinetics if kinetics
                     else self._copy_retained_spectrum)
             if copy(label):
-                self.show_toast("Copied %s %s" % (profile, label))
+                self.show_toast(ui_text(self.lang, "toast_copied_curve").format(
+                    profile=profile if self.lang == "EN" else profile_display,
+                    label=label))
         elif chosen is remove_action:
             curves = self.retained.curves if kinetics else self.retained.spectra
             remove = (self._remove_retained_kinetics_at if kinetics
@@ -5266,7 +5357,9 @@ class QtApp(QtWidgets.QMainWindow):
                 if str(name) == label:
                     remove(index, "Remove Retained " + profile.capitalize(),
                            "remove_" + profile)
-                    self.show_toast("Removed %s %s. Ctrl+Z to undo." % (profile, label))
+                    self.show_toast(ui_text(self.lang, "toast_removed_curve").format(
+                        profile=profile if self.lang == "EN" else profile_display,
+                        label=label))
                     break
 
     def _copy_retained_kinetics(self, label):
@@ -5934,13 +6027,21 @@ class QtApp(QtWidgets.QMainWindow):
         dialog.setAttribute(QtCore.Qt.WA_DeleteOnClose)
         dialog.show()
 
-    def _export_data_to_origin(self, plot_key):
-        """Send data to Origin without blocking the Qt event loop (v1 同）。"""
-        if self.data.dataset is None:
-            self.show_toast("Origin Export: open a CSV file first.")
-            return False
+    @staticmethod
+    def _origin_payload_column_count(payload):
+        if isinstance(payload, dict):
+            sheets = payload.get("sheets") or ()
+            if sheets:
+                return sum(len(s.get("columns") or ()) for s in sheets if isinstance(s, dict))
+            return len(payload.get("columns") or ())
+        if isinstance(payload, (tuple, list)) and len(payload) >= 2:
+            return len(payload[1] or ())
+        return 0
+
+    def export_origin_payload(self, plot_key, payload, *, log_label=None):
+        """Send an explicit Origin payload via the isolated helper subprocess."""
         if self._origin_export_busy:
-            self.show_toast("Origin Export: an export is still in progress.")
+            self.show_toast(ui_text(self.lang, "origin_busy"))
             return False
         # 先同步检查 originpro 是否可用：只查 import spec，**不 import**
         # （v3.3.9 起 GUI 进程不加载 OriginExt/_OriginExt.pyd，COM 只在 helper
@@ -5951,16 +6052,16 @@ class QtApp(QtWidgets.QMainWindow):
         except (ImportError, ValueError):
             origin_available = False
         if not origin_available:
-            self.show_toast(
-                "Origin Export: the originpro package is not installed.")
+            self.show_toast(ui_text(self.lang, "origin_not_installed"))
             return False
-        payload = self._prepare_origin_export(plot_key)
         if payload is None:
-            self.show_toast("Origin Export: no visible data curves to export.")
+            self.show_toast(ui_text(self.lang, "origin_no_curves"))
             return False
         self._origin_export_busy = True
-        self.show_toast("Origin Export: sending %s to Origin..." % plot_key,
-                        duration=0)
+        target_label = str(log_label or plot_key)
+        self.show_toast(
+            ui_text(self.lang, "origin_sending").format(target=target_label),
+            duration=0)
 
         def worker():
             # v3.3.9：GUI 进程不做任何 COM 调用——只起 helper 子进程并读结果。
@@ -5990,12 +6091,30 @@ class QtApp(QtWidgets.QMainWindow):
                 "traceback": traceback.format_exc()})
             return False
         self._journal("export", "export_origin",
-                      "Export to Origin: %s" % plot_key,
+                      "Export to Origin: %s" % target_label,
                       {"plot": plot_key,
-                       "curves": len((payload or {}).get("columns") or [])
-                       if isinstance(payload, dict) else 0},
+                       "curves": self._origin_payload_column_count(payload)},
                       detail="background export started")
         return True
+
+    def _export_data_to_origin(self, plot_key):
+        """Send data to Origin without blocking the Qt event loop (v1 同）。"""
+        if self.data.dataset is None:
+            self.show_toast(ui_text(self.lang, "origin_no_data"))
+            return False
+        if self._origin_export_busy:
+            self.show_toast(ui_text(self.lang, "origin_busy"))
+            return False
+        try:
+            origin_available = (
+                importlib.util.find_spec("originpro") is not None)
+        except (ImportError, ValueError):
+            origin_available = False
+        if not origin_available:
+            self.show_toast(ui_text(self.lang, "origin_not_installed"))
+            return False
+        payload = self._prepare_origin_export(plot_key)
+        return self.export_origin_payload(plot_key, payload)
 
     # ---- TA_QT_ORIGIN_SMOKE（打包 exe Origin 导出冒烟；实现见 ui_qt/smoke_hooks.py）----
     def _origin_smoke_keys(self):
@@ -6069,12 +6188,13 @@ class QtApp(QtWidgets.QMainWindow):
 class _RangeDialog(QtWidgets.QDialog):
     """v1 _ask_range 的 Qt 版：两个 QDoubleSpinBox + OK/Cancel（模态）。"""
 
-    def __init__(self, parent, title, lo, hi):
+    def __init__(self, parent, title, lo, hi, lang="EN"):
         super().__init__(parent)
+        self._lang = lang if lang in L else "EN"
         self.setObjectName("range_dialog")
         self.setWindowTitle(str(title))
         layout = QtWidgets.QVBoxLayout(self)
-        hint = QtWidgets.QLabel("Type the new limits and press OK.", self)
+        hint = QtWidgets.QLabel(ui_text(self._lang, "range_dlg_hint"), self)
         layout.addWidget(hint)
         form = QtWidgets.QFormLayout()
         self.low_box = QtWidgets.QDoubleSpinBox(self)
@@ -6087,14 +6207,21 @@ class _RangeDialog(QtWidgets.QDialog):
         self.high_box.setDecimals(6)
         self.high_box.setRange(-1e12, 1e12)
         self.high_box.setValue(float(hi))
-        form.addRow("Min:", self.low_box)
-        form.addRow("Max:", self.high_box)
+        form.addRow(ui_text(self._lang, "range_dlg_min"), self.low_box)
+        form.addRow(ui_text(self._lang, "range_dlg_max"), self.high_box)
         layout.addLayout(form)
         self._status = QtWidgets.QLabel("", self)
         layout.addWidget(self._status)
         buttons = QtWidgets.QDialogButtonBox(
             QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel,
             self)
+        table = L.get(self._lang) or L["EN"]
+        ok_btn = buttons.button(QtWidgets.QDialogButtonBox.Ok)
+        if ok_btn is not None:
+            ok_btn.setText(table["ok"])
+        cancel_btn = buttons.button(QtWidgets.QDialogButtonBox.Cancel)
+        if cancel_btn is not None:
+            cancel_btn.setText(table["cancel"])
         buttons.accepted.connect(self._accept)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
@@ -6102,7 +6229,7 @@ class _RangeDialog(QtWidgets.QDialog):
 
     def _accept(self):
         if self.low_box.value() >= self.high_box.value():
-            self._status.setText("Min must be smaller than Max.")
+            self._status.setText(ui_text(self._lang, "range_dlg_invalid"))
             return
         self.accept()
 
@@ -6113,7 +6240,7 @@ class _RangeDialog(QtWidgets.QDialog):
         return float(self.high_box.value())
 
 
-def create_app(argv=None, theme_mode=None, lang="EN", load_paths=None):
+def create_app(argv=None, theme_mode=None, lang=None, load_paths=None):
     """Create the QApplication (if needed) plus a QtApp window.
 
     Returns (app, window)；--qt 入口、冒烟与真实窗口检查共用。构造前固定

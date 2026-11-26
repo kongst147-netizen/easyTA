@@ -24,6 +24,7 @@ from ..plotting import (apply_plot_style, axis_band_at,
                         invalidate_scene_rects, retained_color,
                         wheel_zoom_axes, zoom_interval)
 from ..state import CURRENT_CURVE_KEY
+from ..strings import ui_text
 from .legend import (FLOATING_MARGIN, LEGEND_MIN_SIZE,
                      LegendWidget, _LegendLabel)  # noqa: F401
 
@@ -604,6 +605,24 @@ class ProfilePanel(QtWidgets.QFrame):
     def retranslate(self, lang):
         self._lang = lang
         self._placeholder.setText(t(lang, "open_prompt"))
+        tip_keys = {
+            "y_cur": "range_tip_y_cur",
+            "y_all": "range_tip_y_all",
+            "x_cur": "range_tip_x_cur",
+            "x_all": "range_tip_x_all",
+            "box": "range_tip_box",
+        }
+        for key, button in getattr(self, "_tool_buttons", {}).items():
+            tip_key = tip_keys.get(key)
+            if tip_key:
+                button.setToolTip(ui_text(lang, tip_key))
+        legend = getattr(self, "legend_widget", None)
+        if legend is not None:
+            legend.set_language(lang)
+            if getattr(self, "legend_window", None) is not None:
+                self.legend_window.setWindowTitle(
+                    ui_text(lang, "legend_window_%s" % self._which))
+                legend.set_title(ui_text(lang, "legend_title_%s" % self._which))
 
     def set_placeholder(self, text=None):
         """切到空状态：清曲线/图例/标记线/旧刻度，只留提示文本。

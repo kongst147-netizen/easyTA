@@ -97,11 +97,12 @@ class PrefsMruTests(unittest.TestCase):
                 clear=False,
             ):
                 self.assertFalse(prefs_mod.is_prefs_isolated())
-                written = prefs_mod.write_prefs(theme="dark", custom_flag=42)
+                written = prefs_mod.write_prefs(theme="dark", lang="ZH", custom_flag=42)
                 self.assertEqual(written, os.path.abspath(prefs_file))
                 loaded = prefs_mod.read_prefs()
                 self.assertEqual(loaded["theme"], "dark")
-                self.assertEqual(loaded["custom_flag"], 42)
+                self.assertEqual(loaded["lang"], "ZH")
+                self.assertNotIn("custom_flag", loaded)
 
     def test_mru_add_dedupe_cap_remove_and_clear(self):
         with tempfile.TemporaryDirectory() as tmp:

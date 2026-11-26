@@ -31,6 +31,7 @@ from .. import chirp_ops
 from . import (DialogBase, apply_pipeline_step, current_dataset, show_error,
                show_info, show_toast, strings, theme_name, view_state)
 from ..preview import FigurePreview, preview_theme_spec
+from ..strings import ui_text
 
 TITLE = "Manual Chirp Fit (T0) - Correction Points"
 
@@ -43,12 +44,14 @@ class ManualFitDialog(DialogBase):
     def __init__(self, parent, app, host_win=None, host_fit_state=None,
                  host_refresh=None):
         table = strings(app)
+        lang = getattr(app, "lang", "EN")
         # v3.2.0：QSS 弹窗留白加大后，热图/动力学预览需要更高的默认窗口，
         # 否则 matplotlib 的 x 轴标签会被预览控件底边裁切（仅尺寸调整）。
-        super().__init__(parent, TITLE, table.get("dlg_manual_sub"),
+        super().__init__(parent, ui_text(lang, "manual_title"), table.get("dlg_manual_sub"),
                          resizable=True, minsize=(1000, 780))
         self.setObjectName(self.OBJECT_NAME)
         self.app = app
+        self._lang = lang
         self._table = table
         self._spec = preview_theme_spec(theme_name(app))
         self.host_win = host_win
@@ -131,22 +134,25 @@ class ManualFitDialog(DialogBase):
         tool_row.setContentsMargins(0, 0, 0, 0)
         tool_row.setSpacing(6)
         self.add_point_button = QtWidgets.QPushButton(
-            "＋ Add Point  (Ctrl+S)", self)
+            ui_text(self._lang, "manual_add_pt"), self)
         self.add_point_button.setObjectName("manual_add_point_button")
         self.add_point_button.clicked.connect(lambda: self.add_point())
         tool_row.addWidget(self.add_point_button)
 
-        self.delete_button = QtWidgets.QPushButton("✕ Delete Selected", self)
+        self.delete_button = QtWidgets.QPushButton(
+            ui_text(self._lang, "manual_del_sel"), self)
         self.delete_button.setObjectName("manual_delete_button")
         self.delete_button.clicked.connect(lambda: self.delete_selected())
         tool_row.addWidget(self.delete_button)
 
-        self.less_button = QtWidgets.QPushButton("Less Points", self)
+        self.less_button = QtWidgets.QPushButton(
+            ui_text(self._lang, "manual_less_pts"), self)
         self.less_button.setObjectName("manual_less_button")
         self.less_button.clicked.connect(lambda: self.less_points())
         tool_row.addWidget(self.less_button)
 
-        self.fit_button = QtWidgets.QPushButton("▶ Fit & Preview", self)
+        self.fit_button = QtWidgets.QPushButton(
+            ui_text(self._lang, "manual_fit_preview"), self)
         self.fit_button.setObjectName("manual_fit_button")
         self.fit_button.clicked.connect(lambda: self.fit())
         tool_row.addWidget(self.fit_button)
@@ -177,7 +183,8 @@ class ManualFitDialog(DialogBase):
         self.points_table = QtWidgets.QTableWidget(0, 2, self)
         self.points_table.setObjectName("manual_points_table")
         self.points_table.setHorizontalHeaderLabels(
-            ["Wavelength (nm)", "Time (ps)"])
+            [ui_text(self._lang, "manual_col_wl"),
+             ui_text(self._lang, "manual_col_t")])
         self.points_table.verticalHeader().setVisible(False)
         self.points_table.setSelectionBehavior(
             QtWidgets.QAbstractItemView.SelectRows)
@@ -212,7 +219,7 @@ class ManualFitDialog(DialogBase):
         self.kinetics_preview.released.connect(self._on_kinetics_released)
 
         self.add_footer_buttons([
-            ("Apply", self.apply, True),
+            (table["apply"], self.apply, True),
             (table["close"], self._on_close, False),
         ], status_text="")
         self._update_tree()
@@ -784,8 +791,10 @@ class ManualFitDialog(DialogBase):
 def open_manual_fit(app, host_win=None, host_fit_state=None,
                     host_refresh=None):
     """打开手动拟合对话框；无数据返回 None（v1 _open_manual_fit_window 签名兼容）。"""
+    lang = getattr(app, "lang", "EN")
     if current_dataset(app) is None:
-        show_info(None, TITLE, "Please open a spectrum file first.")
+        show_info(None, ui_text(lang, "manual_title"),
+                  ui_text(lang, "open_csv_first"))
         return None
     dialog = ManualFitDialog(
         app if isinstance(app, QtWidgets.QWidget) else None,

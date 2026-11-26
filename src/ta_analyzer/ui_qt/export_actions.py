@@ -12,6 +12,7 @@ from ..core import journal as journal_core
 from ..core.data import write_dataset_csv
 from ..core.kernel import PIPELINE_OP_LABELS, VIEW_OPS, ensure_not_source_file
 from ..export.pptx import _ppt_append_slide, _ppt_write_new
+from ..io import prefs as prefs_mod
 from ..io.sources import source_file_record
 from . import normalization as normalization_mod
 from . import pipeline as pipeline_helpers
@@ -31,16 +32,29 @@ def default_dataset_stem(app):
     return os.path.splitext(app.data.dataset.name)[0]
 
 
+def _dir_pref_key(filters, default_suffix=None):
+    if default_suffix == ".tas" or ".tas" in str(filters or ""):
+        return "last_project_dir"
+    return "last_export_dir"
+
+
 def ask_save_path(app, title, default_name, filters, default_suffix):
     """Prompt the user for a save file path and append default_suffix if missing."""
     from PySide6 import QtWidgets
 
+    dir_key = _dir_pref_key(filters, default_suffix)
+    initial = str(default_name or "")
+    if not os.path.dirname(initial):
+        saved_dir = prefs_mod.get_pref_dir(dir_key)
+        if saved_dir:
+            initial = os.path.join(saved_dir, initial)
     path, _selected = QtWidgets.QFileDialog.getSaveFileName(
-        app, title, default_name, filters)
+        app, title, initial, filters)
     if not path:
         return None
     if default_suffix and not os.path.splitext(path)[1]:
         path += default_suffix
+    prefs_mod.remember_pref_dir(dir_key, path)
     return path
 
 
@@ -48,8 +62,12 @@ def ask_open_path(app, title, filters):
     """Prompt the user for an existing file path."""
     from PySide6 import QtWidgets
 
+    dir_key = _dir_pref_key(filters)
+    start_dir = prefs_mod.get_pref_dir(dir_key)
     path, _selected = QtWidgets.QFileDialog.getOpenFileName(
-        app, title, "", filters)
+        app, title, start_dir, filters)
+    if path:
+        prefs_mod.remember_pref_dir(dir_key, path)
     return path or None
 
 
@@ -326,13 +344,16 @@ def export_state(app):
     # export_figs 提供 from_app_state：字段名与 AppState 分组对齐，这里只补
     # Qt 侧独有/派生字段（Plot Style 占位、chirp 动力学模式）。
     from_app_state = getattr(state_cls, "from_app_state", None)
+    overlays_fn = getattr(app, "_active_kinetics_fit_overlays", None)
+    overlays = tuple(overlays_fn()) if callable(overlays_fn) else ()
     if callable(from_app_state):
         return from_app_state(
             app.state,
             plot_theme=app.plot_style,
             chirp_kinetics_mode=app.chirp_kinetics_mode,
             kinetics_norm=normalization_mod.copy_state(app.kinetics_norm),
-            spectrum_norm=normalization_mod.copy_state(app.spectrum_norm))
+            spectrum_norm=normalization_mod.copy_state(app.spectrum_norm),
+            tr_fit_overlays=overlays)
     values = {
         "dataset": app.data.dataset,
         "wl_idx": app.data.wl_idx or 0,
@@ -470,7 +491,9 @@ def save_plot_image(app, plot_key, png_only=True, path=None, *,
             raise RuntimeError("plot renderer is not available")
         extension = os.path.splitext(str(path))[1].lower()
         if extension in ("", ".png"):
-            from . import export_figs
+            import importlib
+
+            export_figs = importlib.import_module(f"{__package__}.export_figs")
 
             dpi = getattr(export_figs, "HEATMAP_PNG_DPI", 300)
             png = app._figure_png_bytes(figure, dpi=dpi)

@@ -14,8 +14,16 @@ from . import (DialogBase, apply_pipeline_step, current_dataset, data_state,
 from ..pipeline import curve_slice
 from ..plotting import EV_NM_FACTOR, signal_label, wl_axis_label, wl_mode_is_ev
 from ..preview import FigurePreview, preview_theme_spec
+from ..strings import ui_text
 
 TITLE = "Smooth Data"
+
+_AXIS_KEY = {"time": "smooth_axis_time", "wavelength": "smooth_axis_wavelength"}
+_METHOD_KEY = {
+    "adjacent": "smooth_method_adjacent",
+    "savgol": "smooth_method_savgol",
+    "fft": "smooth_method_fft",
+}
 
 
 class SmoothDialog(DialogBase):
@@ -25,16 +33,18 @@ class SmoothDialog(DialogBase):
 
     def __init__(self, parent, app, source=None, profile=None):
         table = strings(app)
+        lang = getattr(app, "lang", "EN")
         source = source if source is not None else current_dataset(app)
         subtitle = table.get("dlg_smooth_sub", "")
         if source is not None:
             subtitle += "\n" + source.name
-        super().__init__(parent, TITLE, subtitle,
+        super().__init__(parent, ui_text(lang, "smooth_title"), subtitle,
                          resizable=True, minsize=(900, 640))
         self.setObjectName(self.OBJECT_NAME)
         if self.subtitle_label is not None:
             self.subtitle_label.setTextFormat(QtCore.Qt.PlainText)
         self.app = app
+        self._lang = lang
         self.source = source
         self._spec = preview_theme_spec(theme_name(app))
         data = data_state(app)
@@ -50,28 +60,29 @@ class SmoothDialog(DialogBase):
         opts.setContentsMargins(0, 0, 0, 0)
         opts.setSpacing(8)
 
-        axis_box = QtWidgets.QGroupBox("Smooth along", self)
+        axis_box = QtWidgets.QGroupBox(ui_text(lang, "smooth_axis_group"), self)
         axis_layout = QtWidgets.QVBoxLayout(axis_box)
         for axis in SMOOTH_AXES:
-            button = QtWidgets.QRadioButton(SMOOTH_AXIS_LABELS[axis], axis_box)
+            label = ui_text(lang, _AXIS_KEY.get(axis, ""), SMOOTH_AXIS_LABELS[axis])
+            button = QtWidgets.QRadioButton(label, axis_box)
             button.setObjectName("smooth_axis_" + axis)
             self._axis_buttons[axis] = button
             axis_layout.addWidget(button)
         self.set_axis("wavelength" if profile == "spectrum" else "time")
         opts.addWidget(axis_box, 1)
 
-        method_box = QtWidgets.QGroupBox("Method", self)
+        method_box = QtWidgets.QGroupBox(ui_text(lang, "smooth_method_group"), self)
         method_layout = QtWidgets.QVBoxLayout(method_box)
         for method in SMOOTH_METHODS:
-            button = QtWidgets.QRadioButton(SMOOTH_METHOD_LABELS[method],
-                                            method_box)
+            label = ui_text(lang, _METHOD_KEY.get(method, ""), SMOOTH_METHOD_LABELS[method])
+            button = QtWidgets.QRadioButton(label, method_box)
             button.setObjectName("smooth_method_" + method)
             self._method_buttons[method] = button
             method_layout.addWidget(button)
         self.set_method("adjacent")
         opts.addWidget(method_box, 1)
 
-        window_box = QtWidgets.QGroupBox("Parameters", self)
+        window_box = QtWidgets.QGroupBox(ui_text(lang, "smooth_params_group"), self)
         window_layout = QtWidgets.QFormLayout(window_box)
         self.window_edit = QtWidgets.QLineEdit(str(SMOOTH_DEFAULT_WINDOW),
                                                window_box)
@@ -80,14 +91,13 @@ class SmoothDialog(DialogBase):
         validator = QtGui.QIntValidator(self.window_edit)
         validator.setBottom(SMOOTH_MIN_WINDOW)
         self.window_edit.setValidator(validator)
-        self.window_edit.setToolTip(
-            "Enter an odd number of points (3 or more). Even values round up. "
-            "For FFT, this sets the cutoff period in samples.")
-        window_label = QtWidgets.QLabel("Window points", window_box)
+        self.window_edit.setToolTip(ui_text(lang, "smooth_window_tip"))
+        window_label = QtWidgets.QLabel(ui_text(lang, "smooth_window_pts"), window_box)
         window_layout.addRow(window_label, self.window_edit)
         self._method_buttons["fft"].toggled.connect(
             lambda selected: window_label.setText(
-                "Cutoff period (points)" if selected else "Window points"))
+                ui_text(self._lang, "smooth_cutoff_pts") if selected
+                else ui_text(self._lang, "smooth_window_pts")))
         self.order_edit = QtWidgets.QSpinBox(window_box)
         self.order_edit.setObjectName("smooth_polyorder_edit")
         self.order_edit.setFixedWidth(80)
@@ -95,9 +105,9 @@ class SmoothDialog(DialogBase):
                      else SMOOTH_DEFAULT_POLYORDER)
         self.order_edit.setRange(0, max_order)
         self.order_edit.setValue(SMOOTH_DEFAULT_POLYORDER)
-        self.order_edit.setToolTip("The effective window must have at least two more points than the order.")
+        self.order_edit.setToolTip(ui_text(lang, "smooth_poly_tip"))
         self.order_edit.setEnabled(False)
-        window_layout.addRow("Polynomial order", self.order_edit)
+        window_layout.addRow(ui_text(lang, "smooth_poly_order"), self.order_edit)
         self._method_buttons["savgol"].toggled.connect(self.order_edit.setEnabled)
         opts.addWidget(window_box, 0)
         self.body_layout.addLayout(opts)
@@ -117,9 +127,7 @@ class SmoothDialog(DialogBase):
         if profile == "kinetics":
             self._view["time"]["xlog"] = view.tr_scale == "log"
 
-        hint = QtWidgets.QLabel(
-            "Preview compares one curve. Apply creates a new dataset with the full "
-            "matrix smoothed along the selected axis. Missing points are preserved.", self)
+        hint = QtWidgets.QLabel(ui_text(lang, "smooth_hint"), self)
         hint.setWordWrap(True)
         hint.setStyleSheet("color: %s;" % self._spec["muted"])
         self.body_layout.addWidget(hint)
@@ -188,14 +196,16 @@ class SmoothDialog(DialogBase):
                 x = wavelengths
             return {"x": x, "y": y, "grid": wavelengths,
                     "xlabel": wl_axis_label(view.wl_mode), "unit": "nm",
-                    "title": "Spectrum at %s ps" % format_param_number(dataset.times[index])}
+                    "title": ui_text(self._lang, "smooth_spec_at").format(
+                        val=format_param_number(dataset.times[index]))}
         index = int(np.clip(self._wl_idx or 0, 0, dataset.wavelengths.size - 1))
         x, y = curve_slice(dataset, "tr", index, self._kinetics_mode)
         # Chirp shifts each displayed time axis by a constant. The smoothing
         # kernel uses the shared sampling grid for both representations.
         return {"x": x, "y": y, "grid": dataset.times,
-                "xlabel": "Time (ps)", "unit": "ps",
-                "title": "Kinetics at %s nm" % format_param_number(dataset.wavelengths[index])}
+                "xlabel": ui_text(self._lang, "t0_xlabel_ps"), "unit": "ps",
+                "title": ui_text(self._lang, "smooth_kin_at").format(
+                    val=format_param_number(dataset.wavelengths[index]))}
 
     # ------------------------------------------------------------------ #
     # 预览
@@ -212,7 +222,7 @@ class SmoothDialog(DialogBase):
 
     def _schedule_preview(self):
         self._apply_button.setEnabled(False)
-        self.set_status("Updating preview…")
+        self.set_status(ui_text(self._lang, "smooth_updating"))
         self._preview_timer.start()
 
     def refresh_preview(self):
@@ -245,9 +255,10 @@ class SmoothDialog(DialogBase):
         scale = view_state(self.app).unit_scale
         ax = self.ax
         ax.clear()
-        ax.plot(plot_x, curve["y"] * scale, lw=0.9, color=self._spec["muted"], label="Raw")
+        ax.plot(plot_x, curve["y"] * scale, lw=0.9, color=self._spec["muted"],
+                label=ui_text(self._lang, "smooth_raw"))
         ax.plot(plot_x, smoothed * scale, lw=1.8, color=self._spec["accent"],
-                label=SMOOTH_METHOD_LABELS[method])
+                label=ui_text(self._lang, _METHOD_KEY.get(method, ""), SMOOTH_METHOD_LABELS[method]))
         self._style_axes(ax)
         # Set the scale explicitly in both directions: the preview reuses
         # one Axes object for two different coordinates.
@@ -264,26 +275,28 @@ class SmoothDialog(DialogBase):
             ax.set_ylim(*state["ylim"])
         self.preview_widget.redraw()
 
-        detail = "%d points" % effective
+        detail = ui_text(self._lang, "smooth_pts").format(n=effective)
         if effective != window:
-            detail += " (clipped from %d)" % window
+            detail += ui_text(self._lang, "smooth_clipped").format(w=window)
         if method == "savgol":
-            detail += " · Polynomial order %d" % params["polyorder"]
+            detail += ui_text(self._lang, "smooth_detail_order").format(p=params["polyorder"])
         if method == "fft":
             steps = np.diff(grid)
             delta = median_spacing(grid)
             if np.isfinite(delta) and np.allclose(
                     steps, np.copysign(delta, steps[0]), rtol=0.1, atol=0):
-                detail += " · Half-gain period ≈ %.4g %s" % (effective * delta, curve["unit"])
+                detail += ui_text(self._lang, "smooth_detail_fft_even").format(
+                    val="%.4g" % (effective * delta), unit=curve["unit"])
             else:
-                detail += " · FFT treats these uneven samples as equally spaced."
+                detail += ui_text(self._lang, "smooth_detail_fft_uneven")
         else:
             span = np.abs(grid[effective - 1:] - grid[:1 - effective])
             span = span[np.isfinite(span)]
             if span.size:
                 lo, hi = "%.4g" % span.min(), "%.4g" % span.max()
                 full_span = lo if lo == hi else lo + "–" + hi
-                detail += " · Full window spans %s %s" % (full_span, curve["unit"])
+                detail += ui_text(self._lang, "smooth_detail_span").format(
+                    span=full_span, unit=curve["unit"])
         self.set_status(detail)
         self._apply_button.setEnabled(True)
         return window
@@ -305,7 +318,7 @@ class SmoothDialog(DialogBase):
             dataset = apply_pipeline_step(
                 self.app, "smooth", self.source, params)
         except Exception as exc:        # noqa: BLE001 - 算子/流水线错误弹框
-            show_error(self, TITLE, str(exc))
+            show_error(self, ui_text(self._lang, "smooth_title"), str(exc))
             return None
         self.cancel()
         show_toast(self.app, strings(self.app)["toast_smooth"])
@@ -316,7 +329,9 @@ def open_smooth(app, profile=None):
     """打开平滑对话框；无数据时提示并返回 None。"""
     source = app._tr_view_dataset() if profile == "kinetics" else current_dataset(app)
     if source is None:
-        show_info(None, TITLE, "Please open a spectrum file first.")
+        lang = getattr(app, "lang", "EN")
+        show_info(None, ui_text(lang, "smooth_title"),
+                  ui_text(lang, "open_csv_first"))
         return None
     parent = app if isinstance(app, QtWidgets.QWidget) else None
     dialog = SmoothDialog(parent, app, source=source, profile=profile)

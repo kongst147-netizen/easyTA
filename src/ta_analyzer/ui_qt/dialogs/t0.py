@@ -17,6 +17,7 @@ from . import (DialogBase, apply_pipeline_step, current_dataset, data_state,
                show_error, show_info, show_toast, strings, theme_name,
                view_state)
 from ..preview import FigurePreview, preview_theme_spec
+from ..strings import ui_text
 
 TITLE = "Time Zero Correction"
 
@@ -29,18 +30,19 @@ class TimeZeroDialog(DialogBase):
 
     def __init__(self, parent, app):
         table = strings(app)
-        super().__init__(parent, TITLE, table.get("dlg_t0_sub"),
+        lang = getattr(app, "lang", "EN")
+        super().__init__(parent, ui_text(lang, "t0_title"), table.get("dlg_t0_sub"),
                          resizable=True, minsize=(760, 520))
         self.setObjectName(self.OBJECT_NAME)
         self.app = app
+        self._lang = lang
         self._spec = preview_theme_spec(theme_name(app))
         self._table = table
 
         top = QtWidgets.QVBoxLayout()
         top.setContentsMargins(0, 0, 0, 0)
         top.setSpacing(4)
-        top.addWidget(QtWidgets.QLabel(
-            "Use this time point as the new time zero (ps):", self))
+        top.addWidget(QtWidgets.QLabel(ui_text(lang, "t0_prompt"), self))
         self.value_edit = QtWidgets.QLineEdit("0.0", self)
         self.value_edit.setObjectName("t0_value_edit")
         self.value_edit.setFixedWidth(140)
@@ -98,23 +100,23 @@ class TimeZeroDialog(DialogBase):
         ax.clear()
         ax.plot(times, values, lw=1.2, color=self._spec["tr"])
         ax.axvline(0.0, color=self._spec["muted"], lw=1.0, ls=":",
-                   label="current zero (0 ps)")
+                   label=ui_text(self._lang, "t0_cur_zero"))
         if t0 is not None:
             ax.axvline(t0, color=self._spec["marker"], lw=1.4, ls="--",
-                       label="new zero (%s ps)" % format_param_number(t0))
+                       label=ui_text(self._lang, "t0_new_zero").format(
+                           t0=format_param_number(t0)))
         self._style_axes(ax)
-        ax.set_xlabel("Time (ps)")
+        ax.set_xlabel(ui_text(self._lang, "t0_xlabel_ps"))
         ax.set_ylabel(self._ylabel())
-        ax.set_title("Time Zero Preview", fontsize=9)
+        ax.set_title(ui_text(self._lang, "t0_preview_title"), fontsize=9)
         ax.legend(fontsize=8, loc="best")
         self.preview_widget.redraw()
         if t0 is None:
             self.set_status(self._table.get("invalid_number",
                                             "Please enter a valid number."))
             return None
-        self.set_status(
-            "New zero = %s ps; the recorded t0_shift uses this value."
-            % format_param_number(t0))
+        self.set_status(ui_text(self._lang, "t0_status_val").format(
+            t0=format_param_number(t0)))
         return t0
 
     def _style_axes(self, ax):
@@ -149,7 +151,7 @@ class TimeZeroDialog(DialogBase):
             dataset = apply_pipeline_step(
                 self.app, "t0_shift", source, params)
         except Exception as exc:        # noqa: BLE001 - 算子/流水线错误弹框
-            show_error(self, TITLE, str(exc))
+            show_error(self, ui_text(self._lang, "t0_title"), str(exc))
             return None
         self.cancel()
         show_toast(self.app, strings(self.app)["toast_t0"].format(
@@ -159,8 +161,10 @@ class TimeZeroDialog(DialogBase):
 
 def open_t0(app):
     """打开时间零点校正对话框；无数据时提示并返回 None。"""
+    lang = getattr(app, "lang", "EN")
     if current_dataset(app) is None:
-        show_info(None, TITLE, "Please open a spectrum file first.")
+        show_info(None, ui_text(lang, "t0_title"),
+                  ui_text(lang, "open_csv_first"))
         return None
     dialog = TimeZeroDialog(app if isinstance(app, QtWidgets.QWidget) else None, app)
     dialog.show()

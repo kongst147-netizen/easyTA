@@ -223,9 +223,22 @@ class KineticsPanel(ProfilePanel):
 
     def retranslate(self, lang):
         super().retranslate(lang)
+        with QtCore.QSignalBlocker(self.scale_combo):
+            for idx, key in enumerate(("scale_lin", "scale_log")):
+                self.scale_combo.setItemText(idx, ui_text(lang, key))
+        self.scale_combo.setToolTip(ui_text(lang, "profile_scale_tip"))
+        with QtCore.QSignalBlocker(self.style_combo):
+            for idx, key in enumerate(("style_line", "style_l_pt", "style_points")):
+                self.style_combo.setItemText(idx, ui_text(lang, key))
+        self.style_combo.setToolTip(ui_text(lang, "profile_style_tip"))
+        self.sel_entry.setToolTip(ui_text(lang, "profile_sel_tip_tr"))
+        self.show_check.setText(ui_text(lang, "profile_show_cur_tr"))
+        self.show_check.setToolTip(ui_text(lang, "profile_show_cur_tip"))
         self.fit_button.setText(ui_text(lang, "kinetics_fit_button"))
         self.fit_button.setToolTip(ui_text(lang, "kinetics_fit"))
         if hasattr(self, "source_label"):
             self._refresh_source_label()
         self.plot_item.setLabel("bottom", t(lang, "time"))
-        self.plot_item.setLabel("left", signal_label(1000.0))
+        unit_scale = (self._state.view.unit_scale
+                      if getattr(self, "_state", None) is not None else 1000.0)
+        self.plot_item.setLabel("left", signal_label(unit_scale))

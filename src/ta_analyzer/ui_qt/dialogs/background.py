@@ -17,6 +17,7 @@ from PySide6 import QtCore, QtWidgets
 from . import (DialogBase, apply_pipeline_step, current_dataset, show_error,
                show_info, show_toast, strings, theme_name)
 from ..preview import FigurePreview, preview_theme_spec
+from ..strings import ui_text
 
 TITLE = "Background Correction"
 
@@ -29,19 +30,20 @@ class BackgroundDialog(DialogBase):
 
     def __init__(self, parent, app, on_applied=None):
         table = strings(app)
-        super().__init__(parent, TITLE, table.get("dlg_bg_sub"),
+        lang = getattr(app, "lang", "EN")
+        super().__init__(parent, ui_text(lang, "bg_title"), table.get("dlg_bg_sub"),
                          resizable=True, minsize=(780, 560))
         self.setObjectName(self.OBJECT_NAME)
         self.app = app
-        self.on_applied = on_applied
+        self._lang = lang
         self._fit_state = {}
+        self.on_applied = on_applied
         self._spec = preview_theme_spec(theme_name(app))
 
         top = QtWidgets.QHBoxLayout()
         top.setContentsMargins(0, 0, 0, 0)
         top.setSpacing(6)
-        top.addWidget(QtWidgets.QLabel(
-            "Average the first x spectra as background:"))
+        top.addWidget(QtWidgets.QLabel(ui_text(lang, "bg_prompt")))
         self.n_edit = QtWidgets.QLineEdit("15", self)
         self.n_edit.setObjectName("bg_count_edit")
         self.n_edit.setFixedWidth(80)
@@ -95,16 +97,17 @@ class BackgroundDialog(DialogBase):
             n = int(float(self.n_edit.text().strip()))
         except ValueError:
             if silent:
-                self.set_status("Enter how many leading spectra to average.")
+                self.set_status(ui_text(self._lang, "bg_err_need_count"))
                 return None
-            show_error(self, TITLE, "Please enter an integer number.")
+            show_error(self, ui_text(self._lang, "bg_title"),
+                       ui_text(self._lang, "bg_err_int"))
             return None
         if n <= 0 or n > t.size:
+            msg = ui_text(self._lang, "bg_err_range").format(n=t.size)
             if silent:
-                self.set_status("Number must be between 1 and %d." % t.size)
+                self.set_status(msg)
                 return None
-            show_error(self, TITLE,
-                       "Number must be between 1 and %d." % t.size)
+            show_error(self, ui_text(self._lang, "bg_title"), msg)
             return None
         wl = np.asarray(dataset.wavelengths, dtype=float)
         data = np.asarray(dataset.data, dtype=float)
@@ -118,17 +121,17 @@ class BackgroundDialog(DialogBase):
             warnings.simplefilter("ignore", category=RuntimeWarning)
             bg = np.nanmean(data[:, :n], axis=1)
         ax.plot(wl, bg, color=self._spec["marker"], lw=2,
-                label="Average background (first %d)" % n)
+                label=ui_text(self._lang, "bg_avg_legend").format(n=n))
         # 预览图与主图共用同一套坐标轴外观，切换绘图风格/主题时观感一致。
         self._style_axes(ax)
-        ax.set_xlabel("Wavelength (nm)")
+        ax.set_xlabel(ui_text(self._lang, "bg_xlabel_nm"))
         ax.set_ylabel(self._ylabel())
-        ax.set_title("Background Spectrum Preview", fontsize=9)
+        ax.set_title(ui_text(self._lang, "bg_preview_title"), fontsize=9)
         ax.legend(fontsize=8)
         self.preview_widget.redraw()
         self._fit_state["bg"] = bg
         self._fit_state["n"] = n
-        self.set_status("Selected first %d time points." % n)
+        self.set_status(ui_text(self._lang, "bg_status_selected").format(n=n))
         return n
 
     def refresh_preview(self):
@@ -167,8 +170,9 @@ class BackgroundDialog(DialogBase):
 
     def apply(self):
         """应用背景扣除（v1 _apply：参数只含 n_first，预览过才允许）。"""
+        title = ui_text(self._lang, "bg_title")
         if "n" not in self._fit_state:
-            show_info(self, TITLE, "Please preview first.")
+            show_info(self, title, ui_text(self._lang, "bg_preview_first"))
             return None
         source = self._current_dataset()
         if source is None:
@@ -178,7 +182,7 @@ class BackgroundDialog(DialogBase):
             dataset = apply_pipeline_step(
                 self.app, "background_subtract", source, params)
         except Exception as exc:        # noqa: BLE001 - 算子/流水线错误弹框
-            show_error(self, TITLE, str(exc))
+            show_error(self, title, str(exc))
             return None
         applied_n = int(self._fit_state["n"])
         self._close(applied=True)
@@ -190,8 +194,10 @@ class BackgroundDialog(DialogBase):
 
 def open_background(app, on_applied=None):
     """打开背景校正对话框；无数据时提示并返回 None。"""
+    lang = getattr(app, "lang", "EN")
     if current_dataset(app) is None:
-        show_info(None, TITLE, "Please open a spectrum file first.")
+        show_info(None, ui_text(lang, "bg_title"),
+                  ui_text(lang, "open_csv_first"))
         return None
     dialog = BackgroundDialog(app if isinstance(app, QtWidgets.QWidget) else None,
                               app, on_applied=on_applied)

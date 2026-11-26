@@ -21,10 +21,21 @@ from ...core.kernel import CHIRP_MODE_BY_LABEL, CHIRP_MODE_LABELS, CHIRP_OUTPUT_
 from . import (DialogBase, apply_pipeline_step, current_dataset, show_error,
                show_info, show_toast, strings, theme_name, view_state)
 from ..preview import FigurePreview, preview_theme_spec
+from ..strings import ui_text
 from .. import chirp_ops
 
 TITLE = "Chirp Correction (T0)"
 HEATMAP_MODE_LABELS = ("Common interpolated", "Per-wavelength")
+
+_CHIRP_MODE_KEYS = {
+    "common": "chirp_mode_common",
+    "high_order": "chirp_mode_high_order",
+    "per_wavelength": "chirp_mode_per_wl",
+}
+_HEAT_MODE_ITEMS = (
+    ("Common interpolated", "chirp_heat_common"),
+    ("Per-wavelength", "chirp_heat_per_wl"),
+)
 
 
 class ChirpDialog(DialogBase):
@@ -34,13 +45,15 @@ class ChirpDialog(DialogBase):
 
     def __init__(self, parent, app):
         table = strings(app)
-        super().__init__(parent, TITLE, table.get("dlg_chirp_sub"),
+        lang = getattr(app, "lang", "EN")
+        super().__init__(parent, ui_text(lang, "chirp_title"), table.get("dlg_chirp_sub"),
                          resizable=True, minsize=(900, 620))
         self.setObjectName(self.OBJECT_NAME)
         # v3.2.0 QSS 让控制区更高（groupbox 卡片化 + 输出说明换行），
         # 默认窗口加高 70px，保证热图 x 轴标签/title 不被预览底边裁切。
         self.resize(980, 800)
         self.app = app
+        self._lang = lang
         self._table = table
         self._spec = preview_theme_spec(theme_name(app))
         self.fit_state = {}
@@ -66,20 +79,21 @@ class ChirpDialog(DialogBase):
         ctl_layout.setContentsMargins(0, 0, 0, 0)
         ctl_layout.setHorizontalSpacing(8)
         ctl_layout.setVerticalSpacing(4)
-        detection_label = QtWidgets.QLabel("DETECTION", ctl)
+        detection_label = QtWidgets.QLabel(ui_text(lang, "chirp_detection_hdr"), ctl)
         detection_label.setStyleSheet("font-weight: 600;")
         ctl_layout.addWidget(detection_label, 0, 0, 1, 2)
 
-        peak_group = QtWidgets.QGroupBox("Half-Peak Detection", ctl)
+        peak_group = QtWidgets.QGroupBox(ui_text(lang, "chirp_half_peak_group"), ctl)
         peak_layout = QtWidgets.QHBoxLayout(peak_group)
         peak_layout.setContentsMargins(8, 5, 8, 5)
         peak_layout.setSpacing(4)
-        peak_layout.addWidget(QtWidgets.QLabel("Peak σ:"))
+        peak_layout.addWidget(QtWidgets.QLabel(ui_text(lang, "chirp_peak_sigma")))
         self.thr_edit = QtWidgets.QLineEdit("9.0", peak_group)
         self.thr_edit.setObjectName("chirp_peak_sigma_edit")
         self.thr_edit.setFixedWidth(60)
         peak_layout.addWidget(self.thr_edit)
-        self.half_peak_button = QtWidgets.QPushButton("Half-Peak Fit", peak_group)
+        self.half_peak_button = QtWidgets.QPushButton(
+            ui_text(lang, "chirp_half_peak_btn"), peak_group)
         self.half_peak_button.setObjectName("chirp_half_peak_button")
         self.half_peak_button.clicked.connect(
             lambda _checked=False: self.detect_half_peak())
@@ -87,27 +101,27 @@ class ChirpDialog(DialogBase):
         peak_layout.addStretch(1)
         ctl_layout.addWidget(peak_group, 1, 0)
 
-        jump_group = QtWidgets.QGroupBox("Baseline-Jump Detection", ctl)
+        jump_group = QtWidgets.QGroupBox(ui_text(lang, "chirp_jump_group"), ctl)
         jump_layout = QtWidgets.QHBoxLayout(jump_group)
         jump_layout.setContentsMargins(8, 5, 8, 5)
         jump_layout.setSpacing(4)
-        jump_layout.addWidget(QtWidgets.QLabel("Jump σ:"))
+        jump_layout.addWidget(QtWidgets.QLabel(ui_text(lang, "chirp_jump_sigma")))
         self.jump_thr_edit = QtWidgets.QLineEdit("10.0", jump_group)
         self.jump_thr_edit.setObjectName("chirp_jump_sigma_edit")
         self.jump_thr_edit.setFixedWidth(50)
         jump_layout.addWidget(self.jump_thr_edit)
-        jump_layout.addWidget(QtWidgets.QLabel("Start σ:"))
+        jump_layout.addWidget(QtWidgets.QLabel(ui_text(lang, "chirp_start_sigma")))
         self.start_thr_edit = QtWidgets.QLineEdit("5.0", jump_group)
         self.start_thr_edit.setObjectName("chirp_start_sigma_edit")
         self.start_thr_edit.setFixedWidth(50)
         jump_layout.addWidget(self.start_thr_edit)
-        jump_layout.addWidget(QtWidgets.QLabel("Points:"))
+        jump_layout.addWidget(QtWidgets.QLabel(ui_text(lang, "chirp_points")))
         self.run_edit = QtWidgets.QLineEdit("3", jump_group)
         self.run_edit.setObjectName("chirp_run_edit")
         self.run_edit.setFixedWidth(40)
         jump_layout.addWidget(self.run_edit)
-        self.noise_jump_button = QtWidgets.QPushButton("Noise-Jump Fit",
-                                                       jump_group)
+        self.noise_jump_button = QtWidgets.QPushButton(
+            ui_text(lang, "chirp_noise_jump_btn"), jump_group)
         self.noise_jump_button.setObjectName("chirp_noise_jump_button")
         self.noise_jump_button.clicked.connect(
             lambda _checked=False: self.detect_noise_jump())
@@ -117,32 +131,32 @@ class ChirpDialog(DialogBase):
         ctl_layout.setColumnStretch(0, 1)
         ctl_layout.setColumnStretch(1, 1)
 
-        output_label = QtWidgets.QLabel("OUTPUT", ctl)
+        output_label = QtWidgets.QLabel(ui_text(lang, "chirp_output_hdr"), ctl)
         output_label.setStyleSheet("font-weight: 600;")
         ctl_layout.addWidget(output_label, 2, 0, 1, 2)
 
-        output_group = QtWidgets.QGroupBox("Correction Output", ctl)
+        output_group = QtWidgets.QGroupBox(ui_text(lang, "chirp_output_group"), ctl)
         output_layout = QtWidgets.QHBoxLayout(output_group)
         output_layout.setContentsMargins(8, 5, 8, 5)
         output_layout.setSpacing(5)
-        output_layout.addWidget(QtWidgets.QLabel("Kinetics time axis:"))
+        output_layout.addWidget(QtWidgets.QLabel(ui_text(lang, "chirp_kin_axis")))
         self.apply_mode_combo = QtWidgets.QComboBox(output_group)
         self.apply_mode_combo.setObjectName("chirp_kinetics_mode_combo")
-        self.apply_mode_combo.addItems(
-            [CHIRP_MODE_LABELS[mode] for mode in CHIRP_OUTPUT_MODES])
+        for mode in CHIRP_OUTPUT_MODES:
+            self.apply_mode_combo.addItem(
+                ui_text(lang, _CHIRP_MODE_KEYS[mode], CHIRP_MODE_LABELS[mode]), mode)
         self.apply_mode_combo.setCurrentIndex(0)
         output_layout.addWidget(self.apply_mode_combo)
-        output_layout.addWidget(QtWidgets.QLabel("  Heatmap time axis:"))
+        output_layout.addWidget(QtWidgets.QLabel(ui_text(lang, "chirp_heat_axis")))
         self.heatmap_mode_combo = QtWidgets.QComboBox(output_group)
         self.heatmap_mode_combo.setObjectName("chirp_heatmap_mode_combo")
-        self.heatmap_mode_combo.addItems(HEATMAP_MODE_LABELS)
+        for canonical, key in _HEAT_MODE_ITEMS:
+            self.heatmap_mode_combo.addItem(ui_text(lang, key, canonical), canonical)
         view = view_state(app)
         self.heatmap_mode_combo.setCurrentIndex(
             1 if str(view.heatmap_mode) == "individual" else 0)
         output_layout.addWidget(self.heatmap_mode_combo)
-        note = QtWidgets.QLabel(
-            "Per-wavelength mode shifts each row by its fitted t0 without "
-            "interpolation.", output_group)
+        note = QtWidgets.QLabel(ui_text(lang, "chirp_per_wl_note"), output_group)
         note.setStyleSheet("color: %s;" % self._spec["muted"])
         # v3.2.0 QSS 加大了 groupbox 内边距；说明文字允许换行，避免 980px
         # 对话框右侧被裁切（只改视觉属性，文本不变）。
@@ -178,8 +192,8 @@ class ChirpDialog(DialogBase):
                                 float(initial_clim[1]))}
 
         self.add_footer_buttons([
-            ("Background Correction", self.open_background, False),
-            ("Manual Fit", self.open_manual_fit, False),
+            (ui_text(lang, "chirp_btn_bg"), self.open_background, False),
+            (ui_text(lang, "chirp_btn_manual"), self.open_manual_fit, False),
             (table["preview"], self.preview_corrected, False),
             (table["cancel"], self.close, False),
             ("▶ " + table["apply"], self.apply, True),
@@ -291,9 +305,9 @@ class ChirpDialog(DialogBase):
         pm = ax.pcolormesh(wavelengths, times, Z, cmap=cm, shading="auto")
         self._update_scale_bar(pm)
         self._style_colorbar()
-        ax.set_xlabel("Wavelength (nm)")
-        ax.set_ylabel("Time (ps)")
-        ax.set_title("Signal Onset (t0) Detection & Chirp Fit")
+        ax.set_xlabel(ui_text(self._lang, "bg_xlabel_nm"))
+        ax.set_ylabel(ui_text(self._lang, "t0_xlabel_ps"))
+        ax.set_title(ui_text(self._lang, "chirp_raw_title"))
         if self._view["xlim"] is not None:
             ax.set_xlim(*self._view["xlim"])
         if self._view["ylim"] is not None:
@@ -306,13 +320,13 @@ class ChirpDialog(DialogBase):
                 pts = np.asarray(fit_state["manual_pts"])
                 ax.scatter(pts[:, 0], pts[:, 1], s=24,
                            color=self._spec["chirp_manual"],
-                           label="correction points", zorder=5)
+                           label=ui_text(self._lang, "chirp_legend_manual"), zorder=5)
             elif "onset" in fit_state:
                 on = np.asarray(fit_state["onset"], dtype=float)
                 m = np.isfinite(on)
                 ax.scatter(wavelengths[m], on[m], s=20,
                            color=self._spec["chirp_onset"],
-                           label="detected onsets", zorder=5)
+                           label=ui_text(self._lang, "chirp_legend_onset"), zorder=5)
             if "a" in fit_state:
                 wl_fit = np.linspace(float(wavelengths.min()),
                                      float(wavelengths.max()), 400)
@@ -320,7 +334,7 @@ class ChirpDialog(DialogBase):
                     wl_fit, fit_state["a"], fit_state["b"], fit_state["c"],
                     self._wl_bounds)
                 ax.plot(wl_fit, t0_fit, color=self._spec["chirp_fit"], lw=2,
-                        label="fitted chirp", zorder=6)
+                        label=ui_text(self._lang, "chirp_legend_fit"), zorder=6)
             self._style_legend(ax.legend(loc="upper right", fontsize=8))
         self.preview_widget.redraw()
         return pm
@@ -380,7 +394,8 @@ class ChirpDialog(DialogBase):
         try:
             thr = float(self.thr_edit.text().strip())
         except ValueError:
-            show_error(self, "Chirp", "Peak σ must be numeric.")
+            show_error(self, ui_text(self._lang, "chirp_title"),
+                       ui_text(self._lang, "chirp_err_peak"))
             return None
         dataset = self._dataset()
         self.fit_state["detect"] = {"kind": "half_peak",
@@ -399,8 +414,8 @@ class ChirpDialog(DialogBase):
             start_thr = float(self.start_thr_edit.text().strip())
             run = int(float(self.run_edit.text().strip()))
         except ValueError:
-            show_error(self, "Chirp",
-                       "Jump threshold / consecutive points must be numeric.")
+            show_error(self, ui_text(self._lang, "chirp_title"),
+                       ui_text(self._lang, "chirp_err_jump"))
             return None
         dataset = self._dataset()
         self.fit_state["detect"] = {"kind": "noise_jump",
@@ -421,7 +436,7 @@ class ChirpDialog(DialogBase):
     def preview_corrected(self):
         """把拟合结果按当前输出模式画成校正后热图（v1 _preview_corrected）。"""
         if "a" not in self.fit_state:
-            show_info(self, "Chirp", self._table.get(
+            show_info(self, ui_text(self._lang, "chirp_title"), self._table.get(
                 "detect_first", "Please run Detect & Fit first."))
             return None
         dataset = self._dataset()
@@ -431,8 +446,10 @@ class ChirpDialog(DialogBase):
         times = np.asarray(dataset.times, dtype=float)
         data = np.asarray(dataset.data, dtype=float)
         fit = self.fit_state
-        high_order = self.apply_mode_combo.currentText() == CHIRP_MODE_LABELS[
-            "high_order"]
+        output_mode = (self.apply_mode_combo.currentData()
+                       or CHIRP_MODE_BY_LABEL.get(
+                           self.apply_mode_combo.currentText(), "common"))
+        high_order = (output_mode == "high_order")
         if high_order:
             preview_times, corrected = (
                 chirp_ops.apply_chirp_correction_high_order(
@@ -464,10 +481,11 @@ class ChirpDialog(DialogBase):
                            shading="auto")
         self._update_scale_bar(pm)
         self._style_colorbar()
-        ax.set_xlabel("Wavelength (nm)")
-        ax.set_ylabel("Time (ps)")
-        ax.set_title("High-Order Chirp Preview" if high_order
-                     else "Chirp-Corrected Heatmap Preview")
+        ax.set_xlabel(ui_text(self._lang, "bg_xlabel_nm"))
+        ax.set_ylabel(ui_text(self._lang, "t0_xlabel_ps"))
+        ax.set_title(ui_text(
+            self._lang,
+            "chirp_preview_ho_title" if high_order else "chirp_preview_title"))
         if self._view["xlim"] is not None:
             ax.set_xlim(*self._view["xlim"])
         if self._view["ylim"] is not None:
@@ -585,7 +603,7 @@ class ChirpDialog(DialogBase):
         if dataset is None:
             return
         self._default_ylim = (-self._t0_window, self._t0_window)
-        self.set_status("Background subtracted; run a detection again.")
+        self.set_status(ui_text(self._lang, "chirp_bg_done_status"))
         self.draw_heat(False)
 
     def open_manual_fit(self):
@@ -599,9 +617,11 @@ class ChirpDialog(DialogBase):
     # ------------------------------------------------------------------ #
     def build_params(self):
         """按当前 fit_state + 输出模式组装 run_pipeline_op 的 params（v1 口径）。"""
-        output_mode = CHIRP_MODE_BY_LABEL.get(
-            self.apply_mode_combo.currentText(), "common")
-        heatmap_label = self.heatmap_mode_combo.currentText()
+        output_mode = (self.apply_mode_combo.currentData()
+                       or CHIRP_MODE_BY_LABEL.get(
+                           self.apply_mode_combo.currentText(), "common"))
+        heatmap_label = (self.heatmap_mode_combo.currentData()
+                         or self.heatmap_mode_combo.currentText())
         return chirp_ops._chirp_step_params(
             self.fit_state, output_mode, heatmap_label,
             wl_bounds=self._wl_bounds)
@@ -609,7 +629,7 @@ class ChirpDialog(DialogBase):
     def apply(self):
         """应用 chirp 校正（v1 do_apply：params 与 v1 完全一致）。"""
         if "a" not in self.fit_state:
-            show_info(self, "Chirp", self._table.get(
+            show_info(self, ui_text(self._lang, "chirp_title"), self._table.get(
                 "detect_first", "Please run Detect & Fit first."))
             return None
         params = self.build_params()
@@ -620,7 +640,7 @@ class ChirpDialog(DialogBase):
             dataset = apply_pipeline_step(
                 self.app, "chirp_correct", source, params)
         except Exception as exc:        # noqa: BLE001 - 算子/流水线错误弹框
-            show_error(self, "Chirp", str(exc))
+            show_error(self, ui_text(self._lang, "chirp_title"), str(exc))
             return None
         self.close()
         if getattr(self.app, "_chirp_window", None) is self:
@@ -659,14 +679,19 @@ class ChirpDialog(DialogBase):
 
     def set_kinetics_mode(self, mode_or_label):
         """程序化选择 kinetics 输出模式（mode 名或 v1 下拉文字）。"""
-        label = CHIRP_MODE_LABELS.get(mode_or_label, mode_or_label)
-        index = self.apply_mode_combo.findText(str(label))
+        canonical = CHIRP_MODE_BY_LABEL.get(mode_or_label, mode_or_label)
+        index = self.apply_mode_combo.findData(canonical)
+        if index < 0:
+            label = CHIRP_MODE_LABELS.get(mode_or_label, mode_or_label)
+            index = self.apply_mode_combo.findText(str(label))
         if index >= 0:
             self.apply_mode_combo.setCurrentIndex(index)
         return self.apply_mode_combo.currentText()
 
     def set_heatmap_mode(self, label):
-        index = self.heatmap_mode_combo.findText(str(label))
+        index = self.heatmap_mode_combo.findData(str(label))
+        if index < 0:
+            index = self.heatmap_mode_combo.findText(str(label))
         if index >= 0:
             self.heatmap_mode_combo.setCurrentIndex(index)
         return self.heatmap_mode_combo.currentText()
@@ -674,8 +699,10 @@ class ChirpDialog(DialogBase):
 
 def open_chirp(app):
     """打开 Chirp 对话框（单实例，重复调用时前置已有窗口）；无数据返回 None。"""
+    lang = getattr(app, "lang", "EN")
     if current_dataset(app) is None:
-        show_info(None, TITLE, "Please open a spectrum file first.")
+        show_info(None, ui_text(lang, "chirp_title"),
+                  ui_text(lang, "open_csv_first"))
         return None
     existing = getattr(app, "_chirp_window", None)
     if isinstance(existing, QtWidgets.QDialog):

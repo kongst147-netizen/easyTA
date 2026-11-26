@@ -5,6 +5,7 @@ import math
 import numpy as np
 from PySide6 import QtCore, QtGui, QtWidgets
 
+from ..i18n import L
 from ..normalization import resolve_color_levels
 from ..plotting import robust_range, signal_label
 from ..strings import ui_text
@@ -134,10 +135,15 @@ class ColorbarRangeDialog(QtWidgets.QDialog):
         buttons = QtWidgets.QDialogButtonBox(
             QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel,
             self)
+        table = L.get(self._lang) or L["EN"]
         ok_btn = buttons.button(QtWidgets.QDialogButtonBox.Ok)
         if ok_btn is not None:
+            ok_btn.setText(table["ok"])
             ok_btn.setProperty("primary", True)
             ok_btn.setDefault(True)
+        cancel_btn = buttons.button(QtWidgets.QDialogButtonBox.Cancel)
+        if cancel_btn is not None:
+            cancel_btn.setText(table["cancel"])
         buttons.accepted.connect(self._accept)
         buttons.rejected.connect(self.reject)
         root.addWidget(buttons)
