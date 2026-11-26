@@ -24,6 +24,7 @@ from ta_analyzer.ui_qt import (
     normalization as normalization_mod,
     pipeline as pipeline_helpers,
     project_io,
+    retained_ops,
     smoke_hooks,
     undo as undo_mod,
 )
@@ -272,7 +273,7 @@ class AppDecouplingContractTests(unittest.TestCase):
             if isinstance(node, ast.ImportFrom) and node.level == 1 and node.module is None:
                 for alias in node.names:
                     static_imports.add(alias.name)
-        for mod_name in ("export_actions", "menus_shortcuts", "project_io", "smoke_hooks", "undo"):
+        for mod_name in ("export_actions", "menus_shortcuts", "project_io", "retained_ops", "smoke_hooks", "undo"):
             self.assertIn(mod_name, static_imports)
 
         qt_app = top_defs["QtApp"]
@@ -375,6 +376,48 @@ class AppDecouplingContractTests(unittest.TestCase):
             "open_project": (["self", "path", "show_notes"], [], False),
             "_open_project_payload": (["self", "payload", "path", "show_notes"], [], False),
             "_resolve_source_path": (["entry", "base_dir"], [], True),
+            # retained_ops (41)
+            "add_batch_curves": (["self", "products"], [], False),
+            "_dedupe_retained_labels": (["items"], [], True),
+            "_dataset_source_tip": (["dataset"], [], True),
+            "_dataset_tag": (["dataset"], [], True),
+            "_unique_retained_label": (["self", "which", "base", "dataset"], [], False),
+            "_current_curve_recipe": (["self", "which"], [], False),
+            "_curve_recipe_with_factor": (["self", "recipe"], [], False),
+            "_rebuild_retained_curves": (["self"], [], False),
+            "retain_kinetics": (["self", "_checked"], [], False),
+            "retain_spectrum": (["self", "_checked"], [], False),
+            "remove_current_kinetics": (["self"], [], False),
+            "remove_current_spectrum": (["self"], [], False),
+            "remove_last_retained_kinetics": (["self"], [], False),
+            "_remove_retained_kinetics_at": (["self", "index", "undo_label", "operation"], [], False),
+            "remove_last_retained_spectrum": (["self"], [], False),
+            "_remove_retained_spectrum_at": (["self", "index", "undo_label", "operation"], [], False),
+            "show_all_curves": (["self", "_checked"], [], False),
+            "clear_retained_kinetics": (["self", "_checked"], [], False),
+            "clear_retained_spectra": (["self", "_checked"], [], False),
+            "_remove_selected_retained_curves": (["self", "which"], [], False),
+            "average_kinetics": (["self"], [], False),
+            "average_kinetics_range": (["self", "lo", "hi"], [], False),
+            "average_spectrum": (["self"], [], False),
+            "average_spectrum_range": (["self", "lo", "hi"], [], False),
+            "_current_curve_hidden": (["self", "which"], [], False),
+            "_legend_export_label": (["self", "which", "key"], [], False),
+            "_on_legend_hidden": (["self", "which", "label", "hidden"], [], False),
+            "_on_legend_selected": (["self", "which", "label", "selected"], [], False),
+            "_record_curve_pick": (["self", "which", "label", "source"], [], False),
+            "_show_current_kinetics_menu": (["self", "key", "global_pos"], [], False),
+            "_show_retained_curve_menu": (["self", "which", "label", "global_pos"], [], False),
+            "_copy_retained_kinetics": (["self", "label"], [], False),
+            "_export_kinetics_by_label": (["self", "label"], [], False),
+            "_copy_retained_spectrum": (["self", "label"], [], False),
+            "_export_spectrum_by_label": (["self", "key"], [], False),
+            "toggle_avg_band": (["self", "which"], [], False),
+            "start_avg_band": (["self", "which", "focus_input"], [], False),
+            "cancel_avg_band": (["self"], [], False),
+            "retain_avg_band": (["self"], [], False),
+            "is_avg_band_active": (["self", "which"], [], False),
+            "_on_avg_band_changed": (["self", "which", "lo", "hi"], [], False),
         }
 
         for name, (exp_args, exp_kwonly, exp_static) in expected_methods.items():
@@ -395,7 +438,7 @@ class AppDecouplingContractTests(unittest.TestCase):
         self.assertEqual(unresolved, [], f"Undefined globals in app.py: {unresolved}")
 
     def test_dag_and_lazy_qt_boundaries(self):
-        for name in ("smoke_hooks.py", "undo.py", "export_actions.py", "project_io.py", "menus_shortcuts.py"):
+        for name in ("smoke_hooks.py", "undo.py", "export_actions.py", "project_io.py", "menus_shortcuts.py", "retained_ops.py"):
             mod_path = os.path.join(UI_QT_DIR, name)
             with self.subTest(module=name):
                 source, tree = _parse_ast(mod_path)

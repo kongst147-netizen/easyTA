@@ -548,6 +548,9 @@ def new_project(app, confirm=True):
     if confirm and is_workspace_dirty(app):
         if not confirm_discard_or_save(app, confirm=True):
             return None
+    cancel_avg = getattr(app, "cancel_avg_band", None)
+    if callable(cancel_avg):
+        cancel_avg()
     app._close_kinetics_fit_dialog()
     app._close_global_kinetics_fit_dialog()
     app.state.kinetics_fits = []
@@ -669,6 +672,9 @@ def open_project(app, path=None, show_notes=True):
 
 def open_project_payload(app, payload, path, show_notes=True):
     """Restore files/pipeline/views/retained/settings from a payload."""
+    cancel_avg = getattr(app, "cancel_avg_band", None)
+    if callable(cancel_avg):
+        cancel_avg()
     app._close_kinetics_fit_dialog()
     app._close_global_kinetics_fit_dialog()
     base_dir = os.path.dirname(os.path.abspath(path))

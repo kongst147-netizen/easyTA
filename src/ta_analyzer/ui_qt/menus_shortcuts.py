@@ -609,6 +609,10 @@ def _focused_panel_key(app, watched=None):
 
 
 def _active_tool_cancelled(app):
+    is_avg = getattr(app, "is_avg_band_active", None)
+    if callable(is_avg) and is_avg():
+        app.cancel_avg_band()
+        return True
     cancelled = False
     heat = getattr(app, "heat_panel", None)
     if heat is not None:
@@ -754,18 +758,49 @@ def step_crosshair(app, axis, delta, auto_repeat=False, watched=None):
     return False
 
 
+def _is_avg_pill_input(app, widget):
+    if widget is None:
+        return False
+    for name in ("bl_panel", "tr_panel"):
+        panel = getattr(app, name, None)
+        if panel is None:
+            continue
+        for attr in ("_avg_from_edit", "_avg_to_edit"):
+            edit = getattr(panel, attr, None)
+            if edit is not None and _widget_in(widget, edit):
+                return True
+    return False
+
+
 def handle_key_press(app, event, watched=None):
-    """Dispatch Esc, Delete, and arrow scanning when no modal/text input blocks."""
+    """Dispatch Esc, Enter, Delete, and arrow scanning when no modal/text input blocks."""
     from PySide6 import QtCore, QtWidgets
 
     if QtWidgets.QApplication.activeModalWidget() is not None:
         return False
-    if is_text_input_focused():
-        return False
     key = event.key()
     mods = event.modifiers()
+    focus = QtWidgets.QApplication.focusWidget() or watched
+    if _is_avg_pill_input(app, focus):
+        if key == QtCore.Qt.Key_Escape:
+            return handle_escape(app, watched=watched)
+        if key in (QtCore.Qt.Key_Return, QtCore.Qt.Key_Enter):
+            is_avg = getattr(app, "is_avg_band_active", None)
+            if callable(is_avg) and is_avg():
+                app.retain_avg_band()
+                return True
+        return False
+    if is_text_input_focused():
+        return False
     if key == QtCore.Qt.Key_Escape:
         return handle_escape(app, watched=watched)
+    if key in (QtCore.Qt.Key_Return, QtCore.Qt.Key_Enter):
+        if not (mods & (QtCore.Qt.ControlModifier | QtCore.Qt.AltModifier
+                        | QtCore.Qt.MetaModifier)):
+            is_avg = getattr(app, "is_avg_band_active", None)
+            if callable(is_avg) and is_avg():
+                app.retain_avg_band()
+                return True
     if key in (QtCore.Qt.Key_Delete,):
         return handle_delete(app, watched=watched)
     if mods & (QtCore.Qt.ControlModifier | QtCore.Qt.AltModifier | QtCore.Qt.MetaModifier):
@@ -851,9 +886,13 @@ def install_shortcuts(app):
         getattr(getattr(app, "heat_panel", None), "plot", None),
         getattr(app, "tr_panel", None),
         getattr(getattr(app, "tr_panel", None), "plot", None),
+        getattr(getattr(app, "tr_panel", None), "_avg_from_edit", None),
+        getattr(getattr(app, "tr_panel", None), "_avg_to_edit", None),
         getattr(getattr(app, "tr_panel", None), "legend_window", None),
         getattr(app, "bl_panel", None),
         getattr(getattr(app, "bl_panel", None), "plot", None),
+        getattr(getattr(app, "bl_panel", None), "_avg_from_edit", None),
+        getattr(getattr(app, "bl_panel", None), "_avg_to_edit", None),
         getattr(getattr(app, "bl_panel", None), "legend_window", None),
         getattr(app, "controls_panel", None),
         getattr(getattr(app, "controls_panel", None), "file_list", None),

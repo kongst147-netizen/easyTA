@@ -180,6 +180,10 @@ class ProfilePanel(QtWidgets.QFrame):
     legend_hidden_changed = QtCore.Signal(str, bool)
     legend_selected_changed = QtCore.Signal(str, bool)
     legend_export_requested = QtCore.Signal(str)
+    avg_band_toggled = QtCore.Signal()
+    avg_band_changed = QtCore.Signal(float, float)
+    avg_band_retain_requested = QtCore.Signal()
+    avg_band_cancel_requested = QtCore.Signal()
 
     SCALE_OPTIONS = (("Lin", "linear"), ("Log", "log"))
     STYLE_OPTIONS = (("Line", "line"), ("L+Pt", "line_marker"),
@@ -288,8 +292,21 @@ class ProfilePanel(QtWidgets.QFrame):
         self._box_start = None
         self._box_start_scene = None
         self._box_rect = None
+        self._avg_active = False
+        self._avg_bounds = None
+        self._avg_range = None
+        self._avg_syncing_region = False
+        self._avg_pointer_captured = False
+        self._avg_preview_data = None
+        self._avg_preview_halo = None
+        self._avg_preview_curve = None
+        self._avg_throttle_timer = QtCore.QTimer(self)
+        self._avg_throttle_timer.setSingleShot(True)
+        self._avg_throttle_timer.setInterval(15)
+        self._avg_throttle_timer.timeout.connect(self._emit_avg_band_from_region)
 
         self._build_axis_buttons()
+        self._build_avg_band_ui()
         self.plot.pressed.connect(self._on_pressed)
         self.plot.dragged.connect(self._on_dragged)
         self.plot.released.connect(self._on_released)
@@ -314,7 +331,7 @@ class ProfilePanel(QtWidgets.QFrame):
     # ------------------------------------------------------------------ #
     _RANGE_ICON_KINDS = {"y_cur": "y_current", "y_all": "y_all",
                          "x_cur": "x_current", "x_all": "x_all",
-                         "box": "box"}
+                         "box": "box", "avg": "avg"}
 
     def _build_axis_buttons(self):
         """v3.2：范围按钮放进卡头 range_group（图标按钮，不再浮在绘图区）。"""
@@ -372,6 +389,17 @@ class ProfilePanel(QtWidgets.QFrame):
             lambda _checked=False: self.box_zoom_toggled.emit())
         group_layout.addWidget(box_button, 0, QtCore.Qt.AlignVCenter)
         self._tool_buttons["box"] = box_button
+
+        avg_button = range_tool_button(
+            self._range_group_inner, "%s_avg_btn" % self._which,
+            QtCore.Qt.PointingHandCursor)
+        avg_button.setToolTip(ui_text(
+            self._lang,
+            "range_tip_avg_bl" if self._which == "bl" else "range_tip_avg_tr"))
+        avg_button.clicked.connect(
+            lambda _checked=False: self.avg_band_toggled.emit())
+        group_layout.addWidget(avg_button, 0, QtCore.Qt.AlignVCenter)
+        self._tool_buttons["avg"] = avg_button
         self._refresh_range_icons()
 
     def _refresh_range_icons(self):
@@ -386,6 +414,490 @@ class ProfilePanel(QtWidgets.QFrame):
     def _place_axis_buttons(self):
         """v3.2 起范围按钮在卡头里，只保留图例定位（浮层不再移动）。"""
         self._place_legend()
+        self._place_avg_pill()
+
+    def _build_avg_band_ui(self):
+        """Build LinearRegionItem shaded band and floating inline control pill."""
+        self._avg_region = pg.LinearRegionItem(
+            values=(0.0, 1.0), orientation="vertical",
+            movable=True, swapMode="sort")
+        self._avg_region.setZValue(15)
+        self._avg_region.setVisible(False)
+        self.plot_item.addItem(self._avg_region, ignoreBounds=True)
+        self._avg_region.sigRegionChanged.connect(self._on_avg_region_moved)
+        self._avg_region.sigRegionChangeFinished.connect(
+            self._on_avg_region_finished)
+        self._apply_avg_band_colors()
+
+        pill = QtWidgets.QFrame(self.plot.viewport())
+        pill.setObjectName("%s_avg_pill" % self._which)
+        pill.setFrameShape(QtWidgets.QFrame.StyledPanel)
+        pill_root = QtWidgets.QVBoxLayout(pill)
+        pill_root.setContentsMargins(6, 4, 6, 4)
+        pill_root.setSpacing(3)
+        self._avg_pill_root = pill_root
+        self._avg_row1 = QtWidgets.QHBoxLayout()
+        self._avg_row1.setContentsMargins(0, 0, 0, 0)
+        self._avg_row1.setSpacing(4)
+        self._avg_row2 = QtWidgets.QHBoxLayout()
+        self._avg_row2.setContentsMargins(0, 0, 0, 0)
+        self._avg_row2.setSpacing(4)
+        pill_root.addLayout(self._avg_row1)
+        pill_root.addLayout(self._avg_row2)
+        self._avg_pill_wrapped = False
+        self._avg_from_dirty = False
+        self._avg_to_dirty = False
+        self._avg_valid = True
+
+        mono = QtGui.QFont()
+        mono.setFamilies(["Cascadia Mono", "Consolas", "monospace"])
+        mono.setStyleHint(QtGui.QFont.Monospace)
+
+        self._avg_from_label = QtWidgets.QLabel(pill)
+        self._avg_from_edit = QtWidgets.QLineEdit(pill)
+        self._avg_from_edit.setObjectName("%s_avg_from_edit" % self._which)
+        self._avg_from_edit.setProperty("role", "numeric")
+        self._avg_from_edit.setFont(mono)
+        self._avg_from_edit.setFixedWidth(58)
+        self._avg_from_edit.setAlignment(QtCore.Qt.AlignRight)
+
+        self._avg_dash_label = QtWidgets.QLabel("—", pill)
+
+        self._avg_to_label = QtWidgets.QLabel(pill)
+        self._avg_to_edit = QtWidgets.QLineEdit(pill)
+        self._avg_to_edit.setObjectName("%s_avg_to_edit" % self._which)
+        self._avg_to_edit.setProperty("role", "numeric")
+        self._avg_to_edit.setFont(mono)
+        self._avg_to_edit.setFixedWidth(58)
+        self._avg_to_edit.setAlignment(QtCore.Qt.AlignRight)
+
+        self._avg_info_label = QtWidgets.QLabel(pill)
+        self._avg_info_label.setObjectName("%s_avg_info_label" % self._which)
+        self._avg_info_label.setTextFormat(QtCore.Qt.PlainText)
+
+        self._avg_retain_btn = QtWidgets.QPushButton(pill)
+        self._avg_retain_btn.setObjectName("%s_avg_retain_btn" % self._which)
+        self._avg_retain_btn.setProperty("primary", True)
+        self._avg_retain_btn.setCursor(QtCore.Qt.PointingHandCursor)
+
+        self._avg_cancel_btn = QtWidgets.QPushButton("✕", pill)
+        self._avg_cancel_btn.setObjectName("%s_avg_cancel_btn" % self._which)
+        self._avg_cancel_btn.setCursor(QtCore.Qt.PointingHandCursor)
+        self._avg_cancel_btn.setFixedWidth(26)
+
+        self._set_avg_pill_wrapped(False, force=True)
+
+        self._avg_from_edit.textChanged.connect(self._mark_avg_from_dirty)
+        self._avg_to_edit.textChanged.connect(self._mark_avg_to_dirty)
+        self._avg_from_edit.editingFinished.connect(self._on_avg_edit_committed)
+        self._avg_from_edit.returnPressed.connect(self._on_avg_edit_committed)
+        self._avg_to_edit.editingFinished.connect(self._on_avg_edit_committed)
+        self._avg_to_edit.returnPressed.connect(self._on_avg_edit_committed)
+        self._avg_retain_btn.clicked.connect(
+            lambda _checked=False: self.avg_band_retain_requested.emit())
+        self._avg_cancel_btn.clicked.connect(
+            lambda _checked=False: self.avg_band_cancel_requested.emit())
+
+        pill.hide()
+        self.avg_pill = pill
+
+    def _set_avg_pill_wrapped(self, wrapped, force=False):
+        wrapped = bool(wrapped)
+        if not force and getattr(self, "_avg_pill_wrapped", False) == wrapped:
+            return
+        self._avg_pill_wrapped = wrapped
+        for row in (self._avg_row1, self._avg_row2):
+            while row.count():
+                row.takeAt(0)
+        if not wrapped:
+            self._avg_info_label.setWordWrap(False)
+            self._avg_info_label.setSizePolicy(
+                QtWidgets.QSizePolicy.Preferred,
+                QtWidgets.QSizePolicy.Preferred)
+            for widget in (
+                    self._avg_from_label, self._avg_from_edit,
+                    self._avg_dash_label, self._avg_to_label,
+                    self._avg_to_edit, self._avg_info_label,
+                    self._avg_retain_btn, self._avg_cancel_btn):
+                self._avg_row1.addWidget(widget, 0, QtCore.Qt.AlignVCenter)
+            self._avg_pill_root.setSpacing(0)
+        else:
+            self._avg_info_label.setWordWrap(True)
+            self._avg_info_label.setSizePolicy(
+                QtWidgets.QSizePolicy.Expanding,
+                QtWidgets.QSizePolicy.Preferred)
+            for widget in (
+                    self._avg_from_label, self._avg_from_edit,
+                    self._avg_dash_label, self._avg_to_label,
+                    self._avg_to_edit):
+                self._avg_row1.addWidget(widget, 0, QtCore.Qt.AlignVCenter)
+            self._avg_row1.addStretch(1)
+            self._avg_row1.addWidget(
+                self._avg_retain_btn, 0, QtCore.Qt.AlignVCenter)
+            self._avg_row1.addWidget(
+                self._avg_cancel_btn, 0, QtCore.Qt.AlignVCenter)
+            self._avg_row2.addWidget(
+                self._avg_info_label, 1, QtCore.Qt.AlignVCenter)
+            self._avg_pill_root.setSpacing(3)
+
+    def _place_avg_pill(self):
+        pill = getattr(self, "avg_pill", None)
+        if pill is None or not pill.isVisible():
+            return
+        vp_w = max(1, int(self.plot.viewport().width()))
+        vp_h = max(1, int(self.plot.viewport().height()))
+        max_w = max(120, vp_w - 8)
+        pill.setMaximumWidth(max_w)
+        self._set_avg_pill_wrapped(False)
+        self._avg_pill_root.activate()
+        single_w = max(int(pill.sizeHint().width()),
+                       int(pill.minimumSizeHint().width()))
+        if single_w > max_w:
+            self._set_avg_pill_wrapped(True)
+            self._avg_pill_root.activate()
+        hint = pill.sizeHint()
+        min_hint = pill.minimumSizeHint()
+        target_w = min(max(int(hint.width()), int(min_hint.width()), 120), max_w)
+        h_for_w = pill.heightForWidth(target_w)
+        target_h = max(int(h_for_w if h_for_w > 0 else 0),
+                       int(hint.height()), int(min_hint.height()), 28)
+        pill.resize(target_w, target_h)
+        actual_w = int(pill.width())
+        actual_h = int(pill.height())
+        try:
+            rect = self.view_box.sceneBoundingRect()
+            top_left = self.plot.mapFromScene(rect.topLeft())
+            top_right = self.plot.mapFromScene(rect.topRight())
+            vb_left = int(top_left.x())
+            vb_right = int(top_right.x())
+            vb_top = int(top_left.y())
+        except Exception:       # noqa: BLE001
+            vb_left, vb_right, vb_top = 4, vp_w - 4, 4
+        center_x = (vb_left + vb_right - actual_w) // 2
+        max_x = max(4, vp_w - actual_w - 4)
+        min_x = min(max(4, vb_left + 6), max_x)
+        x = max(min_x, min(center_x, max_x))
+        max_y = max(4, vp_h - actual_h - 4)
+        y = max(4, min(max(4, vb_top + 6), max_y))
+        pill.move(x, y)
+        pill.raise_()
+
+    def _apply_avg_band_colors(self):
+        region = getattr(self, "_avg_region", None)
+        if region is None:
+            return
+        accent = self._accent_color()
+        fill = pg.mkColor(accent)
+        fill.setAlpha(45)
+        hover_fill = pg.mkColor(accent)
+        hover_fill.setAlpha(68)
+        region.setBrush(pg.mkBrush(fill))
+        region.setHoverBrush(pg.mkBrush(hover_fill))
+        edge_pen = pg.mkPen(accent, width=1.6)
+        hover_pen = pg.mkPen(accent, width=2.2)
+        for line in getattr(region, "lines", ()):
+            line.setPen(edge_pen)
+            line.setHoverPen(hover_pen)
+
+    def _apply_avg_preview_colors(self):
+        if self._avg_preview_halo is None or self._avg_preview_curve is None:
+            return
+        accent = self._accent_color()
+        halo_color = pg.mkColor(accent)
+        halo_color.setAlpha(72)
+        halo_pen = pg.mkPen(halo_color, width=6.0)
+        halo_pen.setCapStyle(QtCore.Qt.RoundCap)
+        main_pen = pg.mkPen(accent, width=2.2, style=QtCore.Qt.DashDotLine)
+        self._avg_preview_halo.setPen(halo_pen)
+        self._avg_preview_curve.setPen(main_pen)
+
+    def _ensure_avg_preview_items(self):
+        if self._avg_preview_halo is None:
+            self._avg_preview_halo = pg.PlotDataItem(connect="finite")
+            self._avg_preview_halo.setZValue(12)
+            self._avg_preview_halo.setVisible(False)
+            self.plot_item.addItem(self._avg_preview_halo, ignoreBounds=True)
+        if self._avg_preview_curve is None:
+            self._avg_preview_curve = pg.PlotDataItem(connect="finite")
+            self._avg_preview_curve.setZValue(13)
+            self._avg_preview_curve.setVisible(False)
+            self.plot_item.addItem(self._avg_preview_curve, ignoreBounds=True)
+        self._apply_avg_preview_colors()
+
+    def set_avg_preview(self, x_data, y_data, state=None):
+        """Draw or update the live interval-averaged preview curve on this panel."""
+        state = state or self._state
+        if state is None or x_data is None or y_data is None:
+            self.clear_avg_preview()
+            return
+        x_arr = np.asarray(x_data, dtype=float).ravel()
+        y_arr = np.asarray(y_data, dtype=float).ravel()
+        if x_arr.size == 0 or y_arr.size == 0 or x_arr.size != y_arr.size:
+            self.clear_avg_preview()
+            return
+        self._avg_preview_data = (x_arr.copy(), y_arr.copy())
+        x_plot = self._map_x(x_arr, state)
+        unit_scale = float(getattr(state.view, "unit_scale", 1.0))
+        y_plot = y_arr * unit_scale
+        mask = np.isfinite(x_plot) & np.isfinite(y_plot)
+        self._ensure_avg_preview_items()
+        if not np.any(mask):
+            self._avg_preview_halo.setData([], [])
+            self._avg_preview_curve.setData([], [])
+            self._avg_preview_halo.setVisible(False)
+            self._avg_preview_curve.setVisible(False)
+            return
+        xv = x_plot[mask]
+        yv = y_plot[mask]
+        self._avg_preview_halo.setData(xv, yv)
+        self._avg_preview_curve.setData(xv, yv)
+        self._avg_preview_halo.setVisible(True)
+        self._avg_preview_curve.setVisible(True)
+
+    def clear_avg_preview(self):
+        """Clear and hide the live averaging preview curve."""
+        self._avg_preview_data = None
+        for item in (self._avg_preview_halo, self._avg_preview_curve):
+            if item is not None:
+                try:
+                    item.setData([], [])
+                    item.setVisible(False)
+                except Exception:   # noqa: BLE001
+                    pass
+
+    def avg_preview_data(self):
+        """Return currently plotted preview (x_plot, y_plot) arrays, or None."""
+        if (self._avg_preview_curve is None
+                or not self._avg_preview_curve.isVisible()):
+            return None
+        data = self._avg_preview_curve.getData()
+        return (np.asarray(data[0], dtype=float),
+                np.asarray(data[1], dtype=float))
+
+    def _format_avg_coord(self, value):
+        val = float(value)
+        if self._which == "bl":
+            return "%.2f" % val
+        if val == 0.0:
+            return "0.000"
+        if 0.01 <= abs(val) < 1000.0:
+            return "%.3f" % val
+        return "%.4g" % val
+
+    def _mark_avg_from_dirty(self, *_args):
+        if self._avg_active:
+            self._avg_from_dirty = True
+            self._avg_retain_btn.setEnabled(True)
+
+    def _mark_avg_to_dirty(self, *_args):
+        if self._avg_active:
+            self._avg_to_dirty = True
+            self._avg_retain_btn.setEnabled(True)
+
+    def _set_avg_edits(self, lo, hi):
+        for edit, val in ((self._avg_from_edit, lo), (self._avg_to_edit, hi)):
+            edit.blockSignals(True)
+            edit.setText(self._format_avg_coord(val))
+            edit.blockSignals(False)
+        self._avg_from_dirty = False
+        self._avg_to_dirty = False
+
+    def start_avg_band(self, lo, hi, bounds=None, focus_input=False):
+        """Show and position the LinearRegionItem and floating control pill."""
+        if self._state is None:
+            return False
+        lo_val, hi_val = sorted((float(lo), float(hi)))
+        if bounds is not None:
+            b_lo, b_hi = sorted((float(bounds[0]), float(bounds[1])))
+            self._avg_bounds = (b_lo, b_hi)
+            lo_val = max(b_lo, min(b_hi, lo_val))
+            hi_val = max(b_lo, min(b_hi, hi_val))
+            if lo_val > hi_val:
+                lo_val, hi_val = hi_val, lo_val
+        else:
+            self._avg_bounds = None
+
+        mapped = np.asarray(
+            self._map_x(np.asarray([lo_val, hi_val], dtype=float), self._state),
+            dtype=float)
+        if not np.all(np.isfinite(mapped)):
+            return False
+        if self._avg_bounds is not None:
+            mapped_b = np.asarray(
+                self._map_x(np.asarray(self._avg_bounds, dtype=float),
+                            self._state),
+                dtype=float)
+            if np.all(np.isfinite(mapped_b)) and mapped_b[1] >= mapped_b[0]:
+                self._avg_region.setBounds(
+                    [float(mapped_b[0]), float(mapped_b[1])])
+            else:
+                self._avg_region.setBounds([None, None])
+        else:
+            self._avg_region.setBounds([None, None])
+
+        self._avg_syncing_region = True
+        try:
+            self._avg_region.setRegion((float(mapped[0]), float(mapped[1])))
+        finally:
+            self._avg_syncing_region = False
+        self._avg_range = (lo_val, hi_val)
+        self._avg_active = True
+        self._avg_valid = True
+        self._avg_region.setVisible(True)
+        self._set_avg_edits(lo_val, hi_val)
+        self._avg_retain_btn.setEnabled(True)
+        self.avg_pill.show()
+        self._place_avg_pill()
+        self.set_tool_state("avg", True)
+        if focus_input:
+            self._avg_from_edit.setFocus()
+            self._avg_from_edit.selectAll()
+        return True
+
+    def stop_avg_band(self):
+        """Hide the LinearRegionItem and floating control pill."""
+        self._avg_throttle_timer.stop()
+        self._avg_active = False
+        self._avg_valid = False
+        self._avg_from_dirty = False
+        self._avg_to_dirty = False
+        self._avg_pointer_captured = False
+        self._avg_bounds = None
+        self._avg_range = None
+        self._avg_region.setVisible(False)
+        self.avg_pill.hide()
+        self.set_tool_state("avg", False)
+
+    def is_avg_band_active(self):
+        return bool(self._avg_active)
+
+    def avg_band_range(self):
+        return tuple(self._avg_range) if self._avg_range is not None else None
+
+    def set_avg_pill_status(self, info_text, valid=True, tooltip=""):
+        self._avg_valid = bool(valid)
+        self._avg_info_label.setText(str(info_text or ""))
+        self._avg_info_label.setToolTip(str(tooltip or ""))
+        self._avg_retain_btn.setEnabled(self._avg_valid)
+        self._place_avg_pill()
+
+    def _on_avg_region_moved(self):
+        if self._avg_syncing_region or not self._avg_active:
+            return
+        if not self._avg_throttle_timer.isActive():
+            self._avg_throttle_timer.start()
+
+    def _on_avg_region_finished(self):
+        if self._avg_syncing_region or not self._avg_active:
+            return
+        self._avg_throttle_timer.stop()
+        self._emit_avg_band_from_region()
+
+    def _emit_avg_band_from_region(self):
+        if not self._avg_active or self._state is None:
+            return
+        plot_lo, plot_hi = self._avg_region.getRegion()
+        data_vals = np.asarray(
+            self._map_x_inverse(
+                np.asarray([plot_lo, plot_hi], dtype=float), self._state),
+            dtype=float)
+        if not np.all(np.isfinite(data_vals)):
+            return
+        lo, hi = sorted((float(data_vals[0]), float(data_vals[1])))
+        if self._avg_bounds is not None:
+            b_lo, b_hi = self._avg_bounds
+            lo = max(b_lo, min(b_hi, lo))
+            hi = max(b_lo, min(b_hi, hi))
+        self._avg_range = (lo, hi)
+        self._set_avg_edits(lo, hi)
+        self.avg_band_changed.emit(lo, hi)
+
+    def _on_avg_edit_committed(self):
+        if not self._avg_active or not (self._avg_from_dirty or self._avg_to_dirty):
+            return
+        self.commit_avg_inputs()
+
+    def sync_avg_band_for_retain(self):
+        """Ensure pending user edits or throttled region moves are synced before Retain."""
+        if not self._avg_active or self._state is None:
+            return False
+        if self._avg_from_dirty or self._avg_to_dirty:
+            if not self.commit_avg_inputs():
+                return False
+        elif self._avg_throttle_timer.isActive():
+            self._avg_throttle_timer.stop()
+            self._emit_avg_band_from_region()
+        return bool(self._avg_valid)
+
+    def commit_avg_inputs(self):
+        """Parse edited From/To inputs (preserving untouched endpoints), sync region, and emit."""
+        if not self._avg_active or self._state is None:
+            return False
+        cur_range = self._avg_range
+        parse_from = self._avg_from_dirty or cur_range is None
+        parse_to = self._avg_to_dirty or cur_range is None
+        try:
+            lo = (float(self._avg_from_edit.text().strip())
+                  if parse_from else float(cur_range[0]))
+            hi = (float(self._avg_to_edit.text().strip())
+                  if parse_to else float(cur_range[1]))
+        except ValueError:
+            self.set_avg_pill_status(
+                ui_text(self._lang, "avg_pill_invalid"), valid=False)
+            return False
+        if not (np.isfinite(lo) and np.isfinite(hi)):
+            self.set_avg_pill_status(
+                ui_text(self._lang, "avg_pill_invalid"), valid=False)
+            return False
+        if lo > hi:
+            lo, hi = hi, lo
+        if self._avg_bounds is not None:
+            b_lo, b_hi = self._avg_bounds
+            lo = max(b_lo, min(b_hi, lo))
+            hi = max(b_lo, min(b_hi, hi))
+            if lo > hi:
+                lo, hi = hi, lo
+        mapped = np.asarray(
+            self._map_x(np.asarray([lo, hi], dtype=float), self._state),
+            dtype=float)
+        if not np.all(np.isfinite(mapped)):
+            self.set_avg_pill_status(
+                ui_text(self._lang, "avg_pill_invalid"), valid=False)
+            return False
+        self._set_avg_edits(lo, hi)
+        self._avg_syncing_region = True
+        try:
+            self._avg_region.setRegion((float(mapped[0]), float(mapped[1])))
+        finally:
+            self._avg_syncing_region = False
+        self._avg_range = (float(lo), float(hi))
+        self.avg_band_changed.emit(float(lo), float(hi))
+        return True
+
+    def _avg_region_hit_zone(self, scene_pos):
+        """Return 'edge', 'body', or None for pointer interaction with active avg band."""
+        if not self._avg_active or not self._avg_region.isVisible():
+            return None
+        scene = self.plot.scene()
+        grabber = scene.mouseGrabberItem() if scene is not None else None
+        if grabber in getattr(self._avg_region, "lines", ()):
+            return "edge"
+        if grabber is self._avg_region:
+            return "body"
+        if not self.view_box.sceneBoundingRect().contains(scene_pos):
+            return None
+        r_lo, r_hi = self._avg_region.getRegion()
+        sx_lo = self.view_box.mapViewToScene(
+            QtCore.QPointF(float(r_lo), 0.0)).x()
+        sx_hi = self.view_box.mapViewToScene(
+            QtCore.QPointF(float(r_hi), 0.0)).x()
+        if (abs(scene_pos.x() - sx_lo) <= 6.0
+                or abs(scene_pos.x() - sx_hi) <= 6.0):
+            return "edge"
+        x_min, x_max = min(sx_lo, sx_hi), max(sx_lo, sx_hi)
+        if x_min <= scene_pos.x() <= x_max:
+            return "body"
+        return None
 
     def _build_floating_legend(self):
         """把自绘图例搬进无边框浮窗（圆角卡片 + 投影，可拖动/关闭）。
@@ -600,6 +1112,8 @@ class ProfilePanel(QtWidgets.QFrame):
         self._placeholder.setColor(spec["muted"])
         if getattr(self, "legend_widget", None) is not None:
             self.legend_widget.set_spec(spec)
+        self._apply_avg_band_colors()
+        self._apply_avg_preview_colors()
         self._refresh_range_icons()
 
     def retranslate(self, lang):
@@ -611,11 +1125,21 @@ class ProfilePanel(QtWidgets.QFrame):
             "x_cur": "range_tip_x_cur",
             "x_all": "range_tip_x_all",
             "box": "range_tip_box",
+            "avg": "range_tip_avg_bl" if self._which == "bl" else "range_tip_avg_tr",
         }
         for key, button in getattr(self, "_tool_buttons", {}).items():
             tip_key = tip_keys.get(key)
             if tip_key:
                 button.setToolTip(ui_text(lang, tip_key))
+        if hasattr(self, "_avg_from_label"):
+            self._avg_from_label.setText(ui_text(lang, "avg_pill_from"))
+            self._avg_to_label.setText(ui_text(lang, "avg_pill_to"))
+            self._avg_retain_btn.setText(ui_text(lang, "avg_pill_retain"))
+            self._avg_retain_btn.setToolTip(
+                ui_text(lang, "avg_pill_retain_tip"))
+            self._avg_cancel_btn.setToolTip(
+                ui_text(lang, "avg_pill_cancel_tip"))
+            self._place_avg_pill()
         legend = getattr(self, "legend_widget", None)
         if legend is not None:
             legend.set_language(lang)
@@ -648,6 +1172,8 @@ class ProfilePanel(QtWidgets.QFrame):
         except Exception:           # noqa: BLE001 - 图例不可用不应阻断空状态
             pass
         self._marker.setVisible(False)
+        self.stop_avg_band()
+        self.clear_avg_preview()
         for side in ("bottom", "left"):
             try:
                 self.plot_item.getAxis(side).setTicks([[]])
@@ -961,6 +1487,9 @@ class ProfilePanel(QtWidgets.QFrame):
         if self._box_armed:
             self._begin_box(scene_pos)
             return
+        if self._avg_region_hit_zone(scene_pos) is not None:
+            self._avg_pointer_captured = True
+            return
         value = self._scene_to_data_x(scene_pos)
         if value is not None and np.isfinite(value):
             self.before_pick.emit(int(self.plot._press_seq))
@@ -969,6 +1498,8 @@ class ProfilePanel(QtWidgets.QFrame):
     def _on_dragged(self, scene_pos):
         if self._box_armed and self._box_start is not None:
             self._update_box(scene_pos)
+            return
+        if self._avg_pointer_captured:
             return
         import time
         now = time.monotonic()
@@ -982,6 +1513,9 @@ class ProfilePanel(QtWidgets.QFrame):
         if self._box_armed:
             self._finish_box(scene_pos)
             return
+        if self._avg_pointer_captured:
+            self._avg_pointer_captured = False
+            return
         if self._dragging:
             # 松手位置也生效（拖拽中 20 ms 节流可能丢掉最后一帧），随后补全量重绘
             value = self._scene_to_data_x(scene_pos)
@@ -994,6 +1528,14 @@ class ProfilePanel(QtWidgets.QFrame):
         return bool(self._dragging)
 
     def _on_hovered(self, scene_pos):
+        if not self._box_armed:
+            hit = self._avg_region_hit_zone(scene_pos)
+            if hit == "edge":
+                self.plot.setCursor(QtCore.Qt.SizeHorCursor)
+                return
+            if hit == "body":
+                self.plot.setCursor(QtCore.Qt.OpenHandCursor)
+                return
         if self.view_box.sceneBoundingRect().contains(scene_pos):
             self.plot.setCursor(QtCore.Qt.CrossCursor)
         else:

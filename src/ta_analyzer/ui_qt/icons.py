@@ -198,6 +198,29 @@ def _draw_box(painter, size, color):
     painter.drawRoundedRect(rect, s * 0.06, s * 0.06)
 
 
+def _draw_avg(painter, size, color):
+    """Shaded interval band with vertical boundaries and mean curve line."""
+    from PySide6 import QtCore, QtGui
+
+    s = float(size)
+    fill = QtGui.QColor(color)
+    fill.setAlpha(60)
+    band = QtCore.QRectF(s * 0.30, s * 0.22, s * 0.40, s * 0.56)
+    painter.setPen(QtCore.Qt.NoPen)
+    painter.setBrush(QtGui.QBrush(fill))
+    painter.drawRect(band)
+
+    pen = QtGui.QPen(QtGui.QColor(color), max(1.4, s * 0.08))
+    pen.setCapStyle(QtCore.Qt.RoundCap)
+    painter.setPen(pen)
+    painter.setBrush(QtCore.Qt.NoBrush)
+    painter.drawLine(_pt(s * 0.30, s * 0.20), _pt(s * 0.30, s * 0.80))
+    painter.drawLine(_pt(s * 0.70, s * 0.20), _pt(s * 0.70, s * 0.80))
+    painter.drawPolyline([
+        _pt(s * 0.16, s * 0.62), _pt(s * 0.36, s * 0.44),
+        _pt(s * 0.64, s * 0.44), _pt(s * 0.84, s * 0.62)])
+
+
 def axis_range_icon(kind, color, active_color=None):
     """范围按钮图标：Normal=color，On=active_color（未选中/选中两态）。"""
     from PySide6 import QtGui
@@ -214,6 +237,8 @@ def axis_range_icon(kind, color, active_color=None):
         try:
             if kind == "box":
                 _draw_box(painter, size, state_color)
+            elif kind == "avg":
+                _draw_avg(painter, size, state_color)
             else:
                 _draw_axis_range(painter, size, state_color, kind)
         finally:

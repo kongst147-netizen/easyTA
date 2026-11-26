@@ -45,7 +45,7 @@ from ..core.ops import run_pipeline_op
 from ..core.pipeline import apply_pipeline_steps, dataset_from_op_result
 from ..io import prefs as prefs_mod
 from ..io.sources import source_file_record
-from . import export_actions, menus_shortcuts, project_io, smoke_hooks, undo
+from . import export_actions, menus_shortcuts, project_io, retained_ops, smoke_hooks, undo
 from . import normalization as normalization_mod
 from . import origin_export
 from . import pipeline as pipeline_helpers
@@ -173,6 +173,7 @@ class QtApp(QtWidgets.QMainWindow):
         self._recent_menu = None
         self.tr_box_zoom = False
         self.bl_box_zoom = False
+        self._avg_band_state = None
         self._export_smoke_result = None
         self._origin_export_busy = False
         self._origin_last_result = None
@@ -483,6 +484,12 @@ class QtApp(QtWidgets.QMainWindow):
                 "tr", xlo, xhi, ylo, yhi))
         self.tr_panel.box_zoom_finished.connect(
             lambda: self._on_box_zoom_finished("tr"))
+        self.tr_panel.avg_band_toggled.connect(
+            lambda: self.toggle_avg_band("tr"))
+        self.tr_panel.avg_band_changed.connect(
+            lambda lo, hi: self._on_avg_band_changed("tr", lo, hi))
+        self.tr_panel.avg_band_retain_requested.connect(self.retain_avg_band)
+        self.tr_panel.avg_band_cancel_requested.connect(self.cancel_avg_band)
         self.tr_panel.legend_hidden_changed.connect(
             lambda label, hidden: self._on_legend_hidden("tr", label, hidden))
         self.tr_panel.legend_selected_changed.connect(
@@ -521,6 +528,12 @@ class QtApp(QtWidgets.QMainWindow):
                 "bl", xlo, xhi, ylo, yhi))
         self.bl_panel.box_zoom_finished.connect(
             lambda: self._on_box_zoom_finished("bl"))
+        self.bl_panel.avg_band_toggled.connect(
+            lambda: self.toggle_avg_band("bl"))
+        self.bl_panel.avg_band_changed.connect(
+            lambda lo, hi: self._on_avg_band_changed("bl", lo, hi))
+        self.bl_panel.avg_band_retain_requested.connect(self.retain_avg_band)
+        self.bl_panel.avg_band_cancel_requested.connect(self.cancel_avg_band)
         self.bl_panel.legend_hidden_changed.connect(
             lambda label, hidden: self._on_legend_hidden("bl", label, hidden))
         self.bl_panel.legend_selected_changed.connect(
@@ -569,6 +582,7 @@ class QtApp(QtWidgets.QMainWindow):
         if self._global_kinetics_fit_dialog is not None:
             self._global_kinetics_fit_dialog.set_theme(colors)
         self.redraw_all()
+        self._resync_avg_band()
         self._update_window_title()
         if self.isVisible():
             self._apply_native_title_bar()
@@ -613,6 +627,7 @@ class QtApp(QtWidgets.QMainWindow):
         if self._global_kinetics_fit_dialog is not None:
             self._global_kinetics_fit_dialog.set_theme(colors)
         self.redraw_all()
+        self._resync_avg_band()
         self._update_window_title()
 
     def _on_language_action(self, code, _checked=False):
@@ -687,6 +702,7 @@ class QtApp(QtWidgets.QMainWindow):
                     pass
         if self.data.dataset is not None:
             self.redraw_all()
+        self._resync_avg_band()
 
     # ------------------------------------------------------------------ #
     # 数据加载 / 切换
@@ -1189,37 +1205,7 @@ class QtApp(QtWidgets.QMainWindow):
                 "curves": curves}
 
     def add_batch_curves(self, products):
-        """Append batch average curves to the main-window retained plots."""
-        products = [item for item in (products or []) if item is not None]
-        if not products:
-            return 0
-        self._push_undo("Add Batch Averages")
-        added = 0
-        for product in products:
-            try:
-                x = np.asarray(product.get("x"), dtype=float).ravel()
-                y = np.asarray(product.get("y"), dtype=float).ravel()
-                kind = str(product.get("kind") or "kinetics")
-                label = str(product.get("label") or "batch average")
-                source = os.path.splitext(os.path.basename(
-                    str(product.get("source") or "")))[0]
-                base = ("%s | %s" % (source, label)) if source else label
-                origin = str(product.get("source") or "") or base
-                if kind == "spectrum":
-                    unique = self._unique_retained_label("bl", base, None)
-                    self.retained.spectra.append((x.copy(), y.copy(), unique))
-                    self.retained.bl_origins[unique] = origin
-                else:
-                    unique = self._unique_retained_label("tr", base, None)
-                    self.retained.curves.append((x.copy(), y.copy(), unique))
-                    self.retained.tr_origins[unique] = origin
-                added += 1
-            except (TypeError, ValueError):
-                continue
-        if added:
-            self.redraw_tr()
-            self.redraw_bl()
-        return added
+        return retained_ops.add_batch_curves(self, products)
 
     def last_average_ranges(self):
         return batch_core.last_average_ranges(self.pipeline)
@@ -1377,6 +1363,7 @@ class QtApp(QtWidgets.QMainWindow):
         if remaining:
             self.set_current(min(targets[0], remaining - 1))
         else:
+            self.cancel_avg_band()
             self.data.dataset = None
             self.data.wl_idx = None
             self.data.t_idx = None
@@ -1433,8 +1420,11 @@ class QtApp(QtWidgets.QMainWindow):
         点在热图上选波长/时间、选波长输入框、程序化 set_current 都会调用；
         点右下角数据集行（keep_tr=True）不会调用 —— 右上角保持原样。
         """
+        prev_tr = getattr(self.data, "tr_dataset", None)
         dataset = self.data.dataset
         self.data.tr_dataset = dataset
+        if dataset is not prev_tr and self.is_avg_band_active("tr"):
+            self.cancel_avg_band()
         if dataset is None:
             self.data.tr_wl_idx = None
             self.data.tr_t_idx = None
@@ -1489,6 +1479,8 @@ class QtApp(QtWidgets.QMainWindow):
         """
         if not (0 <= int(index) < len(self.data.files)):
             return
+        if self.is_avg_band_active():
+            self.cancel_avg_band()
         previous_wl, previous_t = self._current_selection_values()
         self.data.dataset = self.data.files[int(index)]
         dataset = self.data.dataset
@@ -1634,6 +1626,8 @@ class QtApp(QtWidgets.QMainWindow):
     def redraw_all(self):
         """热图 + 两条曲线 + 工具条 + 状态栏（v1 redraw_all）。"""
         if self.data.dataset is None:
+            if self.is_avg_band_active():
+                self.cancel_avg_band()
             self.heat_panel.set_placeholder()
             self.heat_panel.set_color_center_zero(
                 bool(self.ranges.color_center_zero))
@@ -1801,6 +1795,8 @@ class QtApp(QtWidgets.QMainWindow):
         self.bl_panel.set_tool_state("y_all", self.ranges.lock_all_bl)
         self.bl_panel.set_tool_state("x_cur", self.ranges.auto_x_bl)
         self.bl_panel.set_tool_state("x_all", self.ranges.lock_all_x_bl)
+        self.tr_panel.set_tool_state("avg", self.is_avg_band_active("tr"))
+        self.bl_panel.set_tool_state("avg", self.is_avg_band_active("bl"))
         self.bl_panel.set_sync_scale_enabled(not self._norm_active("bl"))
         self.controls_panel.set_cmap(self.view.cmap_name)
         self._sync_kinetics_fit_actions()
@@ -2050,6 +2046,7 @@ class QtApp(QtWidgets.QMainWindow):
                               ranges.bl_ylim[1] * ratio)
         self._sync_unit_actions()
         self.redraw_all()
+        self._resync_avg_band()
         self._update_window_title()
 
     def _sync_unit_actions(self):
@@ -2069,12 +2066,14 @@ class QtApp(QtWidgets.QMainWindow):
         if self.data.dataset is not None:
             self.redraw_heatmap()
             self.redraw_bl()
+        self._resync_avg_band()
         self._update_window_title()
 
     def _on_tr_scale_changed(self, scale):
         self.view.tr_scale = "log" if scale == "log" else "linear"
         if self.data.dataset is not None:
             self.redraw_tr()
+        self._resync_avg_band()
         self._update_window_title()
 
     def _on_tr_style_changed(self, style):
@@ -2102,6 +2101,7 @@ class QtApp(QtWidgets.QMainWindow):
         if self.data.dataset is not None:
             self.redraw_heatmap()
             self.redraw_bl()
+        self._resync_avg_band()
         self._update_window_title()
 
     def _on_chirp_mode_action(self, mode, _checked=False):
@@ -2114,6 +2114,7 @@ class QtApp(QtWidgets.QMainWindow):
         self.ranges.tr_ylim = None
         if self.data.dataset is not None:
             self.redraw_tr()
+        self._resync_avg_band()
         self._update_window_title()
 
     def _on_heatmap_scale_action(self, scale, _checked=False):
@@ -2467,87 +2468,25 @@ class QtApp(QtWidgets.QMainWindow):
         self.set_color_levels(low, high)
 
     # ------------------------------------------------------------------ #
-    # 保留曲线（Retain 菜单 / Ctrl+X / Ctrl+S）
+    # 保留曲线（Retain 菜单 / Ctrl+X / Ctrl+S；实现见 ui_qt/retained_ops.py）
     # ------------------------------------------------------------------ #
     @staticmethod
     def _dedupe_retained_labels(items):
-        """让一组保留曲线的标签互不相同（旧项目/异常路径的兜底）。"""
-        seen = set()
-        result = []
-        for x, y, label in items or ():
-            base = str(label)
-            unique = base
-            index = 2
-            while unique in seen:
-                unique = "%s (%d)" % (base, index)
-                index += 1
-            seen.add(unique)
-            result.append((x, y, unique))
-        return result
+        return retained_ops.dedupe_retained_labels(items)
 
     @staticmethod
     def _dataset_source_tip(dataset):
-        """曲线来源的完整文件名/路径（图例悬浮提示用）。"""
-        if dataset is None:
-            return ""
-        path = getattr(dataset, "path", None)
-        if path:
-            return str(path)
-        return str(getattr(dataset, "name", "") or "")
+        return retained_ops.dataset_source_tip(dataset)
 
     @staticmethod
     def _dataset_tag(dataset):
-        """保留曲线重名时用的数据集短标签（去掉扩展名，过长省略）。"""
-        name = str(getattr(dataset, "name", "") or "dataset")
-        stem = os.path.splitext(name)[0] or name
-        return stem if len(stem) <= 24 else stem[:23] + "\u2026"
+        return retained_ops.dataset_tag(dataset)
 
     def _unique_retained_label(self, which, base, dataset):
-        """保留曲线的唯一标签：坐标 → 必要时追加数据集短名/序号。
-
-        用户报告：两个数据集在同一波长（或同一时间）各保留一条曲线时，标签
-        相同，勾选一行会把两条一起隐藏。这里只在**发生重名**时追加
-        " · <数据集>"（仍重名再加 (2)、(3)…），普通场景保持 v1 的坐标文案。
-        """
-        curves = (self.retained.curves if which == "tr"
-                  else self.retained.spectra)
-        existing = {str(label) for _x, _y, label in curves}
-        if which == "bl":
-            # 较早的归一化记录仍可能被重放，避免给新行复用旧比例的键。
-            for step in self.pipeline:
-                if step.get("op") != "normalize_spectrum":
-                    continue
-                params = step.get("params")
-                if isinstance(params, dict) and params.get("coordinate_unit") == "nm":
-                    factors = params.get("factors")
-                    if isinstance(factors, dict):
-                        existing.update(factors)
-        if str(base) not in existing:
-            return str(base)
-        candidate = "%s · %s" % (base, self._dataset_tag(dataset))
-        if candidate not in existing:
-            return candidate
-        index = 2
-        while "%s (%d)" % (candidate, index) in existing:
-            index += 1
-        return "%s (%d)" % (candidate, index)
+        return retained_ops.unique_retained_label(self, which, base, dataset)
 
     def _current_curve_recipe(self, which):
-        if which == "tr":
-            dataset = self._tr_view_dataset()
-            index = self._tr_wl_index()
-            mode = self.chirp_kinetics_mode
-            coordinate = {"wavelength_nm": float(dataset.wavelengths[index])}
-        else:
-            dataset = self.data.dataset
-            index = self.data.t_idx
-            mode = self.view.heatmap_mode
-            coordinate = {"time_ps": self._current_crosshair_time()}
-        return {
-            "profile": which, "target": self._ensure_node_id(dataset),
-            "index": int(index), "mode": mode, "unit_scale": self.view.unit_scale,
-            **coordinate,
-        }
+        return retained_ops.current_curve_recipe(self, which)
 
     def _visible_kinetics_fit_curves(self):
         """Yield the actual plot samples and the provenance of each visible curve."""
@@ -3004,200 +2943,45 @@ class QtApp(QtWidgets.QMainWindow):
         return list(accepted.values())
 
     def _curve_recipe_with_factor(self, recipe):
-        which = recipe["profile"]
-        if which == "bl":
-            factor = self._spectrum_norm_factor()
-        else:
-            factor = (self._curve_norm_scale("tr", None, None, None)
-                      if self._norm_active("tr") else None)
-        if factor is None:
-            return recipe
-        return {**recipe, "factor": factor,
-                "normalization_reference": self._norm_state(which)["coordinate"]}
+        return retained_ops.curve_recipe_with_factor(self, recipe)
 
     def _rebuild_retained_curves(self):
-        nodes = {item.node_id: item for item in self.data.files}
-        unavailable = []
-        for which, curves in (("tr", self.retained.curves),
-                              ("bl", self.retained.spectra)):
-            recipes = self.retained.recipes[which]
-            for index, (_x, _y, label) in enumerate(curves):
-                recipe = recipes.get(label)
-                if recipe is None:
-                    continue
-                try:
-                    source = nodes[recipe["target"]]
-                    x, y = pipeline_helpers.rebuild_curve(source, recipe)
-                except (IndexError, KeyError, TypeError, ValueError):
-                    unavailable.append(label)
-                else:
-                    curves[index] = (x.copy(), y.copy(), label)
-        return unavailable
+        return retained_ops.rebuild_retained_curves(self)
 
     def retain_kinetics(self, _checked=False):
-        """把右上角当前显示的动力学曲线加入保留曲线（v3.7.3：按右上视图取）。"""
-        dataset = self._tr_view_dataset()
-        wl_idx = self._tr_wl_index()
-        if dataset is None or wl_idx is None:
-            return
-        self._push_undo("Retain Kinetics")
-        times = self._current_tr_times()
-        values = self._current_tr_values() / self.view.unit_scale
-        wavelengths = np.asarray(dataset.wavelengths, dtype=float)
-        label = self._unique_retained_label(
-            "tr", "%.1f nm" % float(wavelengths[wl_idx]), dataset)
-        self.retained.curves.append((times.copy(), values.copy(), label))
-        self.retained.tr_origins[label] = self._dataset_source_tip(dataset)
-        recipe = self._current_curve_recipe("tr")
-        self.retained.recipes["tr"][label] = recipe
-        self._register_norm_factor("tr", label, CURRENT_CURVE_KEY)
-        # v1 retain_kinetics: 保留动作写入一条 source='retained' 的视图记录，
-        # 这样 .tas pipeline 与操作日志都能复现"这条曲线是怎么来的"。
-        self._record_data_selection("tr", "retained", label)
-        self._journal("retain", "retain_kinetics",
-                      "Retained kinetics %s" % label,
-                      {"label": label,
-                       "wavelength": float(wavelengths[wl_idx]),
-                        "extraction": self._curve_recipe_with_factor(recipe),
-                       "points": int(np.asarray(times).size)},
-                      targets=[{"kind": "dataset",
-                                "ref": str(getattr(dataset,
-                                                   "node_id", "") or ""),
-                                "name": dataset.name}])
-        self.redraw_tr()
+        return retained_ops.retain_kinetics(self, _checked=_checked)
 
     def retain_spectrum(self, _checked=False):
-        if self.data.dataset is None:
-            return
-        self._push_undo("Retain Spectrum")
-        wavelengths = np.asarray(self.data.dataset.wavelengths, dtype=float)
-        values = self._current_bl_values()
-        label = self._unique_retained_label(
-            "bl", "%.2f ps" % self._current_crosshair_time(),
-            self.data.dataset)
-        self.retained.spectra.append(
-            (wavelengths.copy(), values.copy(), label))
-        self.retained.bl_origins[label] = self._dataset_source_tip(
-            self.data.dataset)
-        recipe = self._current_curve_recipe("bl")
-        self.retained.recipes["bl"][label] = recipe
-        self._register_norm_factor("bl", label, self._current_spectrum_key())
-        self._record_data_selection("bl", "retained", label)
-        self._journal("retain", "retain_spectrum",
-                      "Retained spectrum %s" % label,
-                      {"label": label,
-                       "time": float(self._current_crosshair_time()),
-                        "extraction": self._curve_recipe_with_factor(recipe),
-                       "points": int(np.asarray(wavelengths).size)},
-                      targets=[{"kind": "dataset",
-                                "ref": str(getattr(self.data.dataset,
-                                                   "node_id", "") or ""),
-                                "name": self.data.dataset.name}])
-        self.redraw_bl()
+        return retained_ops.retain_spectrum(self, _checked=_checked)
 
     def remove_current_kinetics(self):
-        self._push_undo("Hide Current Kinetics")
-        self.view.show_current_tr = False
-        if self.data.dataset is not None:
-            self.redraw_tr()
-        self._update_window_title()
+        return retained_ops.remove_current_kinetics(self)
 
     def remove_current_spectrum(self):
-        self._push_undo("Hide Current Spectrum")
-        self.view.show_current_bl = False
-        if self.data.dataset is not None:
-            self.redraw_bl()
-        self._update_window_title()
+        return retained_ops.remove_current_spectrum(self)
 
     def remove_last_retained_kinetics(self):
-        if not self.retained.curves:
-            return
-        self._remove_retained_kinetics_at(
-            -1, "Remove Last Retained Kinetics", "remove_last_kinetics")
+        return retained_ops.remove_last_retained_kinetics(self)
 
     def _remove_retained_kinetics_at(self, index, undo_label, operation):
-        self._push_undo(undo_label)
-        _times, _values, label = self.retained.curves.pop(index)
-        self.retained.tr_origins.pop(str(label), None)
-        self.retained.recipes["tr"].pop(str(label), None)
-        self.retained.tr_selected.discard(label)
-        self.retained.tr_hidden.discard(label)
-        self._drop_norm_scale("tr", label)
-        self._journal("retain", operation,
-                      "Removed retained kinetics %s" % label,
-                      {"label": label})
-        if self.data.dataset is not None:
-            self.redraw_tr()
-        self._update_window_title()
+        return retained_ops.remove_retained_kinetics_at(
+            self, index, undo_label, operation)
 
     def remove_last_retained_spectrum(self):
-        if not self.retained.spectra:
-            return
-        self._remove_retained_spectrum_at(
-            -1, "Remove Last Retained Spectrum", "remove_last_spectrum")
+        return retained_ops.remove_last_retained_spectrum(self)
 
     def _remove_retained_spectrum_at(self, index, undo_label, operation):
-        self._push_undo(undo_label)
-        _wavelengths, _values, label = self.retained.spectra.pop(index)
-        self.retained.bl_origins.pop(str(label), None)
-        self.retained.recipes["bl"].pop(str(label), None)
-        self.retained.bl_selected.discard(label)
-        self.retained.bl_hidden.discard(label)
-        self._drop_norm_scale("bl", label)
-        self._sync_recorded_norm_factors("bl")
-        self._journal("retain", operation,
-                      "Removed retained spectrum %s" % label,
-                      {"label": label})
-        if self.data.dataset is not None:
-            self.redraw_bl()
-        self._update_window_title()
+        return retained_ops.remove_retained_spectrum_at(
+            self, index, undo_label, operation)
 
     def show_all_curves(self, _checked=False):
-        """恢复当前曲线与所有隐藏的保留曲线（v1 show_all_curves）。"""
-        self._push_undo("Show All Curves")
-        self.view.show_current_tr = True
-        self.view.show_current_bl = True
-        self.retained.tr_hidden.clear()
-        self.retained.bl_hidden.clear()
-        if self.data.dataset is not None:
-            self.redraw_tr()
-            self.redraw_bl()
-        self._update_window_title()
+        return retained_ops.show_all_curves(self, _checked=_checked)
 
     def clear_retained_kinetics(self, _checked=False):
-        count = len(self.retained.curves)
-        self._push_undo("Clear Retained Kinetics")
-        self.retained.curves = []
-        self.retained.tr_origins = {}
-        self.retained.recipes["tr"].clear()
-        self.retained.tr_selected.clear()
-        self.retained.tr_hidden.clear()
-        if count:
-            self._journal("retain", "clear_kinetics",
-                          "Cleared %d retained kinetics" % count,
-                          {"count": count})
-        if self.data.dataset is not None:
-            self.redraw_tr()
-        self._update_window_title()
+        return retained_ops.clear_retained_kinetics(self, _checked=_checked)
 
     def clear_retained_spectra(self, _checked=False):
-        count = len(self.retained.spectra)
-        self._push_undo("Clear Retained Spectra")
-        for _wavelengths, _values, label in self.retained.spectra:
-            self._drop_norm_scale("bl", label)
-        self._sync_recorded_norm_factors("bl")
-        self.retained.spectra = []
-        self.retained.bl_origins = {}
-        self.retained.recipes["bl"].clear()
-        self.retained.bl_selected.clear()
-        self.retained.bl_hidden.clear()
-        if count:
-            self._journal("retain", "clear_spectra",
-                          "Cleared %d retained spectra" % count,
-                          {"count": count})
-        if self.data.dataset is not None:
-            self.redraw_bl()
-        self._update_window_title()
+        return retained_ops.clear_retained_spectra(self, _checked=_checked)
 
     # ------------------------------------------------------------------ #
     # 拖放：把 .csv/.ufs/.tas 拖进窗口即载入/打开项目
@@ -3252,59 +3036,7 @@ class QtApp(QtWidgets.QMainWindow):
             super().dropEvent(event)
 
     def _remove_selected_retained_curves(self, which):
-        """Batch remove legend-selected retained curves (supports undo)."""
-        kinetics = which == "tr"
-        selected_set = (self.retained.tr_selected if kinetics
-                        else self.retained.bl_selected)
-        targets = set(selected_set) - {CURRENT_CURVE_KEY}
-        if not targets:
-            return 0
-        curves = self.retained.curves if kinetics else self.retained.spectra
-        matched = [str(lbl) for _x, _y, lbl in curves if str(lbl) in targets]
-        if not matched:
-            return 0
-        profile = "Kinetics" if kinetics else "Spectrum"
-        self._push_undo("Remove Selected Retained %s" % profile)
-        remaining = []
-        removed_labels = []
-        for item in curves:
-            lbl = str(item[2])
-            if lbl in targets:
-                removed_labels.append(lbl)
-                if kinetics:
-                    self.retained.tr_origins.pop(lbl, None)
-                    self.retained.recipes["tr"].pop(lbl, None)
-                    self.retained.tr_selected.discard(lbl)
-                    self.retained.tr_hidden.discard(lbl)
-                    self._drop_norm_scale("tr", lbl)
-                else:
-                    self.retained.bl_origins.pop(lbl, None)
-                    self.retained.recipes["bl"].pop(lbl, None)
-                    self.retained.bl_selected.discard(lbl)
-                    self.retained.bl_hidden.discard(lbl)
-                    self._drop_norm_scale("bl", lbl)
-            else:
-                remaining.append(item)
-        if kinetics:
-            self.retained.curves = remaining
-            if self.data.dataset is not None:
-                self.redraw_tr()
-        else:
-            self.retained.spectra = remaining
-            self._sync_recorded_norm_factors("bl")
-            if self.data.dataset is not None:
-                self.redraw_bl()
-        for lbl in removed_labels:
-            self._journal(
-                "retain",
-                "remove_" + ("kinetics" if kinetics else "spectrum"),
-                "Removed retained %s %s" % (profile.lower(), lbl),
-                {"label": lbl},
-            )
-        self._update_window_title()
-        self.show_toast(ui_text(self.lang, "toast_removed_retained_curves").format(
-            n=len(removed_labels)))
-        return len(removed_labels)
+        return retained_ops.remove_selected_retained_curves(self, which)
 
     # ================================================================== #
     # B3：流水线（b3-plan.md §2.1/§2.2、v1 ui/app.py:2395-3041）
@@ -3636,6 +3368,7 @@ class QtApp(QtWidgets.QMainWindow):
                     self._sync_file_list()
                     self.redraw_all()
             else:
+                self.cancel_avg_band()
                 self.data.dataset = None
                 self._sync_file_list()
                 self.redraw_all()
@@ -4031,100 +3764,37 @@ class QtApp(QtWidgets.QMainWindow):
         return combined
 
     def average_kinetics(self):
-        """按输入的波长范围，对范围内波长求平均得到动力学（v1 同）。"""
-        if self.data.dataset is None:
-            return None
-        wl = np.asarray(self.data.dataset.wavelengths, dtype=float)
-        result = self._ask_range(
-            "Average Kinetics: Wavelength Range (nm)", wl.min(), wl.max())
-        if result is None:
-            return None
-        return self.average_kinetics_range(result[0], result[1])
+        return retained_ops.average_kinetics(self)
 
     def average_kinetics_range(self, lo, hi):
-        """程序化平均波长动力学（冒烟/对话框内部用；v1 average_kinetics 主体）。"""
-        if self.data.dataset is None:
-            return None
-        dataset = self.data.dataset
-        try:
-            product = averages_core.average_dataset_kinetics(dataset, lo, hi)
-        except ValueError as exc:
-            self.show_toast(str(exc))
-            return None
-        label = self._unique_retained_label("tr", product["label"], dataset)
-        self._push_undo("Average Wavelength Kinetics")
-        self.retained.curves.append(
-            (product["x"].copy(), product["y"].copy(), label))
-        self.retained.tr_origins[label] = self._dataset_source_tip(dataset)
-        recipe = {"profile": "tr", "target": self._ensure_node_id(dataset),
-                  "range": [float(lo), float(hi)]}
-        self.retained.recipes["tr"][label] = recipe
-        self._record_view_op("select_kinetics", {
-            "wavelength_min": float(lo), "wavelength_max": float(hi),
-            "points": int(product["points"]), "curve": label,
-            "source": "averaged",
-            "target": getattr(dataset, "node_id", None),
-        }, coalesce=False)
-        self._journal("average", "average_kinetics",
-                      "Average kinetics %s" % label,
-                      {"wavelength_min": float(lo),
-                       "wavelength_max": float(hi),
-                       "points": int(product["points"]),
-                       "curve": label,
-                       "extraction": recipe,
-                       "target": getattr(dataset, "node_id", None)},
-                      targets=[{"kind": "dataset",
-                                "ref": str(getattr(dataset, "node_id", "") or ""),
-                                "name": dataset.name}])
-        self.redraw_tr()
-        return label
+        return retained_ops.average_kinetics_range(self, lo, hi)
 
     def average_spectrum(self):
-        """按输入的时间范围，对范围内时间求平均得到光谱（v1 同）。"""
-        if self.data.dataset is None:
-            return None
-        times = np.asarray(self.data.dataset.times, dtype=float)
-        result = self._ask_range(
-            "Average Spectrum: Time Range (ps)", times.min(), times.max())
-        if result is None:
-            return None
-        return self.average_spectrum_range(result[0], result[1])
+        return retained_ops.average_spectrum(self)
 
     def average_spectrum_range(self, lo, hi):
-        """程序化平均时间光谱（冒烟/对话框内部用；v1 average_spectrum 主体）。"""
-        if self.data.dataset is None:
-            return None
-        dataset = self.data.dataset
-        try:
-            product = averages_core.average_dataset_spectrum(dataset, lo, hi)
-        except ValueError as exc:
-            self.show_toast(str(exc))
-            return None
-        label = self._unique_retained_label("bl", product["label"], dataset)
-        self._push_undo("Average Time Spectrum")
-        self.retained.spectra.append(
-            (product["x"].copy(), product["y"].copy(), label))
-        self.retained.bl_origins[label] = self._dataset_source_tip(dataset)
-        recipe = {"profile": "bl", "target": self._ensure_node_id(dataset),
-                  "range": [float(lo), float(hi)]}
-        self.retained.recipes["bl"][label] = recipe
-        self._record_view_op("select_spectrum", {
-            "time_min": float(lo), "time_max": float(hi),
-            "points": int(product["points"]), "curve": label,
-            "source": "averaged",
-            "target": getattr(dataset, "node_id", None),
-        }, coalesce=False)
-        self._journal("average", "average_spectrum",
-                      "Average spectrum %s" % label,
-                      {"time_min": float(lo), "time_max": float(hi),
-                       "points": int(product["points"]), "curve": label,
-                        "extraction": recipe,
-                       "target": getattr(dataset, "node_id", None)},
-                      targets=[{"kind": "dataset",
-                                "ref": str(getattr(dataset, "node_id", "") or ""),
-                                "name": dataset.name}])
-        self.redraw_bl()
-        return label
+        return retained_ops.average_spectrum_range(self, lo, hi)
+
+    def toggle_avg_band(self, which):
+        return retained_ops.toggle_avg_band(self, which)
+
+    def start_avg_band(self, which, focus_input=False):
+        return retained_ops.start_avg_band(self, which, focus_input=focus_input)
+
+    def cancel_avg_band(self):
+        return retained_ops.cancel_avg_band(self)
+
+    def retain_avg_band(self):
+        return retained_ops.retain_avg_band(self)
+
+    def is_avg_band_active(self, which=None):
+        return retained_ops.is_avg_band_active(self, which=which)
+
+    def _on_avg_band_changed(self, which, lo, hi):
+        return retained_ops.on_avg_band_changed(self, which, lo, hi)
+
+    def _resync_avg_band(self):
+        return retained_ops.resync_avg_band(self)
 
     # ================================================================== #
     # B3：对话框共用 helpers（b3-plan §2.2；dialog-dev 只调用）
@@ -4841,6 +4511,7 @@ class QtApp(QtWidgets.QMainWindow):
             summary += " Click Y All to see y = 1."
         if skipped:
             self._show_normalization_skips(which, summary, skipped)
+        self._resync_avg_band()
         self.show_toast(summary, duration=4200)
 
     def _show_normalization_skips(self, which, summary, skipped):
@@ -4888,6 +4559,7 @@ class QtApp(QtWidgets.QMainWindow):
             self.bl_panel.set_sync_scale_enabled(True)
         else:
             self.redraw_bl()
+        self._resync_avg_band()
         self._update_window_title()
 
     def _register_norm_factor(self, which, label, source_label):
@@ -4942,19 +4614,10 @@ class QtApp(QtWidgets.QMainWindow):
         QtWidgets.QApplication.clipboard().setText(str(text))
 
     def _current_curve_hidden(self, which):
-        """当前曲线是否被图例勾掉（新键 + 旧项目里的坐标文案兼容）。"""
-        hidden = (self.retained.tr_hidden if which == "tr"
-                  else self.retained.bl_hidden)
-        label = (self._current_tr_label() if which == "tr"
-                 else self._current_bl_label())
-        return CURRENT_CURVE_KEY in hidden or str(label) in hidden
+        return retained_ops.current_curve_hidden(self, which)
 
     def _legend_export_label(self, which, key):
-        """图例双击导出的身份键 -> 导出用的标签。"""
-        if str(key) == CURRENT_CURVE_KEY:
-            return (self._current_tr_label() if which == "tr"
-                    else self._current_bl_label())
-        return str(key)
+        return retained_ops.legend_export_label(self, which, key)
 
     def _copy_kinetics(self, include_current=True):
         if self.data.dataset is None:
@@ -5282,135 +4945,33 @@ class QtApp(QtWidgets.QMainWindow):
     # B6 gap-ui：图例交互（v1 _on_tr_pick / _on_bl_pick / 按标签导出）
     # ================================================================== #
     def _on_legend_hidden(self, which, label, hidden):
-        hidden_set = (self.retained.tr_hidden if which == "tr"
-                      else self.retained.bl_hidden)
-        if hidden:
-            hidden_set.add(str(label))
-        else:
-            hidden_set.discard(str(label))
-        if which == "tr":
-            self.redraw_tr()
-        else:
-            self.redraw_bl()
+        return retained_ops.on_legend_hidden(self, which, label, hidden)
 
     def _on_legend_selected(self, which, label, selected):
-        selected_set = (self.retained.tr_selected if which == "tr"
-                        else self.retained.bl_selected)
-        if selected:
-            selected_set.add(str(label))
-        else:
-            selected_set.discard(str(label))
-        if which == "tr":
-            self.redraw_tr()
-        else:
-            self.redraw_bl()
+        return retained_ops.on_legend_selected(self, which, label, selected)
 
     def _record_curve_pick(self, which, label, source="exported"):
-        if (label == CURRENT_CURVE_KEY
-                or (which == "tr" and label == self._current_tr_label())):
-            return self._record_data_selection(
-                which, source, self._legend_export_label(which, label))
-        return self._record_view_op(
-            "select_kinetics" if which == "tr" else "select_spectrum",
-            {"curve": str(label), "source": source,
-             "target": getattr(self.data.dataset, "node_id", None)},
-            coalesce=False)
+        return retained_ops.record_curve_pick(
+            self, which, label, source=source)
 
     def _show_current_kinetics_menu(self, key, global_pos):
-        menu = QtWidgets.QMenu(self)
-        menu.setObjectName("current_kinetics_menu")
-        fit = menu.addAction(ui_text(self.lang, "fit_this_curve"))
-        fit.setEnabled(self.view.show_current_tr and not self._current_curve_hidden("tr"))
-        if menu.exec_(global_pos) is fit:
-            self.open_kinetics_fit_dialog(curve_key=key)
-        menu.deleteLater()
+        return retained_ops.show_current_kinetics_menu(self, key, global_pos)
 
     def _show_retained_curve_menu(self, which, label, global_pos):
-        kinetics = which == "tr"
-        profile = "kinetics" if kinetics else "spectrum"
-        profile_display = ui_text(
-            self.lang, "diff_card_kin" if kinetics else "diff_card_spec")
-        menu = QtWidgets.QMenu(self)
-        menu.setObjectName("retained_%s_menu" % profile)
-        fit_action = None
-        if kinetics:
-            fit_action = menu.addAction(ui_text(self.lang, "fit_this_curve"))
-            fit_action.setEnabled(label not in self.retained.tr_hidden)
-        copy_action = menu.addAction(ui_text(self.lang, "ctx_copy_curve"))
-        remove_action = menu.addAction(ui_text(self.lang, "ctx_remove_curve"))
-        chosen = menu.exec_(global_pos)
-        menu.deleteLater()
-        if kinetics and chosen is fit_action:
-            self.open_kinetics_fit_dialog(curve_key=label)
-        elif chosen is copy_action:
-            copy = (self._copy_retained_kinetics if kinetics
-                    else self._copy_retained_spectrum)
-            if copy(label):
-                self.show_toast(ui_text(self.lang, "toast_copied_curve").format(
-                    profile=profile if self.lang == "EN" else profile_display,
-                    label=label))
-        elif chosen is remove_action:
-            curves = self.retained.curves if kinetics else self.retained.spectra
-            remove = (self._remove_retained_kinetics_at if kinetics
-                      else self._remove_retained_spectrum_at)
-            for index, (_x, _values, name) in enumerate(curves):
-                if str(name) == label:
-                    remove(index, "Remove Retained " + profile.capitalize(),
-                           "remove_" + profile)
-                    self.show_toast(ui_text(self.lang, "toast_removed_curve").format(
-                        profile=profile if self.lang == "EN" else profile_display,
-                        label=label))
-                    break
+        return retained_ops.show_retained_curve_menu(
+            self, which, label, global_pos)
 
     def _copy_retained_kinetics(self, label):
-        for rt, ry, rlabel in self.retained.curves:
-            if str(rlabel) == str(label):
-                values = self._apply_tr_norm(
-                    np.asarray(ry).ravel() * self.view.unit_scale, rt, rlabel)
-                text = self._make_tsv(["time_ps", str(rlabel)], [rt, values])
-                self._set_clipboard(text)
-                return text
-        return ""
+        return retained_ops.copy_retained_kinetics(self, label)
 
     def _export_kinetics_by_label(self, label):
-        if self.data.dataset is None:
-            return ""
-        self._push_undo("Export Kinetics")
-        self._record_curve_pick("tr", label)
-        text = self._copy_retained_kinetics(label)
-        if text:
-            return text
-        if str(label) == self._current_tr_label():
-            t = self._current_tr_times()
-            y = self._apply_tr_norm(self._current_tr_values(), t)
-            text = self._make_tsv(["time_ps", "current"], [t, y])
-            self._set_clipboard(text)
-            return text
-        return ""
+        return retained_ops.export_kinetics_by_label(self, label)
 
     def _copy_retained_spectrum(self, label):
-        for rwl, ry, rlabel in self.retained.spectra:
-            if str(rlabel) == str(label):
-                values = self._apply_bl_norm(
-                    np.asarray(ry).ravel() * self.view.unit_scale, label=rlabel)
-                text = self._make_tsv(["wavelength_nm", str(rlabel)],
-                                      [rwl, values])
-                self._set_clipboard(text)
-                return text
-        return ""
+        return retained_ops.copy_retained_spectrum(self, label)
 
     def _export_spectrum_by_label(self, key):
-        if self.data.dataset is None:
-            return ""
-        self._push_undo("Export Spectrum")
-        self._record_curve_pick("bl", key)
-        if key != CURRENT_CURVE_KEY:
-            return self._copy_retained_spectrum(key)
-        wavelengths = np.asarray(self.data.dataset.wavelengths, dtype=float)
-        y = self._apply_bl_norm(self._current_bl_values() * self.view.unit_scale)
-        text = self._make_tsv(["wavelength_nm", "current"], [wavelengths, y])
-        self._set_clipboard(text)
-        return text
+        return retained_ops.export_spectrum_by_label(self, key)
 
     # ================================================================== #
     # B6 gap-ui：框选缩放（v1 _toggle_*_box_zoom / _finish_profile_box）
@@ -5424,6 +4985,8 @@ class QtApp(QtWidgets.QMainWindow):
             self.bl_box_zoom = not self.bl_box_zoom
             armed = self.bl_box_zoom
             panel = self.bl_panel
+        if armed and self.is_avg_band_active(which):
+            self.cancel_avg_band()
         panel.set_box_zoom(armed)
         panel.set_tool_state("box", armed)
         self._sync_toolbars()

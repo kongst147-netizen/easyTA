@@ -134,6 +134,7 @@ class HeatPanel(QtWidgets.QFrame):
         self._wl_idx = None
         self._t_idx = None
         self._crosshair = (None, None, False)
+        self._avg_band = None
         self._last_drag = 0.0
         self._dragging = False
         self._drag_zone = None
@@ -224,6 +225,19 @@ class HeatPanel(QtWidgets.QFrame):
         self.vline_wl.setVisible(False)
         self.hline_t.setVisible(False)
 
+        self._avg_line_lo = pg.InfiniteLine(
+            angle=90, movable=False, pen=self._avg_band_pen())
+        self._avg_line_hi = pg.InfiniteLine(
+            angle=90, movable=False, pen=self._avg_band_pen())
+        for line in (self._avg_line_lo, self._avg_line_hi):
+            line.setZValue(19)
+            try:
+                line.setAcceptedMouseButtons(QtCore.Qt.NoButton)
+            except Exception:       # noqa: BLE001
+                pass
+            self.plot_item.addItem(line, ignoreBounds=True)
+            line.setVisible(False)
+
         self._placeholder = pg.TextItem(anchor=(0.5, 0.5), color="#64748B")
         self._placeholder.setZValue(30)
         self.plot_item.addItem(self._placeholder, ignoreBounds=True)
@@ -301,6 +315,9 @@ class HeatPanel(QtWidgets.QFrame):
         marker = pg.mkPen(spec["marker"], width=1, style=QtCore.Qt.DashLine)
         self.vline_wl.setPen(marker)
         self.hline_t.setPen(marker)
+        avg_pen = self._avg_band_pen()
+        self._avg_line_lo.setPen(avg_pen)
+        self._avg_line_hi.setPen(avg_pen)
         self._placeholder.setColor(spec["muted"])
         if self._z is not None:
             self._apply_labels()
@@ -413,6 +430,8 @@ class HeatPanel(QtWidgets.QFrame):
         self._apply_labels()
         self._update_readout()
         self.update_crosshair(state.data.wl_idx, state.data.t_idx)
+        if self._avg_band is not None:
+            self.set_avg_band(*self._avg_band)
         self._placeholder.setVisible(False)
         self.image_item.setVisible(True)
         self.colorbar.setVisible(True)
@@ -713,6 +732,79 @@ class HeatPanel(QtWidgets.QFrame):
                        % (float(self._x[int(wl_idx)]), float(time_value)))
         label.setVisible(True)
         self._place_readout()
+
+    def _avg_band_pen(self):
+        spec = self._spec or {}
+        accent = spec.get("accent") or spec.get("tr") or "#2563EB"
+        color = pg.mkColor(accent)
+        color.setAlphaF(0.75)
+        return pg.mkPen(color, width=1.2, style=QtCore.Qt.DashLine)
+
+    def _avg_line_rects(self):
+        rects = []
+        for line in (self._avg_line_lo, self._avg_line_hi):
+            try:
+                if line.isVisible():
+                    rects.append(QtCore.QRectF(line.sceneBoundingRect()))
+            except Exception:       # noqa: BLE001
+                continue
+        return rects
+
+    def set_avg_band(self, axis, lo, hi):
+        """Show subtle dashed guide lines for an active averaging band ('wl' or 't')."""
+        if axis not in ("wl", "t"):
+            raise ValueError("axis must be 'wl' or 't', got %r" % (axis,))
+        lo_val, hi_val = float(lo), float(hi)
+        if not (np.isfinite(lo_val) and np.isfinite(hi_val)):
+            self.clear_avg_band()
+            return
+        if lo_val > hi_val:
+            lo_val, hi_val = hi_val, lo_val
+        old_rects = self._avg_line_rects()
+        self._avg_band = (axis, lo_val, hi_val)
+        pen = self._avg_band_pen()
+        angle = 90 if axis == "wl" else 0
+        for line in (self._avg_line_lo, self._avg_line_hi):
+            if getattr(line, "angle", None) != angle:
+                line.setAngle(angle)
+            line.setPen(pen)
+        if axis == "wl":
+            self._avg_line_lo.setPos(lo_val)
+            self._avg_line_hi.setPos(hi_val)
+            self._avg_line_lo.setVisible(True)
+            self._avg_line_hi.setVisible(True)
+        else:
+            mapped = data_to_plot_y([lo_val, hi_val], self._log)
+            y_lo, y_hi = float(mapped[0]), float(mapped[1])
+            if np.isfinite(y_lo):
+                self._avg_line_lo.setPos(y_lo)
+                self._avg_line_lo.setVisible(True)
+            else:
+                self._avg_line_lo.setVisible(False)
+            if np.isfinite(y_hi):
+                self._avg_line_hi.setPos(y_hi)
+                self._avg_line_hi.setVisible(True)
+            else:
+                self._avg_line_hi.setVisible(False)
+        invalidate_scene_rects(self.plot, old_rects)
+
+    def clear_avg_band(self):
+        """Hide averaging band guide lines on the heatmap."""
+        old_rects = self._avg_line_rects()
+        self._avg_band = None
+        self._avg_line_lo.setVisible(False)
+        self._avg_line_hi.setVisible(False)
+        invalidate_scene_rects(self.plot, old_rects)
+
+    def avg_band_positions(self):
+        """Return (axis, lo_plot_pos, hi_plot_pos) when active, else None."""
+        if self._avg_band is None:
+            return None
+        return (
+            self._avg_band[0],
+            float(self._avg_line_lo.value()) if self._avg_line_lo.isVisible() else None,
+            float(self._avg_line_hi.value()) if self._avg_line_hi.isVisible() else None,
+        )
 
     def _marker_scene_rects(self):
         """当前可见 marker 线的场景矩形（移动前抓取，供旧位置重绘用）。"""
@@ -1108,6 +1200,7 @@ class HeatPanel(QtWidgets.QFrame):
         self.colorbar.setVisible(False)
         self.vline_wl.setVisible(False)
         self.hline_t.setVisible(False)
+        self.clear_avg_band()
         self._crosshair = (None, None, False)
         self._update_readout()
         if text is None:

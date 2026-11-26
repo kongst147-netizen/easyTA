@@ -389,6 +389,34 @@ QFrame#range_group {
     border: 1px solid $CHIP_BORDER;
     border-radius: 9px;
 }
+QFrame#bl_avg_pill, QFrame#tr_avg_pill {
+    background: $CARD_BG;
+    border: 1px solid $CARD_BORDER;
+    border-radius: 10px;
+}
+QFrame#bl_avg_pill QLabel, QFrame#tr_avg_pill QLabel {
+    color: $MUTED;
+    font-size: $AUX_PT;
+    background: transparent;
+}
+QFrame#bl_avg_pill QLabel#bl_avg_info_label,
+QFrame#tr_avg_pill QLabel#tr_avg_info_label {
+    font-family: $MONO_FAMILY;
+}
+QFrame#bl_avg_pill QLineEdit, QFrame#tr_avg_pill QLineEdit {
+    min-height: 14px;
+    max-height: 22px;
+    padding: 1px 6px;
+    border-radius: 6px;
+    font-size: $AUX_PT;
+}
+QFrame#bl_avg_pill QPushButton, QFrame#tr_avg_pill QPushButton {
+    min-height: 14px;
+    max-height: 22px;
+    padding: 1px 8px;
+    border-radius: 6px;
+    font-size: $AUX_PT;
+}
 QFrame#range_divider {
     background: $CHIP_BORDER;
     max-width: 1px;

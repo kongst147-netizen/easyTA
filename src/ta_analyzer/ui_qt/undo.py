@@ -91,6 +91,9 @@ def restore_workspace(app, snapshot):
     """Restore an in-memory undo snapshot without re-reading source files."""
     app._restoring_undo = True
     try:
+        cancel_avg = getattr(app, "cancel_avg_band", None)
+        if callable(cancel_avg):
+            cancel_avg()
         app.data.files = list(snapshot.get("files") or [])
         tr_dataset = snapshot.get("tr_dataset")
         app.data.tr_dataset = (
