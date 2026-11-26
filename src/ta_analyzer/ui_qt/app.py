@@ -16,6 +16,7 @@
 """
 import importlib.util
 import json
+import math
 import os
 import pickle
 import shutil
@@ -56,9 +57,10 @@ from .panels.heat import HeatPanel
 from .panels.kinetics import KineticsPanel
 from .panels.spectrum import SpectrumPanel
 from .plotting import (DEFAULT_CROSSHAIR_T, DEFAULT_CROSSHAIR_WL, UNIT_MOD,
-                       UNIT_OD, full_range, plot_theme_spec, plot_to_data_y,
-                       robust_range, safe_axis_limits, signal_label,
-                       wl_axis_label)
+                       UNIT_OD, default_linlog_threshold, full_range,
+                       normalize_time_scale, plot_theme_spec, plot_to_data_y,
+                       robust_range, safe_axis_limits,
+                       sanitize_linlog_threshold, signal_label, wl_axis_label)
 from .state import CURRENT_CURVE_KEY, AppState
 from .strings import ui_text
 from .theme import apply_theme, normalize_theme, preferred_theme
@@ -181,6 +183,7 @@ class QtApp(QtWidgets.QMainWindow):
         self._origin_log_actual = None
         self._origin_last_attempts = 0
         self._last_drag_curve_time = 0.0
+        self._linlog_threshold_customized = False
         self.origin_export_finished.connect(self._origin_export_finished)
         self.chirp_kinetics_mode = "common"   # B2 只支持共享时间轴
         self.setObjectName(self.OBJECT_NAME)
@@ -450,6 +453,12 @@ class QtApp(QtWidgets.QMainWindow):
         self.heat_panel.double_click_reset.connect(
             self._on_heat_double_click_reset)
         self.heat_panel.scale_changed.connect(self._on_heatmap_scale_action)
+        self.heat_panel.linlog_threshold_changed.connect(
+            lambda t: self._on_linlog_threshold_changed(t, final=False))
+        self.heat_panel.linlog_threshold_finished.connect(
+            lambda t: self._on_linlog_threshold_changed(t, final=True))
+        self.heat_panel.linlog_edit_requested.connect(
+            lambda: self._edit_linlog_range(source="heat"))
         self.heat_panel.color_range_requested.connect(self._edit_color_range)
         self.heat_panel.context_menu_requested.connect(
             lambda pos: self._show_plot_context_menu("heatmap", pos))
@@ -465,6 +474,12 @@ class QtApp(QtWidgets.QMainWindow):
         self.tr_panel.wheel_zoom_requested.connect(
             lambda xlim, ylim: self._apply_wheel_zoom("tr", xlim, ylim))
         self.tr_panel.scale_changed.connect(self._on_tr_scale_changed)
+        self.tr_panel.linlog_threshold_changed.connect(
+            lambda t: self._on_linlog_threshold_changed(t, final=False))
+        self.tr_panel.linlog_threshold_finished.connect(
+            lambda t: self._on_linlog_threshold_changed(t, final=True))
+        self.tr_panel.linlog_edit_requested.connect(
+            lambda: self._edit_linlog_range(source="tr"))
         self.tr_panel.style_changed.connect(self._on_tr_style_changed)
         self.tr_panel.fit_requested.connect(self.open_kinetics_fit_dialog)
         self.tr_panel.show_changed.connect(self._on_show_tr_changed)
@@ -1524,6 +1539,9 @@ class QtApp(QtWidgets.QMainWindow):
         # 因此这里两个都不清空（仅首次载入/项目恢复时保持原值/默认）。
         if not keep_tr:
             self.ranges.tr_ylim = None
+        if (self.view.tr_scale == "linlog"
+                or self.view.heatmap_time_scale == "linlog"):
+            self._ensure_linlog_threshold()
         self._sync_file_list()
         self.redraw_heatmap()
         self.redraw_bl()
@@ -2069,10 +2087,32 @@ class QtApp(QtWidgets.QMainWindow):
         self._resync_avg_band()
         self._update_window_title()
 
+    def _ensure_linlog_threshold(self):
+        """Initialize a clean dataset-aware t_lin when entering Lin-Log uncustomized."""
+        if not getattr(self, "_linlog_threshold_customized", False):
+            times = np.array([], dtype=float)
+            if self.data.dataset is not None:
+                times = self._current_tr_times()
+                if times.size == 0:
+                    times = np.asarray(self.data.dataset.times, dtype=float)
+            if times.size > 0:
+                self.view.linlog_threshold_ps = default_linlog_threshold(times)
+        self.view.linlog_threshold_ps = sanitize_linlog_threshold(
+            getattr(self.view, "linlog_threshold_ps", 1.0), 1.0)
+        return self.view.linlog_threshold_ps
+
     def _on_tr_scale_changed(self, scale):
-        self.view.tr_scale = "log" if scale == "log" else "linear"
+        normalized = normalize_time_scale(scale, default="linear")
+        self.view.tr_scale = normalized
+        if normalized == "linlog":
+            self.view.heatmap_time_scale = "linlog"
+            self._ensure_linlog_threshold()
+            self._sync_heatmap_actions()
         if self.data.dataset is not None:
             self.redraw_tr()
+            if normalized == "linlog":
+                self.redraw_heatmap()
+        self._sync_toolbars()
         self._resync_avg_band()
         self._update_window_title()
 
@@ -2118,11 +2158,78 @@ class QtApp(QtWidgets.QMainWindow):
         self._update_window_title()
 
     def _on_heatmap_scale_action(self, scale, _checked=False):
-        self.view.heatmap_time_scale = "log" if scale == "log" else "linear"
+        normalized = normalize_time_scale(scale, default="linear")
+        self.view.heatmap_time_scale = normalized
+        if normalized == "linlog":
+            self.view.tr_scale = "linlog"
+            self._ensure_linlog_threshold()
         self._sync_heatmap_actions()
         if self.data.dataset is not None:
             self.redraw_heatmap()
+            if normalized == "linlog":
+                self.redraw_tr()
+        self._sync_toolbars()
+        if normalized == "linlog":
+            self._resync_avg_band()
         self._update_window_title()
+
+    def _on_linlog_threshold_changed(self, threshold_ps, final=False):
+        t_lin = sanitize_linlog_threshold(
+            threshold_ps, getattr(self.view, "linlog_threshold_ps", 1.0))
+        self.view.linlog_threshold_ps = t_lin
+        self._linlog_threshold_customized = True
+        if self.data.dataset is not None:
+            self.redraw_tr()
+            self.redraw_heatmap()
+        self._resync_avg_band()
+        if final:
+            self._update_window_title()
+
+    def _edit_linlog_range(self, source=None):
+        if self.data.dataset is None:
+            return None
+        from .dialogs.linlog_range import LinLogRangeDialog
+
+        t_lin = sanitize_linlog_threshold(
+            getattr(self.view, "linlog_threshold_ps", 1.0), 1.0)
+        cur = None
+        if source == "heat":
+            cur = self.heat_panel.visible_time_limits()
+        else:
+            x_cur = self.tr_panel.current_xlim()
+            if x_cur and len(x_cur) == 2:
+                vals = plot_to_data_y(
+                    x_cur, self.view.tr_scale, linlog_threshold_ps=t_lin)
+                if np.all(np.isfinite(vals)) and float(vals[1]) > float(vals[0]):
+                    cur = (float(vals[0]), float(vals[1]))
+        if (cur is None
+                or not np.all(np.isfinite(cur))
+                or float(cur[1]) <= float(cur[0])):
+            cur = self.ranges.tr_xlim or self._current_tr_xlim_default()
+        cur_lo, cur_hi = float(cur[0]), float(cur[1])
+        dialog = LinLogRangeDialog(
+            self, t_lin, cur_lo, cur_hi, lang=self.lang)
+        self._polish_dialog(dialog)
+        if dialog.exec() != QtWidgets.QDialog.Accepted:
+            return None
+        new_t_lin, new_tmin, new_tmax = dialog.result_values()
+        new_tmin = float(new_tmin)
+        new_tmax = float(new_tmax)
+        self.view.linlog_threshold_ps = sanitize_linlog_threshold(
+            new_t_lin, t_lin)
+        self._linlog_threshold_customized = True
+        range_changed = (new_tmin != cur_lo) or (new_tmax != cur_hi)
+        if range_changed:
+            self.ranges.tr_xlim = (new_tmin, new_tmax)
+            self.ranges.auto_x_tr = False
+            self.ranges.lock_all_x_tr = False
+            self.heat_panel._zoom_limits = None
+        self.redraw_tr()
+        self.redraw_heatmap()
+        self._resync_avg_band()
+        self._sync_toolbars()
+        self._update_window_title()
+        return (self.view.linlog_threshold_ps, new_tmin, new_tmax)
 
     def _sync_heatmap_actions(self):
         """把热图模式/时间轴标度的单选菜单项同步到当前状态。"""
@@ -2131,11 +2238,12 @@ class QtApp(QtWidgets.QMainWindow):
             action.setChecked(
                 (self.view.heatmap_mode == "individual") == (mode == "per_wavelength"))
         for action, scale in zip(self._heatmap_scale_actions,
-                                 ("log", "linear")):
+                                 ("log", "linear", "linlog")):
             action.setChecked(self.view.heatmap_time_scale == scale)
         if hasattr(self, "heat_panel"):
             self.heat_panel.set_color_center_zero(
                 bool(self.ranges.color_center_zero))
+            self.heat_panel.set_time_scale(self.view.heatmap_time_scale)
 
     # ------------------------------------------------------------------ #
     # 范围 / 自动缩放 / 色标范围
@@ -2528,7 +2636,9 @@ class QtApp(QtWidgets.QMainWindow):
         preferred_keys = {curve[0] for curve in preferred}
         curves = preferred + [curve for curve in curves if curve[0] not in preferred_keys]
         plot_range = self.tr_panel.plot_item.viewRange()[0]
-        visible_lo, visible_hi = plot_to_data_y(plot_range, self.view.tr_scale)
+        visible_lo, visible_hi = plot_to_data_y(
+            plot_range, self.view.tr_scale,
+            linlog_threshold_ps=getattr(self.view, "linlog_threshold_ps", 1.0))
         nodes = {getattr(dataset, "node_id", None): dataset for dataset in self.data.files}
         candidates = []
         for key, label, times, values, recipe in curves:
@@ -4422,8 +4532,9 @@ class QtApp(QtWidgets.QMainWindow):
         # 已有范围与视图吻合时，保留原值，避免往返换算引入舍入差。
         time_limits = self._tr_xlim()
         if self.tr_panel._map_range(time_limits, self.state) != tuple(xlim):
-            time_limits = tuple(float(v) for v in
-                                plot_to_data_y(xlim, self.view.tr_scale))
+            time_limits = tuple(float(v) for v in plot_to_data_y(
+                xlim, self.view.tr_scale,
+                linlog_threshold_ps=getattr(self.view, "linlog_threshold_ps", 1.0)))
         self.ranges.tr_xlim = time_limits
         self.ranges.auto_x_tr = False
         self.ranges.lock_all_x_tr = False
@@ -4776,6 +4887,12 @@ class QtApp(QtWidgets.QMainWindow):
             lin_action.setChecked(self.view.heatmap_time_scale == "linear")
             lin_action.triggered.connect(
                 lambda _checked=False: self._on_heatmap_scale_action("linear"))
+            linlog_action = scale_menu.addAction(
+                ui_text(self.lang, "act_analysis_heatmap_time_axis_scale_linlog"))
+            linlog_action.setCheckable(True)
+            linlog_action.setChecked(self.view.heatmap_time_scale == "linlog")
+            linlog_action.triggered.connect(
+                lambda _checked=False: self._on_heatmap_scale_action("linlog"))
             menu.addSeparator()
             menu.addAction(ui_text(self.lang, "ctx_copy_clipboard"), self._copy_heatmap)
             menu.addAction(ui_text(self.lang, "ctx_copy_selection"), self._copy_selection)

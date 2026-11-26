@@ -21,8 +21,8 @@ import pyqtgraph as pg
 from .. import icons
 from ..i18n import t
 from ..plotting import (apply_plot_style, axis_band_at,
-                        invalidate_scene_rects, retained_color,
-                        wheel_zoom_axes, zoom_interval)
+                        invalidate_scene_rects, normalize_time_scale,
+                        retained_color, wheel_zoom_axes, zoom_interval)
 from ..state import CURRENT_CURVE_KEY
 from ..strings import ui_text
 from .legend import (FLOATING_MARGIN, LEGEND_MIN_SIZE,
@@ -1073,9 +1073,13 @@ class ProfilePanel(QtWidgets.QFrame):
         """把 ViewState / RetainedState 同步到工具条控件（不触发信号）。"""
         view = state.view
         if self.HAS_SCALE and self.scale_combo is not None:
+            scale = normalize_time_scale(getattr(view, "tr_scale", "linear"))
+            idx = self.scale_combo.findData(scale)
+            if idx < 0:
+                values = [value for _label, value in self.SCALE_OPTIONS]
+                idx = values.index(scale) if scale in values else 0
             self.scale_combo.blockSignals(True)
-            self.scale_combo.setCurrentIndex(
-                1 if view.tr_scale == "log" else 0)
+            self.scale_combo.setCurrentIndex(idx)
             self.scale_combo.blockSignals(False)
         if self.HAS_STYLE and self.style_combo is not None:
             labels = [label for label, value in self.STYLE_OPTIONS]
@@ -1115,6 +1119,9 @@ class ProfilePanel(QtWidgets.QFrame):
         self._apply_avg_band_colors()
         self._apply_avg_preview_colors()
         self._refresh_range_icons()
+        marker = getattr(self, "linlog_marker", None)
+        if marker is not None:
+            marker.set_spec(spec)
 
     def retranslate(self, lang):
         self._lang = lang
@@ -1484,6 +1491,13 @@ class ProfilePanel(QtWidgets.QFrame):
         return float(self._map_x_inverse(np.asarray([value]), self._state)[0])
 
     def _on_pressed(self, scene_pos):
+        marker = getattr(self, "linlog_marker", None)
+        if marker is not None:
+            if marker.is_dragging():
+                return
+            if marker.hit_test(scene_pos):
+                marker.begin_drag(scene_pos, panel_captured=True)
+                return
         if self._box_armed:
             self._begin_box(scene_pos)
             return
@@ -1496,6 +1510,11 @@ class ProfilePanel(QtWidgets.QFrame):
             self.picked.emit(value)
 
     def _on_dragged(self, scene_pos):
+        marker = getattr(self, "linlog_marker", None)
+        if marker is not None and marker.is_dragging():
+            if marker.is_panel_captured():
+                marker.move_drag(scene_pos)
+            return
         if self._box_armed and self._box_start is not None:
             self._update_box(scene_pos)
             return
@@ -1507,9 +1526,17 @@ class ProfilePanel(QtWidgets.QFrame):
             return
         self._last_drag = now
         self._dragging = True
-        self._on_pressed(scene_pos)
+        value = self._scene_to_data_x(scene_pos)
+        if value is not None and np.isfinite(value):
+            self.picked.emit(value)
 
     def _on_released(self, scene_pos):
+        marker = getattr(self, "linlog_marker", None)
+        press_seq = getattr(self.plot, "_press_seq", None)
+        if marker is not None and (marker.is_dragging() or marker.just_finished(press_seq)):
+            if marker.is_dragging() and marker.is_panel_captured():
+                marker.end_drag(scene_pos)
+            return
         if self._box_armed:
             self._finish_box(scene_pos)
             return
@@ -1528,6 +1555,10 @@ class ProfilePanel(QtWidgets.QFrame):
         return bool(self._dragging)
 
     def _on_hovered(self, scene_pos):
+        marker = getattr(self, "linlog_marker", None)
+        if marker is not None and (marker.is_dragging() or marker.hit_test(scene_pos)):
+            self.plot.setCursor(marker.hover_cursor())
+            return
         if not self._box_armed:
             hit = self._avg_region_hit_zone(scene_pos)
             if hit == "edge":
@@ -1548,7 +1579,11 @@ class ProfilePanel(QtWidgets.QFrame):
     # B6 gap-ui：坐标轴双击编辑 / 右键菜单 / 框选缩放 / 滚轮缩放
     # ------------------------------------------------------------------ #
     def _on_axis_double_click(self, scene_pos):
-        """双击 X/Y 轴区域 -> 请求编辑该轴范围；双击绘图空白区 -> 重置缩放。"""
+        """双击分段标记 -> 编辑分界点/范围；双击轴 -> 编辑范围；双击空白 -> 重置缩放。"""
+        marker = getattr(self, "linlog_marker", None)
+        if marker is not None and marker.hit_test(scene_pos):
+            marker.request_edit()
+            return
         name = axis_band_at(self.plot_item, self.view_box, scene_pos)
         if name is not None:
             self.axis_range_requested.emit(name)
@@ -1566,6 +1601,9 @@ class ProfilePanel(QtWidgets.QFrame):
     def _on_wheel_zoom(self, scene_pos, steps, modifiers):
         if self._state is None or self._x_raw.size == 0:
             return
+        marker = getattr(self, "linlog_marker", None)
+        if marker is not None and marker.is_dragging():
+            return
         band = axis_band_at(self.plot_item, self.view_box, scene_pos)
         inside = self.view_box.sceneBoundingRect().contains(scene_pos)
         shift = bool(modifiers & QtCore.Qt.ShiftModifier)
@@ -1582,8 +1620,18 @@ class ProfilePanel(QtWidgets.QFrame):
         new_xlim = None
         new_ylim = None
         if zoom_x:
-            is_log_x = (self._which == "tr" and self._state.view.tr_scale == "log")
-            x_bounds = (-15.0, 15.0) if is_log_x else None
+            scale = (
+                normalize_time_scale(self._state.view.tr_scale)
+                if self._which == "tr" else "linear"
+            )
+            is_log_x = (scale == "log")
+            is_linlog_x = (scale == "linlog")
+            if is_log_x:
+                x_bounds = (-15.0, 15.0)
+            elif is_linlog_x:
+                x_bounds = (-1e6, 500.0)
+            else:
+                x_bounds = None
             new_x_plot = zoom_interval(
                 x_cur[0], x_cur[1], anchor_x, steps,
                 bounds=x_bounds, min_span=1e-6)

@@ -310,9 +310,11 @@ def build_menu(app):
         heat_scale, "analysis", "heatmap_time_axis_scale", [
             ("Logarithmic (default)", "logarithmic"),
             ("Linear", "linear"),
+            ("Linear-Log (Piecewise)", "linlog"),
         ], handlers=[
             partial(app._on_heatmap_scale_action, "log"),
             partial(app._on_heatmap_scale_action, "linear"),
+            partial(app._on_heatmap_scale_action, "linlog"),
         ])
     app._add_action(menu, "analysis", "manual_chirp_fit",
                     "Manual Chirp Fit (T0)...",
@@ -495,6 +497,7 @@ _RETRANSLATABLE_ACTIONS = (
     ("action_analysis_heatmap_time_axis_scale", "act_analysis_heatmap_time_axis_scale"),
     ("action_analysis_heatmap_time_axis_scale_logarithmic", "act_analysis_heatmap_time_axis_scale_logarithmic"),
     ("action_analysis_heatmap_time_axis_scale_linear", "act_analysis_heatmap_time_axis_scale_linear"),
+    ("action_analysis_heatmap_time_axis_scale_linlog", "act_analysis_heatmap_time_axis_scale_linlog"),
     ("action_analysis_manual_chirp_fit", "act_analysis_manual_chirp_fit"),
     ("action_analysis_background_correction", "act_analysis_background_correction"),
     ("action_analysis_time_zero_correction", "act_analysis_time_zero_correction"),

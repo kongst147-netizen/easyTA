@@ -47,10 +47,11 @@ class ViewState:
     cmap_name: str = "RdBu_r"                        # 色图名（CMAP_CHOICES 之一）
     unit_scale: float = 1000.0                       # 信号单位换算：mOD=1000，OD=1
     wl_mode: str = "nm"                              # "nm" / "eV"
-    tr_scale: str = "linear"                         # "linear" / "log"
+    tr_scale: str = "linear"                         # "linear" / "log" / "linlog"
     tr_plot_style: str = "line"                      # "line" / "line_marker" / "marker"
     heatmap_mode: str = "common"                     # "common" / "individual"
-    heatmap_time_scale: str = "log"                  # "log" / "linear"
+    heatmap_time_scale: str = "log"                  # "log" / "linear" / "linlog"
+    linlog_threshold_ps: float = 1.0                 # Lin-Log piecewise boundary (ps)
     show_crosshair: bool = False                     # 十字线是否已由用户点选显示
     show_current_tr: bool = True                     # 当前动力学曲线是否显示
     show_current_bl: bool = True                     # 当前光谱曲线是否显示

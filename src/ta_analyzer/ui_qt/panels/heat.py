@@ -25,14 +25,17 @@ from ..normalization import resolve_color_levels
 from ..plotting import (WavelengthAxisItem, apply_plot_style,
                         apply_wl_axis_mode, axis_band_at, cell_lut_indices,
                         clip_span, colorize_cells, data_to_plot_y, heat_edges,
-                        heat_values, invalidate_scene_rects, log_tick_pairs,
-                        make_color_map, make_lut, pixel_cell_maps,
-                        plot_to_data_y, safe_axis_limits, set_axis_label,
+                        heat_values, invalidate_scene_rects, linlog_forward,
+                        linlog_inverse, linlog_tick_pairs, log_tick_pairs,
+                        make_color_map, make_lut, normalize_time_scale,
+                        pixel_cell_maps, plot_to_data_y, safe_axis_limits,
+                        sanitize_linlog_threshold, set_axis_label,
                         signal_label, transform_heat_y,
                         two_slope_colorbar_ticks, ui_axis_label_font,
                         ui_tick_font, wheel_zoom_axes, wl_axis_label,
                         zoom_interval)
 from ..strings import ui_text
+from .linlog_marker import LinLogAxisMarker
 from .profile import (PANEL_MIN_SIZE, PickPlotWidget, box_selection_item,
                       range_tool_button)
 
@@ -93,7 +96,10 @@ class HeatPanel(QtWidgets.QFrame):
     before_pick = QtCore.Signal(int)                 # press_seq before pick
     double_click_reset = QtCore.Signal(int)          # press_seq on interior double-click reset
     interaction_finished = QtCore.Signal()           # 点选/拖拽结束（app 补全量重绘）
-    scale_changed = QtCore.Signal(str)                # "linear" / "log"
+    scale_changed = QtCore.Signal(str)               # "linear" / "log" / "linlog"
+    linlog_threshold_changed = QtCore.Signal(float)
+    linlog_threshold_finished = QtCore.Signal(float)
+    linlog_edit_requested = QtCore.Signal()
     color_range_requested = QtCore.Signal()
     context_menu_requested = QtCore.Signal(object)   # global QPoint（B6 gap-ui）
     colorbar_context_menu_requested = QtCore.Signal(object)  # global QPoint on colorbar
@@ -113,6 +119,7 @@ class HeatPanel(QtWidgets.QFrame):
         self._y_edges_plot = None
         self._data_limits = None
         self._base_limits = None
+        self._base_data_limits = None
         self._zoom_limits = None
         self._image_rect = None
         self._levels = (-1.0, 1.0)
@@ -122,6 +129,8 @@ class HeatPanel(QtWidgets.QFrame):
         self._color_map = None
         self._use_individual = False
         self._log = False
+        self._time_scale = "linear"
+        self._linlog_threshold_ps = 1.0
         self._pixel_size_cache = None
         self._span_cache = None          # v3.3.2：上次栅格化用的可见范围
         self._raster_refresh_pending = False
@@ -248,6 +257,13 @@ class HeatPanel(QtWidgets.QFrame):
         self.plot.hovered.connect(self._on_hovered)
         self.plot.pointer_left.connect(self._on_pointer_left)
         self.plot.wheel_zoomed.connect(self._on_wheel_zoom)
+        self.linlog_marker = LinLogAxisMarker(self.plot, orientation="left")
+        self.linlog_marker.threshold_changed.connect(
+            self.linlog_threshold_changed.emit)
+        self.linlog_marker.threshold_finished.connect(
+            self.linlog_threshold_finished.emit)
+        self.linlog_marker.edit_requested.connect(
+            self.linlog_edit_requested.emit)
         self.set_placeholder()
         self.retranslate(lang)
 
@@ -274,7 +290,8 @@ class HeatPanel(QtWidgets.QFrame):
         self.scale_combo.setObjectName("heat_scale_combo")
         self.scale_combo.addItem("Lin", "linear")
         self.scale_combo.addItem("Log", "log")
-        self.scale_combo.setMinimumWidth(60)
+        self.scale_combo.addItem("Lin-Log", "linlog")
+        self.scale_combo.setMinimumWidth(72)
         self.scale_combo.setFixedHeight(28)
         self.scale_combo.activated.connect(
             lambda index: self.scale_changed.emit(self.scale_combo.itemData(index)))
@@ -297,11 +314,14 @@ class HeatPanel(QtWidgets.QFrame):
             button.setToolTip(tooltip)
             button.setAccessibleName(tooltip)
         with QtCore.QSignalBlocker(self.scale_combo):
-            for idx, key in enumerate(("scale_lin", "scale_log")):
+            for idx, key in enumerate(("scale_lin", "scale_log", "scale_linlog")):
                 self.scale_combo.setItemText(idx, ui_text(lang, key))
         scale_label = ui_text(lang, "heat_scale_tooltip")
         self.scale_combo.setToolTip(scale_label)
         self.scale_combo.setAccessibleName(scale_label)
+        marker = getattr(self, "linlog_marker", None)
+        if marker is not None:
+            marker.set_language(lang)
         if self._z is None:
             self._placeholder.setText(t(lang, "open_prompt"))
         else:
@@ -319,6 +339,9 @@ class HeatPanel(QtWidgets.QFrame):
         self._avg_line_lo.setPen(avg_pen)
         self._avg_line_hi.setPen(avg_pen)
         self._placeholder.setColor(spec["muted"])
+        marker_ctl = getattr(self, "linlog_marker", None)
+        if marker_ctl is not None:
+            marker_ctl.set_spec(spec)
         if self._z is not None:
             self._apply_labels()
 
@@ -385,18 +408,35 @@ class HeatPanel(QtWidgets.QFrame):
             return
         z, x_axis, y_axis, use_individual = heat_values(
             dataset, state.view.unit_scale, state.view.heatmap_mode)
-        log = state.view.heatmap_time_scale == "log"
+        time_scale = normalize_time_scale(
+            state.view.heatmap_time_scale, default="log")
+        t_lin = sanitize_linlog_threshold(
+            getattr(state.view, "linlog_threshold_ps", 1.0), 1.0)
+        log = (time_scale == "log")
         if (dataset is not self._dataset or use_individual != self._use_individual
-                or log != self._log):
+                or time_scale != self._time_scale):
             self._zoom_limits = None
+            self._base_data_limits = None
             self._cancel_navigation()
+        elif (time_scale == "linlog" and t_lin != self._linlog_threshold_ps
+              and self._zoom_limits is not None):
+            zx, (zy_lo, zy_hi) = self._zoom_limits
+            t_pair = linlog_inverse([zy_lo, zy_hi], self._linlog_threshold_ps)
+            u_pair = linlog_forward(t_pair, t_lin)
+            if (np.all(np.isfinite(u_pair))
+                    and float(u_pair[1]) > float(u_pair[0])):
+                self._zoom_limits = (zx, (float(u_pair[0]), float(u_pair[1])))
+            else:
+                self._zoom_limits = None
         self._dataset = dataset
         self._z = np.asarray(z, dtype=float)
         self._x = np.asarray(x_axis, dtype=float)
         self._times = np.asarray(dataset.times, dtype=float)
         self._use_individual = bool(use_individual)
         self._log = log
-        self.scale_combo.setCurrentIndex(self.scale_combo.findData("log" if log else "linear"))
+        self._time_scale = time_scale
+        self._linlog_threshold_ps = t_lin
+        self.set_time_scale(time_scale)
         cmap_changed = (self._cmap_name != state.view.cmap_name)
         if cmap_changed:
             self._lut = make_lut(state.view.cmap_name)
@@ -413,7 +453,7 @@ class HeatPanel(QtWidgets.QFrame):
 
         self._x_edges, y_edges_data = heat_edges(self._x, y_axis, use_individual)
         self._y_edges_plot = transform_heat_y(
-            y_edges_data, state.view.heatmap_time_scale)
+            y_edges_data, time_scale, linlog_threshold_ps=t_lin)
         finite_y = self._y_edges_plot[np.isfinite(self._y_edges_plot)]
         y_limits = ((float(finite_y.min()), float(finite_y.max()))
                     if finite_y.size else (-1.0, 1.0))
@@ -428,6 +468,9 @@ class HeatPanel(QtWidgets.QFrame):
         self._rebuild_pixels(force_maps=True)
         self._apply_axes(state)
         self._apply_labels()
+        self.linlog_marker.set_active(
+            time_scale == "linlog", threshold_ps=t_lin, times=self._times,
+            spec=colors, lang=self._lang)
         self._update_readout()
         self.update_crosshair(state.data.wl_idx, state.data.t_idx)
         if self._avg_band is not None:
@@ -486,6 +529,34 @@ class HeatPanel(QtWidgets.QFrame):
             return
         self._rebuild_pixels()
 
+    def set_time_scale(self, time_scale):
+        """Sync the heatmap scale combobox without emitting scale_changed."""
+        normalized = normalize_time_scale(time_scale, default="log")
+        combo = getattr(self, "scale_combo", None)
+        if combo is None:
+            return
+        with QtCore.QSignalBlocker(combo):
+            idx = combo.findData(normalized)
+            combo.setCurrentIndex(max(0, idx))
+
+    def _map_time_range(self, candidate, fallback):
+        times = self._times
+        t_lo, t_hi = safe_axis_limits(candidate, fallback)
+        if self._time_scale == "log":
+            positive = times[np.isfinite(times) & (times > 0)]
+            floor = float(positive.min()) if positive.size else 1e-3
+            if not np.isfinite(t_lo) or t_lo <= 0:
+                t_lo = floor
+            if not np.isfinite(t_hi) or t_hi <= t_lo:
+                t_hi = max(float(np.nanmax(times)), t_lo * 10.0)
+            y_lo, y_hi = float(np.log10(t_lo)), float(np.log10(t_hi))
+        elif self._time_scale == "linlog":
+            mapped = linlog_forward([t_lo, t_hi], self._linlog_threshold_ps)
+            y_lo, y_hi = float(mapped[0]), float(mapped[1])
+        else:
+            y_lo, y_hi = float(t_lo), float(t_hi)
+        return (float(t_lo), float(t_hi)), (y_lo, y_hi)
+
     def _apply_ranges(self, state):
         """v1 redraw_heatmap 的轴范围逻辑：X 跟随 BL、Y 跟随 TR（common 模式）。"""
         wavelengths = self._x
@@ -493,39 +564,45 @@ class HeatPanel(QtWidgets.QFrame):
         xlim = safe_axis_limits(
             state.ranges.bl_xlim,
             (float(np.nanmin(wavelengths)), float(np.nanmax(wavelengths))))
+        fallback_t = (float(np.nanmin(times)), float(np.nanmax(times)))
         if self._use_individual:
-            y_lo, y_hi = self._data_limits[1]
-        else:
-            heat_tr_xlim = state.ranges.tr_xlim
-            t_lo, t_hi = (heat_tr_xlim if heat_tr_xlim is not None
-                          else (float(np.nanmin(times)), float(np.nanmax(times))))
-            t_lo, t_hi = safe_axis_limits(
-                (t_lo, t_hi),
-                (float(np.nanmin(times)), float(np.nanmax(times))))
-            if self._log:
-                positive = times[np.isfinite(times) & (times > 0)]
-                floor = float(positive.min()) if positive.size else 1e-3
-                if not np.isfinite(t_lo) or t_lo <= 0:
-                    t_lo = floor
-                if not np.isfinite(t_hi) or t_hi <= t_lo:
-                    t_hi = max(float(np.nanmax(times)), t_lo * 10.0)
-                y_lo, y_hi = float(np.log10(t_lo)), float(np.log10(t_hi))
+            if state.ranges.tr_xlim is not None:
+                mapped_t, (y_lo, y_hi) = self._map_time_range(
+                    state.ranges.tr_xlim, fallback_t)
+                base_data_limits = (
+                    "individual", xlim, mapped_t, self._time_scale)
             else:
-                y_lo, y_hi = float(t_lo), float(t_hi)
+                y_lo, y_hi = self._data_limits[1]
+                base_data_limits = ("individual", xlim, None, self._time_scale)
+        else:
+            mapped_t, (y_lo, y_hi) = self._map_time_range(
+                state.ranges.tr_xlim, fallback_t)
+            base_data_limits = ("common", xlim, mapped_t, self._time_scale)
         if not np.isfinite(y_lo) or not np.isfinite(y_hi) or y_hi <= y_lo:
             y_lo, y_hi = -1.0, 1.0
         limits = (xlim, (y_lo, y_hi))
-        if limits != self._base_limits:
+        if base_data_limits != self._base_data_limits:
+            self._base_data_limits = base_data_limits
             self._base_limits = limits
             self._zoom_limits = None
             self._cancel_navigation()
+        else:
+            self._base_limits = limits
         self._set_view_limits(self._zoom_limits or limits)
 
     def _set_view_limits(self, limits):
         x_range, y_range = limits
         self.view_box.setRange(xRange=x_range, yRange=y_range, padding=0)
-        ticks = log_tick_pairs(*y_range) if self._log else None
+        if self._time_scale == "log":
+            ticks = log_tick_pairs(*y_range)
+        elif self._time_scale == "linlog":
+            ticks = linlog_tick_pairs(*y_range, threshold_ps=self._linlog_threshold_ps)
+        else:
+            ticks = None
         self.plot_item.getAxis("left").setTicks(ticks)
+        marker = getattr(self, "linlog_marker", None)
+        if marker is not None:
+            marker.sync_position()
 
     def can_reset_zoom(self):
         return self._zoom_limits is not None
@@ -774,7 +851,9 @@ class HeatPanel(QtWidgets.QFrame):
             self._avg_line_lo.setVisible(True)
             self._avg_line_hi.setVisible(True)
         else:
-            mapped = data_to_plot_y([lo_val, hi_val], self._log)
+            mapped = data_to_plot_y(
+                [lo_val, hi_val], self._time_scale,
+                linlog_threshold_ps=self._linlog_threshold_ps)
             y_lo, y_hi = float(mapped[0]), float(mapped[1])
             if np.isfinite(y_lo):
                 self._avg_line_lo.setPos(y_lo)
@@ -836,7 +915,9 @@ class HeatPanel(QtWidgets.QFrame):
             self._update_readout()
             invalidate_scene_rects(self.plot, old_rects)
             return
-        y_value = float(data_to_plot_y([time_value], self._log)[0])
+        y_value = float(data_to_plot_y(
+            [time_value], self._time_scale,
+            linlog_threshold_ps=self._linlog_threshold_ps)[0])
         self.vline_wl.setPos(x_value)
         self.hline_t.setPos(y_value)
         self.vline_wl.setVisible(show)
@@ -895,8 +976,10 @@ class HeatPanel(QtWidgets.QFrame):
         y_plot = float(view_pos.y())
         if not (np.isfinite(x_data) and np.isfinite(y_plot)):
             return None
-        # 视图坐标是绘图坐标（log 轴存的是 log10），先反变换回数据时间
-        time_data = float(plot_to_data_y([y_plot], self._log)[0])
+        # 视图坐标是绘图坐标（log 轴存的是 log10；linlog 存的是 u），先反变换回数据时间
+        time_data = float(plot_to_data_y(
+            [y_plot], self._time_scale,
+            linlog_threshold_ps=self._linlog_threshold_ps)[0])
         if not np.isfinite(time_data):
             return None
         wl_idx = self._wl_idx
@@ -904,7 +987,25 @@ class HeatPanel(QtWidgets.QFrame):
         if zone != "y" and self._x.size:
             wl_idx = int(np.argmin(np.abs(self._x - x_data)))
         if zone != "x" and self._times.size:
-            t_idx = int(np.argmin(np.abs(self._times - time_data)))
+            t_axis = self._times
+            if self._use_individual and wl_idx is not None:
+                ind_times = getattr(self._dataset, "chirp_individual_times", None)
+                if ind_times is not None:
+                    matrix = np.asarray(ind_times, dtype=float)
+                    if (matrix.ndim == 2
+                            and 0 <= int(wl_idx) < matrix.shape[0]
+                            and matrix.shape[1] == self._times.size):
+                        t_axis = matrix[int(wl_idx)]
+            finite = np.isfinite(t_axis)
+            if not np.any(finite):
+                t_axis = self._times
+                finite = np.isfinite(t_axis)
+            if np.any(finite):
+                finite_idx = np.flatnonzero(finite)
+                best = int(np.argmin(np.abs(t_axis[finite] - time_data)))
+                t_idx = int(finite_idx[best])
+            else:
+                t_idx = int(np.argmin(np.abs(self._times - time_data)))
         if wl_idx is None or t_idx is None:
             return None
         self.picked.emit(int(wl_idx), int(t_idx))
@@ -916,6 +1017,13 @@ class HeatPanel(QtWidgets.QFrame):
 
     def _on_pressed(self, scene_pos):
         """按下时锁定方向；空白/隐藏状态完全不响应（v1 _on_heat_press）。"""
+        marker = getattr(self, "linlog_marker", None)
+        if marker is not None:
+            if marker.is_dragging():
+                return
+            if marker.hit_test(scene_pos):
+                marker.begin_drag(scene_pos, panel_captured=True)
+                return
         self._drag_zone = None
         self._dragging = False
         if self._navigation_mode is not None:
@@ -933,6 +1041,11 @@ class HeatPanel(QtWidgets.QFrame):
         self.pick_scene(scene_pos, zone)
 
     def _on_dragged(self, scene_pos):
+        marker = getattr(self, "linlog_marker", None)
+        if marker is not None and marker.is_dragging():
+            if marker.is_panel_captured():
+                marker.move_drag(scene_pos)
+            return
         if self._navigation_mode is not None:
             self._navigate(scene_pos)
             return
@@ -948,6 +1061,12 @@ class HeatPanel(QtWidgets.QFrame):
         self.pick_scene(scene_pos, self._drag_zone)
 
     def _on_released(self, scene_pos):
+        marker = getattr(self, "linlog_marker", None)
+        press_seq = getattr(self.plot, "_press_seq", None)
+        if marker is not None and (marker.is_dragging() or marker.just_finished(press_seq)):
+            if marker.is_dragging() and marker.is_panel_captured():
+                marker.end_drag(scene_pos)
+            return
         if self._navigation_mode is not None:
             self._navigate(scene_pos, finished=True)
             return
@@ -994,6 +1113,10 @@ class HeatPanel(QtWidgets.QFrame):
         self.plot.setCursor(QtCore.Qt.ArrowCursor)
 
     def _update_cursor(self, scene_pos):
+        marker = getattr(self, "linlog_marker", None)
+        if marker is not None and (marker.is_dragging() or marker.hit_test(scene_pos)):
+            self.plot.setCursor(marker.hover_cursor())
+            return
         if not self._scene_inside(scene_pos):
             cursor = QtCore.Qt.ArrowCursor
         elif self._navigation_mode == "drag":
@@ -1100,7 +1223,11 @@ class HeatPanel(QtWidgets.QFrame):
             return False
 
     def _on_axis_double_click(self, scene_pos):
-        """双击色标 -> 编辑上下限；双击轴 -> 编辑范围；双击空白 -> 重置缩放。"""
+        """双击分段标记 -> 编辑分界点；色标 -> 编辑上下限；轴 -> 编辑范围；空白 -> 重置缩放。"""
+        marker = getattr(self, "linlog_marker", None)
+        if marker is not None and marker.hit_test(scene_pos):
+            marker.request_edit()
+            return
         if self._colorbar_hit(scene_pos):
             self.color_range_requested.emit()
             return
@@ -1150,6 +1277,9 @@ class HeatPanel(QtWidgets.QFrame):
     def _on_wheel_zoom(self, scene_pos, steps, modifiers):
         if self._z is None or self._data_limits is None:
             return
+        marker = getattr(self, "linlog_marker", None)
+        if marker is not None and marker.is_dragging():
+            return
         if self._colorbar_hit(scene_pos):
             return
         band = axis_band_at(self.plot_item, self.view_box, scene_pos)
@@ -1192,7 +1322,11 @@ class HeatPanel(QtWidgets.QFrame):
         self._z = None
         self._data_limits = None
         self._base_limits = None
+        self._base_data_limits = None
         self._zoom_limits = None
+        marker = getattr(self, "linlog_marker", None)
+        if marker is not None:
+            marker.set_active(False)
         self._col_map = None
         self._row_map = None
         self._pixel_size_cache = None
@@ -1243,9 +1377,28 @@ class HeatPanel(QtWidgets.QFrame):
     def visible_time_limits(self):
         """当前 Y 轴可见范围换算回数据时间（ps）。"""
         lo, hi = self.view_box.viewRange()[1]
-        if self._log:
-            return (float(10.0 ** lo), float(10.0 ** hi))
-        return (float(lo), float(hi))
+        vals = plot_to_data_y(
+            [lo, hi], self._time_scale,
+            linlog_threshold_ps=self._linlog_threshold_ps)
+        return (float(vals[0]), float(vals[1]))
+
+    def linlog_marker_visible(self):
+        return bool(self.linlog_marker.is_marker_visible())
+
+    def linlog_marker_scene_pos(self):
+        return self.linlog_marker.marker_scene_pos()
+
+    def linlog_drag_capsule_text(self):
+        return self.linlog_marker.drag_capsule_text()
+
+    def begin_linlog_drag(self, scene_pos=None):
+        return self.linlog_marker.begin_drag(scene_pos)
+
+    def move_linlog_drag(self, scene_pos):
+        return self.linlog_marker.move_drag(scene_pos)
+
+    def end_linlog_drag(self, scene_pos=None):
+        return self.linlog_marker.end_drag(scene_pos)
 
     def image_rect(self):
         return self._image_rect

@@ -368,6 +368,8 @@ def export_state(app):
         "retained": list(app.retained.curves),
         "retained_bl": list(app.retained.spectra),
         "tr_scale": app.view.tr_scale,
+        "heatmap_time_scale": app.view.heatmap_time_scale,
+        "linlog_threshold_ps": float(getattr(app.view, "linlog_threshold_ps", 1.0)),
         "tr_plot_style": app.view.tr_plot_style,
         "tr_hidden": set(app.retained.tr_hidden),
         "bl_hidden": set(app.retained.bl_hidden),
@@ -451,11 +453,14 @@ def render_plot_view(app, plot_key):
         "spectrum": (app.bl_panel, export_figs.render_bl),
     }[plot_key]
     xlim, ylim = panel.view_box.viewRange()
-    # Qt uses log10 coordinates on logarithmic axes; Matplotlib takes ps.
+    t_lin = float(getattr(app.view, "linlog_threshold_ps", 1.0))
+    # Qt uses log10 / u coordinates on logarithmic / lin-log axes; Matplotlib takes ps.
     if plot_key == "heatmap":
-        ylim = plot_to_data_y(ylim, app.view.heatmap_time_scale)
+        ylim = plot_to_data_y(ylim, app.view.heatmap_time_scale,
+                              linlog_threshold_ps=t_lin)
     elif plot_key == "kinetics":
-        xlim = plot_to_data_y(xlim, app.view.tr_scale)
+        xlim = plot_to_data_y(xlim, app.view.tr_scale,
+                              linlog_threshold_ps=t_lin)
     figure = render(app._export_state())
     axes = figure.axes[0]
     axes.set_xlim(*xlim)

@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """Project (.tas) serialization, loading, replay, and window-title helpers."""
 import json
+import math
 import os
 from datetime import datetime
 
@@ -14,6 +15,7 @@ from ..core.pipeline import apply_pipeline_steps
 from ..io import prefs as prefs_mod
 from ..io.sources import _relative_or_absolute, source_file_record
 from .i18n import L
+from .plotting import sanitize_linlog_threshold
 from .strings import ui_text
 
 UNIT_OD = 1.0
@@ -230,6 +232,15 @@ def workspace_dirty_fingerprint(app):
             "chirp_kinetics_mode": getattr(app, "chirp_kinetics_mode", None),
             "heatmap_mode": getattr(view, "heatmap_mode", None),
             "heatmap_time_scale": getattr(view, "heatmap_time_scale", None),
+            "linlog_threshold_customized": bool(
+                getattr(app, "_linlog_threshold_customized", False)),
+            "linlog_threshold_ps": (
+                _norm_state_float(getattr(view, "linlog_threshold_ps", 1.0))
+                if (getattr(app, "_linlog_threshold_customized", False)
+                    or getattr(view, "tr_scale", None) == "linlog"
+                    or getattr(view, "heatmap_time_scale", None) == "linlog")
+                else 1.0
+            ),
             "show_current_tr": bool(getattr(view, "show_current_tr", True)),
             "show_current_bl": bool(getattr(view, "show_current_bl", True)),
         },
@@ -399,6 +410,16 @@ def project_payload(app, target_path=None):
             "chirp_kinetics_mode": app.chirp_kinetics_mode,
             "heatmap_mode": app.view.heatmap_mode,
             "heatmap_time_scale": app.view.heatmap_time_scale,
+            "linlog_threshold_customized": bool(
+                getattr(app, "_linlog_threshold_customized", False)),
+            "linlog_threshold_ps": (
+                sanitize_linlog_threshold(
+                    getattr(app.view, "linlog_threshold_ps", 1.0), 1.0)
+                if (getattr(app, "_linlog_threshold_customized", False)
+                    or app.view.tr_scale == "linlog"
+                    or app.view.heatmap_time_scale == "linlog")
+                else 1.0
+            ),
             "vmin": app.ranges.vmin,
             "vmax": app.ranges.vmax,
             "color_center_zero": bool(
@@ -446,7 +467,7 @@ def set_project_settings(app, settings):
             "Nature Muted"):
         app.plot_style = settings["plot_theme"]
         app._sync_plot_style_actions()
-    if settings.get("tr_scale") in ("linear", "log"):
+    if settings.get("tr_scale") in ("linear", "log", "linlog"):
         app.view.tr_scale = settings["tr_scale"]
     if settings.get("tr_plot_style") in ("line", "line_marker", "marker"):
         app.view.tr_plot_style = settings["tr_plot_style"]
@@ -454,8 +475,35 @@ def set_project_settings(app, settings):
         app.chirp_kinetics_mode = settings["chirp_kinetics_mode"]
     if settings.get("heatmap_mode") in ("common", "individual"):
         app.view.heatmap_mode = settings["heatmap_mode"]
-    if settings.get("heatmap_time_scale") in ("log", "linear"):
+    if settings.get("heatmap_time_scale") in ("log", "linear", "linlog"):
         app.view.heatmap_time_scale = settings["heatmap_time_scale"]
+    raw_threshold = settings.get("linlog_threshold_ps")
+    linlog_active = (
+        app.view.tr_scale == "linlog"
+        or app.view.heatmap_time_scale == "linlog"
+    )
+    has_flag = "linlog_threshold_customized" in settings
+    flag_val = settings.get("linlog_threshold_customized")
+    valid_threshold = None
+    if raw_threshold is not None and not isinstance(raw_threshold, bool):
+        try:
+            num = float(raw_threshold)
+            if math.isfinite(num) and num > 0.0:
+                valid_threshold = num
+        except (TypeError, ValueError):
+            valid_threshold = None
+    if flag_val is True and valid_threshold is not None:
+        app.view.linlog_threshold_ps = valid_threshold
+        app._linlog_threshold_customized = True
+    elif not has_flag and linlog_active and valid_threshold is not None:
+        app.view.linlog_threshold_ps = valid_threshold
+        app._linlog_threshold_customized = True
+    elif flag_val is False and linlog_active and valid_threshold is not None:
+        app.view.linlog_threshold_ps = valid_threshold
+        app._linlog_threshold_customized = False
+    else:
+        app.view.linlog_threshold_ps = 1.0
+        app._linlog_threshold_customized = False
     # Qt 项目可携带（v1 payload 不含）主题/语言扩展键；缺省不改变当前值。
     theme = settings.get("theme")
     if theme in ("light", "dark"):
@@ -578,6 +626,8 @@ def new_project(app, confirm=True):
     app.state.pipeline.batch_options = {}
     app._reset_undo_history()
     app.view.show_crosshair = False
+    app.view.linlog_threshold_ps = 1.0
+    app._linlog_threshold_customized = False
     app.ranges.vmin = None
     app.ranges.vmax = None
     app.ranges.color_center_zero = True

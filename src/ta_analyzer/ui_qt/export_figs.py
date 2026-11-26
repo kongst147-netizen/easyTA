@@ -44,12 +44,21 @@ from matplotlib.figure import Figure
 from matplotlib.legend_handler import HandlerBase
 from matplotlib.lines import Line2D
 from matplotlib.patches import FancyBboxPatch
-from matplotlib.ticker import AutoMinorLocator, FuncFormatter
+from matplotlib.scale import FuncScale
+from matplotlib.ticker import AutoMinorLocator, FuncFormatter, Locator
 import numpy as np
 from numpy import ma
 
 from .i18n import L
 from .normalization import current_spectrum_key, resolve_color_levels
+from .plotting import (
+    _format_linlog_tick,
+    linlog_forward,
+    linlog_inverse,
+    linlog_tick_pairs,
+    normalize_time_scale,
+    sanitize_linlog_threshold,
+)
 from .state import CURRENT_CURVE_KEY
 from .strings import ui_text
 from .theme import PALETTES
@@ -121,7 +130,7 @@ class ExportState:
     lang: str = "EN"                        # "EN" / "ZH"
     retained: list = field(default_factory=list)     # [(t, raw_y, label)]
     retained_bl: list = field(default_factory=list)  # [(wl, raw_y, label)]
-    tr_scale: str = "linear"                # "linear" / "log"
+    tr_scale: str = "linear"                # "linear" / "log" / "linlog"
     tr_plot_style: str = "line"             # "line" / "line_marker" / "marker"
     tr_hidden: set = field(default_factory=set)
     bl_hidden: set = field(default_factory=set)
@@ -136,7 +145,8 @@ class ExportState:
     # ---- 扩展字段（B1/B2/B3 状态；缺省值同 v1 TAApp.__init__）----
     theme: str = "light"                    # UI 主题 light/dark（PALETTES 键）
     heatmap_mode: str = "common"            # "common" / "individual"
-    heatmap_time_scale: str = "log"         # "log" / "linear"
+    heatmap_time_scale: str = "log"         # "log" / "linear" / "linlog"
+    linlog_threshold_ps: float = 1.0        # Lin-Log piecewise boundary (ps)
     chirp_kinetics_mode: str = "common"     # "common" / "individual"
     tr_xlim: object = None
     tr_ylim: object = None
@@ -191,6 +201,8 @@ class ExportState:
             show_current_bl=bool(getattr(view, "show_current_bl", True)),
             heatmap_mode=getattr(view, "heatmap_mode", "common"),
             heatmap_time_scale=getattr(view, "heatmap_time_scale", "log"),
+            linlog_threshold_ps=sanitize_linlog_threshold(
+                getattr(view, "linlog_threshold_ps", 1.0), 1.0),
             tr_xlim=getattr(ranges, "tr_xlim", None),
             tr_ylim=getattr(ranges, "tr_ylim", None),
             bl_xlim=getattr(ranges, "bl_xlim", None),
@@ -314,6 +326,60 @@ def _style_plot_legend(legend, theme, accent_color, emphasize_current=True):
     if texts and emphasize_current:
         texts[-1].set_color(accent_color)
         texts[-1].set_fontweight("semibold")
+
+
+class _LinLogLocator(Locator):
+    """Matplotlib tick locator matching ``plotting.linlog_tick_pairs``."""
+
+    def __init__(self, threshold_ps=1.0, is_major=True):
+        self._t_lin = sanitize_linlog_threshold(threshold_ps, 1.0)
+        self._is_major = bool(is_major)
+
+    def __call__(self):
+        vmin, vmax = self.axis.get_view_interval()
+        return self.tick_values(vmin, vmax)
+
+    def tick_values(self, vmin, vmax):
+        lo, hi = sorted((float(vmin), float(vmax)))
+        if not (np.isfinite(lo) and np.isfinite(hi)) or hi <= lo:
+            return []
+        u_pair = linlog_forward([lo, hi], self._t_lin)
+        pairs = linlog_tick_pairs(
+            float(u_pair[0]), float(u_pair[1]), threshold_ps=self._t_lin
+        )
+        if not pairs:
+            return []
+        entries = pairs[0] if self._is_major else pairs[1]
+        if not entries:
+            return []
+        t_vals = linlog_inverse([float(pos) for pos, _lbl in entries], self._t_lin)
+        return [float(v) for v in t_vals if np.isfinite(v)]
+
+
+def _apply_linlog_axis(ax, axis_name, threshold_ps, theme, bounds=None):
+    """Configure Matplotlib FuncScale, locators, formatter, and subtle breakpoint line."""
+    t_lin = sanitize_linlog_threshold(threshold_ps, 1.0)
+    fwd = lambda x, _tl=t_lin: linlog_forward(x, _tl)
+    inv = lambda u, _tl=t_lin: linlog_inverse(u, _tl)
+    axis = ax.xaxis if axis_name == "x" else ax.yaxis
+    if axis_name == "x":
+        ax.set_xscale(FuncScale(axis, (fwd, inv)))
+    else:
+        ax.set_yscale(FuncScale(axis, (fwd, inv)))
+    axis.set_major_locator(_LinLogLocator(t_lin, is_major=True))
+    axis.set_minor_locator(_LinLogLocator(t_lin, is_major=False))
+    axis.set_major_formatter(
+        FuncFormatter(lambda val, _pos, _tl=t_lin: _format_linlog_tick(val, _tl))
+    )
+    color = theme.get("tr", "#2563EB")
+    saved_datalim = ax.dataLim.frozen()
+    if axis_name == "x":
+        ax.axvline(t_lin, color=color, linestyle=":", linewidth=0.9,
+                   alpha=0.55, zorder=3, clip_on=True)
+    else:
+        ax.axhline(t_lin, color=color, linestyle=":", linewidth=0.9,
+                   alpha=0.55, zorder=3, clip_on=True)
+    ax.dataLim.set_points(saved_datalim.get_points())
 
 
 def _apply_wl_ticks(ax, wl_mode):
@@ -570,7 +636,7 @@ def _locked_profile_x_range(state, which):
             arrays.extend(np.asarray(rt, dtype=float)
                           for rt, _ry, _label in state.retained)
         values = np.concatenate(arrays)
-        if state.tr_scale == "log":
+        if normalize_time_scale(state.tr_scale) == "log":
             values = values[values > 0]
     else:
         if not (state.auto_x_bl or state.lock_all_x_bl):
@@ -789,19 +855,27 @@ def render_heat(state):
     cbar.ax.yaxis.label.set_color(theme["text"])
 
     # 轴范围与 TR(时间) / BL(波长) 同步
+    heat_scale = normalize_time_scale(state.heatmap_time_scale, default="log")
+    t_lin = sanitize_linlog_threshold(
+        getattr(state, "linlog_threshold_ps", 1.0), 1.0)
     xlim = _safe_axis_limits(state.bl_xlim,
                              (float(wl.min()), float(wl.max())))
     if use_individual:
-        t_lo = float(np.nanmin(y2d))
-        t_hi = float(np.nanmax(y2d))
+        fallback_t = (float(np.nanmin(y2d)), float(np.nanmax(y2d)))
+        t_lo, t_hi = (
+            state.tr_xlim if state.tr_xlim is not None else fallback_t
+        )
     else:
-        heat_tr_xlim = (state.tr_xlim
-                        if state.chirp_kinetics_mode == "common" else None)
+        fallback_t = (float(t.min()), float(t.max()))
+        heat_tr_xlim = (
+            state.tr_xlim
+            if (heat_scale == "linlog" or state.chirp_kinetics_mode == "common")
+            else None
+        )
         t_lo, t_hi = (heat_tr_xlim if heat_tr_xlim is not None
-                      else (float(t.min()), float(t.max())))
-    t_lo, t_hi = _safe_axis_limits((t_lo, t_hi),
-                                   (float(t.min()), float(t.max())))
-    if state.heatmap_time_scale == "log":
+                      else fallback_t)
+    t_lo, t_hi = _safe_axis_limits((t_lo, t_hi), fallback_t)
+    if heat_scale == "log":
         positive = t[np.isfinite(t) & (t > 0)]
         floor = float(positive.min()) if positive.size else 1e-3
         if not np.isfinite(t_lo) or t_lo <= 0:
@@ -809,6 +883,8 @@ def render_heat(state):
         if not np.isfinite(t_hi) or t_hi <= t_lo:
             t_hi = max(float(t.max()), t_lo * 10.0)
         ax.set_yscale("log")
+    elif heat_scale == "linlog":
+        _apply_linlog_axis(ax, "y", t_lin, theme, bounds=(t_lo, t_hi))
     else:
         ax.set_yscale("linear")
     ax.set_xlim(*xlim)
@@ -830,7 +906,11 @@ def render_tr(state):
     # v1 _apply_tr_norm 在 label=None 时会取当前曲线标签作为归一化 key。
     y = _apply_norm(state.kinetics_norm, _current_tr_values(state),
                     cur_label, state.unit_scale)
-    log = state.tr_scale == "log"
+    tr_scale = normalize_time_scale(state.tr_scale, default="linear")
+    log = (tr_scale == "log")
+    linlog = (tr_scale == "linlog")
+    t_lin = sanitize_linlog_threshold(
+        getattr(state, "linlog_threshold_ps", 1.0), 1.0)
     plot_style = _tr_plot_kwargs(state)
 
     # 保留曲线（同样应用归一化，保证曲线之间可比）
@@ -890,17 +970,11 @@ def render_tr(state):
             scaley=False,
         )
 
-    if log:
-        ax.set_xscale("log")
-    else:
-        # 线性标度下仅在每个主刻度区间中间添加一条次刻度线
-        ax.xaxis.set_minor_locator(AutoMinorLocator(2))
-        ax.yaxis.set_minor_locator(AutoMinorLocator(2))
     ax.set_xlabel(L[state.lang]["time"])
     ax.set_ylabel(_tr_ylabel(state))
     _style_axes(ax, theme)
 
-    # X 范围（同 v1：log 只取正时间）
+    # X 范围（同 v1：log 只取正时间；linlog 保留负延迟）
     if log:
         pos = t[t > 0]
         xlo = pos.min() if pos.size else 1e-3
@@ -911,6 +985,15 @@ def render_tr(state):
     xlim = (locked_xlim if locked_xlim is not None
             else (state.tr_xlim if state.tr_xlim is not None
                   else (xlo, xhi)))
+    if log:
+        ax.set_xscale("log")
+    elif linlog:
+        _apply_linlog_axis(ax, "x", t_lin, theme, bounds=xlim)
+        ax.yaxis.set_minor_locator(AutoMinorLocator(2))
+    else:
+        # 线性标度下仅在每个主刻度区间中间添加一条次刻度线
+        ax.xaxis.set_minor_locator(AutoMinorLocator(2))
+        ax.yaxis.set_minor_locator(AutoMinorLocator(2))
     if xlim[0] > 0 or not log:
         ax.set_xlim(*xlim)
     ylim = state.tr_ylim if state.tr_ylim is not None else _full_range(y)

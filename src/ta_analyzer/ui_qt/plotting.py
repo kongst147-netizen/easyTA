@@ -20,11 +20,19 @@
 冻结表（15 个已知色图，启动零 matplotlib）；仅未知色图才回退 import matplotlib。
 """
 import math
+import sys
 from functools import lru_cache
 
 import numpy as np
-import pyqtgraph as pg
-from pyqtgraph.Qt import QtCore
+
+try:
+    import pyqtgraph as pg
+    from pyqtgraph.Qt import QtCore
+    _AXIS_ITEM_BASE = pg.AxisItem
+except Exception:       # noqa: BLE001 - allows pure-numpy imports when Qt DLLs fail
+    pg = None
+    QtCore = None
+    _AXIS_ITEM_BASE = object
 
 from . import theme as theme_mod
 
@@ -59,7 +67,7 @@ def wl_mode_is_ev(wl_mode):
     return str(wl_mode).strip().lower() == "ev"
 
 
-class WavelengthAxisItem(pg.AxisItem):
+class WavelengthAxisItem(_AXIS_ITEM_BASE):
     """v1 `_apply_wl_ticks` 语义的 X 轴：
 
     * 轴位置/数据/范围始终是**波长 nm**；
@@ -70,6 +78,8 @@ class WavelengthAxisItem(pg.AxisItem):
     """
 
     def __init__(self, orientation="bottom", **kwargs):
+        if pg is None:
+            raise RuntimeError("pyqtgraph is required for WavelengthAxisItem")
         super().__init__(orientation=orientation, **kwargs)
         self.wl_mode = "nm"
 
@@ -303,28 +313,191 @@ def heat_edges(x_axis, y_axis, use_individual):
     return x_edges, corners
 
 
+_MAX_SAFE_EXP = 709.0
+
+
 def is_log_scale(time_scale):
-    """`time_scale` 既可能是 "log"/"linear" 字符串，也可能是布尔 log 标志。"""
+    """`time_scale` 既可能是 "log"/"linear"/"linlog" 字符串，也可能是布尔 log 标志。"""
     return time_scale is True or str(time_scale).strip().lower() == "log"
 
 
-def transform_heat_y(y_edges, time_scale):
-    """把时间边界映射到绘图坐标：线性原样，log 取 log10（非正边界置 NaN）。
+def is_linlog_scale(time_scale):
+    """Return True when ``time_scale`` selects the piecewise Lin-Log scale."""
+    if isinstance(time_scale, bool) or time_scale is None:
+        return False
+    return str(time_scale).strip().lower() in ("linlog", "lin-log", "lin_log")
 
-    v1 在 log 时间轴上对非正时间的 cell 会被 matplotlib 的 log 变换丢弃，
-    这里用 NaN 边界表示同样的「整格不画」语义。
+
+def normalize_time_scale(time_scale, default="linear"):
+    """Normalize a time-axis scale specification to 'linear', 'log', or 'linlog'."""
+    if time_scale is True:
+        return "log"
+    if time_scale is False:
+        return "linear"
+    if time_scale is not None:
+        text = str(time_scale).strip().lower()
+        if text == "log":
+            return "log"
+        if text in ("linlog", "lin-log", "lin_log"):
+            return "linlog"
+        if text in ("linear", "lin"):
+            return "linear"
+    if default in ("linear", "log", "linlog"):
+        return default
+    return "linear"
+
+
+def sanitize_linlog_threshold(value, default=1.0):
+    """Return a finite strictly positive Lin-Log threshold in ps."""
+    try:
+        fallback = float(default)
+    except (TypeError, ValueError):
+        fallback = 1.0
+    if not math.isfinite(fallback) or fallback <= 0.0:
+        fallback = 1.0
+    if value is None or isinstance(value, bool):
+        return fallback
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return fallback
+    if not math.isfinite(num) or num <= 0.0:
+        return fallback
+    return num
+
+
+def linlog_forward(values, threshold_ps=1.0):
+    """Map physical times t (ps) to C1-continuous piecewise Lin-Log coords u.
+
+    u = t / t_lin for t <= t_lin; u = 1 + ln(t / t_lin) for t > t_lin.
     """
+    t_lin = sanitize_linlog_threshold(threshold_ps, 1.0)
+    arr = np.asarray(values, dtype=float)
+    out = np.full(arr.shape, np.nan, dtype=float)
+    pos_inf = np.isposinf(arr)
+    neg_inf = np.isneginf(arr)
+    if np.any(pos_inf):
+        out[pos_inf] = np.inf
+    if np.any(neg_inf):
+        out[neg_inf] = -np.inf
+    finite = np.isfinite(arr)
+    if np.any(finite):
+        vals = arr[finite]
+        lin_mask = vals <= t_lin
+        res = np.empty_like(vals, dtype=float)
+        res[lin_mask] = vals[lin_mask] / t_lin
+        if np.any(~lin_mask):
+            res[~lin_mask] = 1.0 + np.log(vals[~lin_mask]) - math.log(t_lin)
+        out[finite] = res
+    return out
+
+
+def linlog_inverse(values, threshold_ps=1.0):
+    """Map piecewise Lin-Log coordinates u back to physical times t (ps).
+
+    t = u * t_lin for u <= 1; t = t_lin * exp(u - 1) for u > 1.
+    """
+    t_lin = sanitize_linlog_threshold(threshold_ps, 1.0)
+    arr = np.asarray(values, dtype=float)
+    out = np.full(arr.shape, np.nan, dtype=float)
+    pos_inf = np.isposinf(arr)
+    neg_inf = np.isneginf(arr)
+    if np.any(pos_inf):
+        out[pos_inf] = np.inf
+    if np.any(neg_inf):
+        out[neg_inf] = -np.inf
+    finite = np.isfinite(arr)
+    if np.any(finite):
+        vals = arr[finite]
+        lin_mask = vals <= 1.0
+        res = np.empty_like(vals, dtype=float)
+        with np.errstate(over="ignore", invalid="ignore"):
+            res[lin_mask] = vals[lin_mask] * t_lin
+            if np.any(~lin_mask):
+                log_tlin = math.log(t_lin)
+                ln_max = math.log(sys.float_info.max)
+                max_log = ln_max - log_tlin
+                tol = 1e-11 * max(1.0, abs(max_log))
+                exponents = vals[~lin_mask] - 1.0
+                in_range = exponents <= max_log + tol
+                safe_exp = np.full(exponents.shape, np.inf, dtype=float)
+                if np.any(in_range):
+                    log_res = exponents[in_range] + log_tlin
+                    computed = np.exp(np.minimum(log_res, ln_max))
+                    computed = np.where(
+                        np.isfinite(computed), computed, sys.float_info.max
+                    )
+                    safe_exp[in_range] = computed
+                res[~lin_mask] = safe_exp
+        out[finite] = res
+    return out
+
+
+def default_linlog_threshold(times):
+    """Return a clean positive default t_lin strictly inside (0, t_max)."""
+    arr = np.asarray(times, dtype=float)
+    pos = arr[np.isfinite(arr) & (arr > 0.0)]
+    if pos.size == 0:
+        return 1.0
+    t_max = float(np.max(pos))
+    if not math.isfinite(t_max) or t_max <= 0.0:
+        return 1.0
+    if t_max >= 10.0:
+        return 1.0
+    target = 0.1 * t_max
+    if target > 0.0:
+        exp = int(math.floor(math.log10(target)))
+        if exp >= -307:
+            for mult in (5, 2, 1):
+                cand = float(f"{mult}e{exp}")
+                if 0.0 < cand <= target * (1.0 + 1e-9) and cand < t_max:
+                    return cand
+            cand = float(f"5e{exp - 1}")
+            if 0.0 < cand < t_max:
+                return cand
+    if 0.0 < target < t_max:
+        return float(target)
+    half = 0.5 * t_max
+    return float(half) if 0.0 < half < t_max else float(t_max)
+
+
+def linlog_threshold_bounds(times):
+    """Return (t_min_bound, t_max_bound) for dragging the Lin-Log threshold."""
+    arr = np.asarray(times, dtype=float)
+    pos = arr[np.isfinite(arr) & (arr > 0.0)]
+    if pos.size == 0:
+        return (1e-3, 1.0)
+    t_max = float(np.max(pos))
+    t_min_pos = float(np.min(pos))
+    t_max_bound = 0.9 * t_max
+    if not math.isfinite(t_max_bound) or t_max_bound <= 0.0:
+        return (1e-3, 1.0)
+    floor = max(sys.float_info.min, 1e-12 * t_max_bound)
+    t_min_bound = max(floor, min(0.1 * t_min_pos, 0.01 * t_max, 0.1))
+    if t_min_bound >= t_max_bound:
+        t_min_bound = max(sys.float_info.min, 0.1 * t_max_bound)
+    return (float(t_min_bound), float(t_max_bound))
+
+
+def transform_heat_y(y_edges, time_scale, linlog_threshold_ps=1.0):
+    """Map heatmap time cell edges to plot coordinates ('linear', 'log', or 'linlog')."""
     edges = np.asarray(y_edges, dtype=float)
-    if not is_log_scale(time_scale):
+    scale = normalize_time_scale(time_scale)
+    if scale == "linlog":
+        return linlog_forward(edges, linlog_threshold_ps)
+    if scale != "log":
         return edges.copy()
     with np.errstate(divide="ignore", invalid="ignore"):
         return np.where(edges > 0, np.log10(edges), np.nan)
 
 
-def transform_time_axes(times, time_scale):
-    """TR 面板 X 轴：线性原样；log 取 log10，非正时间置 NaN（随后被掩掉）。"""
+def transform_time_axes(times, time_scale, linlog_threshold_ps=1.0):
+    """Map TR time coordinates to plot coordinates ('linear', 'log', or 'linlog')."""
     arr = np.asarray(times, dtype=float)
-    if not is_log_scale(time_scale):
+    scale = normalize_time_scale(time_scale)
+    if scale == "linlog":
+        return linlog_forward(arr, linlog_threshold_ps)
+    if scale != "log":
         return arr.copy()
     with np.errstate(divide="ignore", invalid="ignore"):
         return np.where(arr > 0, np.log10(arr), np.nan)
@@ -571,8 +744,12 @@ def _nice_step(span, target_steps=3):
     if not math.isfinite(span) or span <= 0.0:
         return 1.0
     raw = span / max(1.0, float(target_steps))
+    if raw <= 0.0 or not math.isfinite(raw):
+        return span
     exp = math.floor(math.log10(raw))
     base = 10.0 ** exp
+    if base <= 0.0 or not math.isfinite(base):
+        return span
     frac = raw / base
     for mult in (1.0, 2.0, 2.5, 5.0, 10.0):
         if frac <= mult + 1e-12:
@@ -947,6 +1124,8 @@ def format_log_tick(value):
     if 1e-3 <= magnitude < 1e4:
         return ("%.6g" % value)
     exponent = int(math.floor(math.log10(magnitude)))
+    if exponent < -308:
+        return "%.1e" % value
     mantissa = value / (10.0 ** exponent)
     if abs(mantissa - 1.0) < 1e-9:
         return "1e%d" % exponent
@@ -984,13 +1163,222 @@ def log_tick_pairs(lo, hi):
     return ticks
 
 
-def apply_time_axis(plot_item, lo, hi, time_scale, spec, side="bottom"):
-    """时间轴：线性用自动刻度；log 用 10 的整数次幂刻度（坐标是 log10 值）。"""
+def _format_linlog_tick(value, ref=None):
+    """Format a physical time value (ps) cleanly for Lin-Log ticks."""
+    val = float(value)
+    if not math.isfinite(val):
+        return ""
+    if val == 0.0:
+        return "0"
+    if ref is not None:
+        ref_val = float(ref)
+        if (math.isfinite(ref_val) and ref_val > 0.0
+                and abs(val) <= 1e-12 * abs(ref_val)):
+            return "0"
+    return format_log_tick(val)
+
+
+def linlog_tick_pairs(u_lo, u_hi, threshold_ps=1.0):
+    """Build PyQtGraph ``setTicks`` [majors, minors] for a Lin-Log axis in u-space."""
+    u_lo = float(u_lo)
+    u_hi = float(u_hi)
+    if not (math.isfinite(u_lo) and math.isfinite(u_hi)) or u_hi <= u_lo:
+        return None
+    t_lin = sanitize_linlog_threshold(threshold_ps, 1.0)
+    total_span = u_hi - u_lo
+    min_gap_u = 0.055 * total_span
+
+    majors = []
+    minors = []
+    has_breakpoint = (u_lo - 1e-9 <= 1.0 <= u_hi + 1e-9)
+    if has_breakpoint:
+        majors.append((1.0, _format_linlog_tick(t_lin, ref=None)))
+
+    # Linear segment: u <= 1.0 (t <= t_lin)
+    lin_lo = u_lo
+    lin_hi = min(u_hi, 1.0)
+    if lin_hi > lin_lo + 1e-12:
+        lin_span_u = lin_hi - lin_lo
+        frac_lin = lin_span_u / total_span
+        target_steps = max(1.5, 6.5 * frac_lin)
+        t_lin_lo = lin_lo * t_lin
+        t_lin_hi = lin_hi * t_lin
+        use_u_ticks = (
+            t_lin < 1e-300
+            or t_lin > 1e300
+            or not (
+                math.isfinite(t_lin_lo)
+                and math.isfinite(t_lin_hi)
+                and math.isfinite(t_lin_hi - t_lin_lo)
+            )
+        )
+        step_t = 0.0
+        if not use_u_ticks:
+            step_t = _nice_step(t_lin_hi - t_lin_lo, target_steps=target_steps)
+            if not (math.isfinite(step_t) and step_t > 0.0):
+                use_u_ticks = True
+            else:
+                k_lo = int(math.ceil(t_lin_lo / step_t - 1e-9))
+                k_hi = int(math.floor(t_lin_hi / step_t + 1e-9))
+                if k_hi - k_lo > 200:
+                    use_u_ticks = True
+        if not use_u_ticks:
+            for k in range(k_lo, k_hi + 1):
+                t_val = 0.0 if k == 0 else k * step_t
+                u_val = t_val / t_lin
+                if u_val < u_lo - 1e-9 or u_val > lin_hi + 1e-9:
+                    continue
+                if has_breakpoint and abs(u_val - 1.0) < 1e-9:
+                    continue
+                if has_breakpoint and k != 0 and (1.0 - u_val) < min_gap_u:
+                    continue
+                majors.append((float(u_val), _format_linlog_tick(t_val, step_t)))
+            step_u = step_t / t_lin
+            if step_u >= 0.08 * total_span:
+                for k in range(k_lo - 1, k_hi + 1):
+                    u_mid = (k + 0.5) * step_u
+                    if u_lo + 1e-9 < u_mid < lin_hi - 1e-9:
+                        minors.append((float(u_mid), ""))
+        else:
+            step_u = _nice_step(lin_span_u, target_steps=target_steps)
+            k_lo = int(math.ceil(lin_lo / step_u - 1e-9))
+            k_hi = int(math.floor(lin_hi / step_u + 1e-9))
+            if k_hi - k_lo > 200:
+                step_u = lin_span_u / max(1.0, target_steps)
+                k_lo = int(math.ceil(lin_lo / step_u - 1e-9))
+                k_hi = int(math.floor(lin_hi / step_u + 1e-9))
+            for k in range(k_lo, k_hi + 1):
+                u_val = 0.0 if k == 0 else k * step_u
+                if u_val < u_lo - 1e-9 or u_val > lin_hi + 1e-9:
+                    continue
+                if has_breakpoint and abs(u_val - 1.0) < 1e-9:
+                    continue
+                if has_breakpoint and k != 0 and (1.0 - u_val) < min_gap_u:
+                    continue
+                t_val = 0.0 if k == 0 else u_val * t_lin
+                if not math.isfinite(t_val):
+                    continue
+                majors.append((float(u_val), _format_linlog_tick(t_val, None)))
+            if step_u >= 0.08 * total_span:
+                for k in range(k_lo - 1, k_hi + 1):
+                    u_mid = (k + 0.5) * step_u
+                    if u_lo + 1e-9 < u_mid < lin_hi - 1e-9 and math.isfinite(u_mid * t_lin):
+                        minors.append((float(u_mid), ""))
+    if (u_lo - 1e-9 <= 0.0 <= u_hi + 1e-9
+            and not any(abs(pos) <= 1e-9 for pos, _lbl in majors)):
+        majors.append((0.0, "0"))
+
+    # Log segment: u > 1.0 (t > t_lin)
+    log_lo = max(u_lo, 1.0)
+    log_hi = u_hi
+    if log_hi > log_lo + 1e-12:
+        ln10 = math.log(10.0)
+        log_tlin = math.log(t_lin)
+        log10_tlin = math.log10(t_lin)
+        exp_lo = (log_lo - 1.0) / ln10 + log10_tlin
+        exp_hi = (log_hi - 1.0) / ln10 + log10_tlin
+        exp_span = exp_hi - exp_lo
+        k_min_gt = int(math.floor(log10_tlin + 1e-9)) + 1
+        k_start = max(-308, k_min_gt, int(math.ceil(exp_lo - 1e-9)))
+        k_end = min(308, int(math.floor(exp_hi + 1e-9)))
+        step_k = (
+            max(1, int(math.ceil(max(1.0, k_end - k_start) / 12.0)))
+            if exp_span > 20.0
+            else 1
+        )
+        log_majors = []
+        for k in range(k_start, k_end + 1, step_k):
+            t_val = 10.0 ** k
+            u_val = 1.0 + k * ln10 - log_tlin
+            if not (log_lo - 1e-9 <= u_val <= log_hi + 1e-9):
+                continue
+            if has_breakpoint and (u_val - 1.0) < min_gap_u:
+                if exp_span <= 20.0:
+                    minors.append((float(u_val), ""))
+                continue
+            log_majors.append((float(u_val), _format_linlog_tick(t_val, t_val)))
+
+        if ((exp_span < 1.0) or len(log_majors) == 0) and exp_span <= 20.0:
+            sub_majors = []
+            d_lo = max(-308, int(math.floor(exp_lo)))
+            d_hi = min(308, int(math.floor(exp_hi)))
+            for decade in range(d_lo, d_hi + 1):
+                for mult in (1, 2, 5):
+                    if decade == 308 and mult > 1:
+                        continue
+                    t_val = mult * (10.0 ** decade)
+                    if t_val <= t_lin * (1.0 + 1e-9):
+                        continue
+                    u_val = 1.0 + math.log(mult) + decade * ln10 - log_tlin
+                    if log_lo - 1e-9 <= u_val <= log_hi + 1e-9:
+                        if has_breakpoint and (u_val - 1.0) < min_gap_u:
+                            continue
+                        sub_majors.append(
+                            (float(u_val), _format_linlog_tick(t_val, t_val)))
+            if sub_majors:
+                log_majors = sub_majors
+            elif len(log_majors) == 0:
+                t_seg = linlog_inverse([log_lo, log_hi], t_lin)
+                t_seg_lo, t_seg_hi = float(t_seg[0]), float(t_seg[1])
+                if (math.isfinite(t_seg_lo) and math.isfinite(t_seg_hi)
+                        and t_seg_hi > t_seg_lo):
+                    seg_step = _nice_step(t_seg_hi - t_seg_lo, target_steps=3.0)
+                    s_lo = int(math.ceil(t_seg_lo / seg_step - 1e-9))
+                    s_hi = int(math.floor(t_seg_hi / seg_step + 1e-9))
+                    for s in range(s_lo, s_hi + 1):
+                        t_val = s * seg_step
+                        if t_val > t_lin * (1.0 + 1e-9):
+                            u_val = 1.0 + math.log(t_val) - log_tlin
+                            if log_lo - 1e-9 <= u_val <= log_hi + 1e-9:
+                                log_majors.append(
+                                    (float(u_val),
+                                     _format_linlog_tick(t_val, seg_step)))
+        majors.extend(log_majors)
+
+        if exp_span <= 20.0:
+            major_positions = [pos for pos, _lbl in majors]
+            d_lo = max(-308, int(math.floor(exp_lo)))
+            d_hi = min(308, int(math.floor(exp_hi)))
+            for decade in range(d_lo, d_hi + 1):
+                for mult in (2, 3, 4, 5, 6, 7, 8, 9):
+                    if decade == 308 and mult > 1:
+                        continue
+                    t_val = mult * (10.0 ** decade)
+                    if t_val <= t_lin * (1.0 + 1e-9):
+                        continue
+                    u_val = 1.0 + math.log(mult) + decade * ln10 - log_tlin
+                    if (log_lo < u_val < log_hi
+                            and all(abs(u_val - pos) > 1e-9
+                                    for pos in major_positions)):
+                        minors.append((float(u_val), ""))
+
+    majors.sort(key=lambda item: item[0])
+    dedup_majors = []
+    for pos, lbl in majors:
+        if not dedup_majors or abs(pos - dedup_majors[-1][0]) > 1e-9:
+            dedup_majors.append((pos, lbl))
+    major_positions = [pos for pos, _lbl in dedup_majors]
+    minors.sort(key=lambda item: item[0])
+    dedup_minors = []
+    for pos, lbl in minors:
+        if (all(abs(pos - mpos) > 1e-9 for mpos in major_positions)
+                and (not dedup_minors or abs(pos - dedup_minors[-1][0]) > 1e-9)):
+            dedup_minors.append((pos, lbl))
+    return [dedup_majors, dedup_minors]
+
+
+def apply_time_axis(plot_item, lo, hi, time_scale, spec, side="bottom",
+                    linlog_threshold_ps=1.0):
+    """时间轴：线性用自动刻度；log 用 10 的整数次幂；linlog 用分段线性-对数刻度。"""
     axis = plot_item.getAxis(side)
     if axis is None:
         return
-    if time_scale == "log":
+    scale = normalize_time_scale(time_scale)
+    if scale == "log":
         ticks = log_tick_pairs(lo, hi)
+        axis.setTicks(ticks)
+    elif scale == "linlog":
+        ticks = linlog_tick_pairs(lo, hi, threshold_ps=linlog_threshold_ps)
         axis.setTicks(ticks)
     else:
         axis.setTicks(None)
@@ -1011,14 +1399,19 @@ def apply_wl_axis_mode(plot_item, wl_mode, spec, side="bottom"):
     axis.setTextPen(pg.mkPen(spec["text"]))
 
 
-def plot_to_data_y(values, time_scale):
-    """绘图 Y 坐标 → 数据时间（log 轴反变换）。"""
+def plot_to_data_y(values, time_scale, linlog_threshold_ps=1.0):
+    """绘图 Y/X 时间坐标 → 数据时间（ps）。"""
     arr = np.asarray(values, dtype=float)
-    if is_log_scale(time_scale):
-        return np.power(10.0, arr)
+    scale = normalize_time_scale(time_scale)
+    if scale == "linlog":
+        return linlog_inverse(arr, linlog_threshold_ps)
+    if scale == "log":
+        with np.errstate(over="ignore", invalid="ignore"):
+            return np.power(10.0, arr)
     return arr
 
 
-def data_to_plot_y(values, time_scale):
-    """数据时间 → 绘图 Y 坐标（log 轴变换）。"""
-    return transform_time_axes(values, time_scale)
+def data_to_plot_y(values, time_scale, linlog_threshold_ps=1.0):
+    """数据时间（ps）→ 绘图 Y/X 时间坐标。"""
+    return transform_time_axes(values, time_scale,
+                               linlog_threshold_ps=linlog_threshold_ps)

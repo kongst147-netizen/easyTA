@@ -13,9 +13,11 @@ import pyqtgraph as pg
 from PySide6 import QtCore, QtGui, QtWidgets
 
 from ..i18n import t
-from ..plotting import (apply_time_axis, plot_to_data_y, set_axis_label,
-                        signal_label, transform_time_axes)
+from ..plotting import (apply_time_axis, linlog_forward, normalize_time_scale,
+                        plot_to_data_y, sanitize_linlog_threshold,
+                        set_axis_label, signal_label, transform_time_axes)
 from ..strings import ui_text
+from .linlog_marker import LinLogAxisMarker
 from .profile import ProfilePanel, PickPlotWidget  # noqa: F401 - 导出给烟测/复用
 
 
@@ -30,10 +32,13 @@ class KineticsPanel(ProfilePanel):
     FLOATING_LEGEND = True
     HAS_SCALE = True
     HAS_STYLE = True
-    SCALE_OPTIONS = (("Lin", "linear"), ("Log", "log"))
+    SCALE_OPTIONS = (("Lin", "linear"), ("Log", "log"), ("Lin-Log", "linlog"))
     STYLE_OPTIONS = (("Line", "line"), ("L+Pt", "line_marker"),
                      ("Points", "marker"))
     fit_requested = QtCore.Signal()
+    linlog_threshold_changed = QtCore.Signal(float)
+    linlog_threshold_finished = QtCore.Signal(float)
+    linlog_edit_requested = QtCore.Signal()
 
     def __init__(self, parent=None, lang="EN"):
         super().__init__(parent, lang)
@@ -41,6 +46,13 @@ class KineticsPanel(ProfilePanel):
         self._fit_items = []
         self._source_name = ""
         self._source_wavelength = ""
+        self.linlog_marker = LinLogAxisMarker(self.plot, orientation="bottom")
+        self.linlog_marker.threshold_changed.connect(
+            self.linlog_threshold_changed.emit)
+        self.linlog_marker.threshold_finished.connect(
+            self.linlog_threshold_finished.emit)
+        self.linlog_marker.edit_requested.connect(
+            self.linlog_edit_requested.emit)
         self.source_label = QtWidgets.QLabel(self)
         self.source_label.setObjectName("tr_current_source")
         self.source_label.setTextFormat(QtCore.Qt.PlainText)
@@ -72,11 +84,12 @@ class KineticsPanel(ProfilePanel):
 
     def _build_controls(self, layout):
         label_font = self.font()
-        # Lin / Log（objectName 供冒烟断言）
+        # Lin / Log / Lin-Log（objectName 供冒烟断言）
         self.scale_combo = QtWidgets.QComboBox(self.badge)
         self.scale_combo.setObjectName("tr_scale_combo")
-        self.scale_combo.addItems([label for label, _value in self.SCALE_OPTIONS])
-        self.scale_combo.setMinimumWidth(60)
+        for label, value in self.SCALE_OPTIONS:
+            self.scale_combo.addItem(label, value)
+        self.scale_combo.setMinimumWidth(72)
         self.scale_combo.setFixedHeight(28)
         self.scale_combo.currentIndexChanged.connect(self._emit_scale)
         layout.addWidget(self.scale_combo)
@@ -128,7 +141,9 @@ class KineticsPanel(ProfilePanel):
 
     # ---- 工具条 → 信号 ----
     def _emit_scale(self, index):
-        self.scale_changed.emit(self.SCALE_OPTIONS[int(index)][1])
+        data = self.scale_combo.itemData(int(index))
+        self.scale_changed.emit(
+            data if data is not None else self.SCALE_OPTIONS[int(index)][1])
 
     def _emit_style(self, index):
         self.style_changed.emit(self.STYLE_OPTIONS[int(index)][1])
@@ -171,21 +186,33 @@ class KineticsPanel(ProfilePanel):
         self.sel_entry.setFixedWidth(max(62, min(int(width), 150)))
 
     # ---- ProfilePanel 抽象实现 ----
+    @staticmethod
+    def _linlog_threshold(state):
+        view = getattr(state, "view", None)
+        return sanitize_linlog_threshold(
+            getattr(view, "linlog_threshold_ps", 1.0), 1.0)
+
     def _map_x(self, values, state):
-        return transform_time_axes(values, state.view.tr_scale)
+        return transform_time_axes(
+            values, state.view.tr_scale,
+            linlog_threshold_ps=self._linlog_threshold(state))
 
     def _map_x_inverse(self, values, state):
         # v3.3.5：绘图坐标 → 数据时间（log 轴是 10**value，不是再取 log10）。
         # 旧实现误用 data_to_plot_y（data→plot），对数轴拖动时选点被二次取对数，
         # marker 不跟鼠标。
-        return np.asarray(plot_to_data_y(values, state.view.tr_scale), dtype=float)
+        return np.asarray(
+            plot_to_data_y(values, state.view.tr_scale,
+                           linlog_threshold_ps=self._linlog_threshold(state)),
+            dtype=float)
 
     def _current_mask(self, x_plot, values):
         return np.isfinite(x_plot) & np.isfinite(values)
 
     def _map_range(self, xlim, state):
         lo, hi = sorted(float(v) for v in xlim)
-        if state.view.tr_scale == "log":
+        scale = normalize_time_scale(state.view.tr_scale)
+        if scale == "log":
             positive = self._x_raw[np.isfinite(self._x_raw) & (self._x_raw > 0)]
             floor = float(positive.min()) if positive.size else 1e-3
             if lo <= 0:
@@ -193,6 +220,12 @@ class KineticsPanel(ProfilePanel):
             if hi <= lo:
                 return (None, None)
             return (float(np.log10(lo)), float(np.log10(hi)))
+        if scale == "linlog":
+            mapped = linlog_forward([lo, hi], self._linlog_threshold(state))
+            u_lo, u_hi = float(mapped[0]), float(mapped[1])
+            if np.isfinite(u_lo) and np.isfinite(u_hi) and u_hi > u_lo:
+                return (u_lo, u_hi)
+            return (None, None)
         return (lo, hi)
 
     def _apply_axes(self, state):
@@ -203,8 +236,19 @@ class KineticsPanel(ProfilePanel):
             state.view.unit_scale)
         set_axis_label(plot_item, "left", ylabel, self._spec)
         x_range = plot_item.getViewBox().viewRange()[0]
+        t_lin = self._linlog_threshold(state)
         apply_time_axis(plot_item, float(x_range[0]), float(x_range[1]),
-                        state.view.tr_scale, self._spec, side="bottom")
+                        state.view.tr_scale, self._spec, side="bottom",
+                        linlog_threshold_ps=t_lin)
+        marker = getattr(self, "linlog_marker", None)
+        if marker is not None:
+            is_linlog = (
+                normalize_time_scale(state.view.tr_scale) == "linlog"
+                and self._x_raw.size > 0
+            )
+            marker.set_active(
+                is_linlog, threshold_ps=t_lin, times=self._x_raw,
+                spec=self._spec, lang=state.lang)
 
     def render_fit_overlays(self, overlays, state, colors):
         """Draw saved predictions without adding them to the data legend."""
@@ -221,12 +265,39 @@ class KineticsPanel(ProfilePanel):
             self.plot_item.addItem(item, ignoreBounds=True)
             self._fit_items.append(item)
 
+    def set_placeholder(self, text=None):
+        super().set_placeholder(text=text)
+        marker = getattr(self, "linlog_marker", None)
+        if marker is not None:
+            marker.set_active(False)
+
+    def linlog_marker_visible(self):
+        return bool(self.linlog_marker.is_marker_visible())
+
+    def linlog_marker_scene_pos(self):
+        return self.linlog_marker.marker_scene_pos()
+
+    def linlog_drag_capsule_text(self):
+        return self.linlog_marker.drag_capsule_text()
+
+    def begin_linlog_drag(self, scene_pos=None):
+        return self.linlog_marker.begin_drag(scene_pos)
+
+    def move_linlog_drag(self, scene_pos):
+        return self.linlog_marker.move_drag(scene_pos)
+
+    def end_linlog_drag(self, scene_pos=None):
+        return self.linlog_marker.end_drag(scene_pos)
+
     def retranslate(self, lang):
         super().retranslate(lang)
         with QtCore.QSignalBlocker(self.scale_combo):
-            for idx, key in enumerate(("scale_lin", "scale_log")):
+            for idx, key in enumerate(("scale_lin", "scale_log", "scale_linlog")):
                 self.scale_combo.setItemText(idx, ui_text(lang, key))
         self.scale_combo.setToolTip(ui_text(lang, "profile_scale_tip"))
+        marker = getattr(self, "linlog_marker", None)
+        if marker is not None:
+            marker.set_language(lang)
         with QtCore.QSignalBlocker(self.style_combo):
             for idx, key in enumerate(("style_line", "style_l_pt", "style_points")):
                 self.style_combo.setItemText(idx, ui_text(lang, key))

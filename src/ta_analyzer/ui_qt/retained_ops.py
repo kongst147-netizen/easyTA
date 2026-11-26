@@ -8,6 +8,12 @@ import numpy as np
 from ..core import averages as averages_core
 from . import normalization as normalization_mod
 from . import pipeline as pipeline_helpers
+from .plotting import (
+    linlog_forward,
+    linlog_inverse,
+    normalize_time_scale,
+    sanitize_linlog_threshold,
+)
 from .state import CURRENT_CURVE_KEY
 from .strings import ui_text
 
@@ -684,7 +690,9 @@ def is_avg_band_active(app, which=None):
 
 def _axis_bounds_and_initial_window(app, which, source_ds):
     """Compute valid physical bounds and initial [lo, hi] window for ``which``."""
-    is_log = (which == "tr" and str(getattr(app.view, "tr_scale", "linear")) == "log")
+    tr_scale = normalize_time_scale(getattr(app.view, "tr_scale", "linear"))
+    is_log = (which == "tr" and tr_scale == "log")
+    is_linlog = (which == "tr" and tr_scale == "linlog")
     raw_axis = np.asarray(
         source_ds.wavelengths if which == "bl" else source_ds.times,
         dtype=float)
@@ -713,8 +721,19 @@ def _axis_bounds_and_initial_window(app, which, source_ds):
         center = (float(raw_axis[int(idx)])
                   if idx is not None and 0 <= int(idx) < raw_axis.size else None)
 
-    if is_log:
-        p_data_lo, p_data_hi = math.log10(data_lo), math.log10(data_hi)
+    if is_log or is_linlog:
+        t_lin = sanitize_linlog_threshold(
+            getattr(app.view, "linlog_threshold_ps", 1.0), 1.0)
+        if is_log:
+            p_data_lo, p_data_hi = math.log10(data_lo), math.log10(data_hi)
+            c_plot = (math.log10(center)
+                      if center is not None and np.isfinite(center) and center > 0
+                      else None)
+        else:
+            p_ends = linlog_forward([data_lo, data_hi], t_lin)
+            p_data_lo, p_data_hi = float(p_ends[0]), float(p_ends[1])
+            c_plot = (float(linlog_forward([center], t_lin)[0])
+                      if center is not None and np.isfinite(center) else None)
         if vis is not None and len(vis) == 2 and all(np.isfinite(vis)):
             vp_lo = max(p_data_lo, min(float(vis[0]), float(vis[1])))
             vp_hi = min(p_data_hi, max(float(vis[0]), float(vis[1])))
@@ -724,9 +743,6 @@ def _axis_bounds_and_initial_window(app, which, source_ds):
             vp_lo, vp_hi = p_data_lo, p_data_hi
         p_span = vp_hi - vp_lo
         p_half = 0.10 * p_span
-        c_plot = (math.log10(center)
-                  if center is not None and np.isfinite(center) and center > 0
-                  else None)
         if c_plot is not None and vp_lo <= c_plot <= vp_hi:
             p_lo = max(p_data_lo, c_plot - p_half)
             p_hi = min(p_data_hi, c_plot + p_half)
@@ -735,8 +751,13 @@ def _axis_bounds_and_initial_window(app, which, source_ds):
             p_hi = vp_lo + 0.60 * p_span
         if p_hi < p_lo:
             p_lo, p_hi = p_hi, p_lo
-        lo = max(data_lo, min(data_hi, 10.0 ** p_lo))
-        hi = max(data_lo, min(data_hi, 10.0 ** p_hi))
+        if is_log:
+            lo = max(data_lo, min(data_hi, 10.0 ** p_lo))
+            hi = max(data_lo, min(data_hi, 10.0 ** p_hi))
+        else:
+            inv_pair = linlog_inverse([p_lo, p_hi], t_lin)
+            lo = max(data_lo, min(data_hi, float(inv_pair[0])))
+            hi = max(data_lo, min(data_hi, float(inv_pair[1])))
         return bounds, (min(lo, hi), max(lo, hi))
 
     if vis is not None and len(vis) == 2 and all(np.isfinite(vis)):
