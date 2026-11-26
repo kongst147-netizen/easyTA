@@ -21,9 +21,9 @@
 | **5** | 修复“屏幕叠加 vs 导出图片”不一致、完善偏好记忆与双语收口 | `export_figs.py`、`io/prefs.py`、`strings.py`、`dialogs/*` | 一致性与本地化 | 阶段一 | ✅ 已完成（2026-11-26） |
 | **6A** | 稳健负延迟背景扣除（按时间窗 + 中位数 / $3\sigma$ 抗毛刺 + 残差预览） | `core/ops/background.py`、`core/kernel.py`、`core/batch.py`、`dialogs/background.py` | Pipeline 算子增强 | 阶段二 | ✅ 已完成（2026-11-26） |
 | **6B** | 热图与动力学图同步的 **分段线性–对数轴（Lin-Log）** 及轴上交互标记 | `plotting.py`、`state.py`、`panels/heat.py`、`panels/kinetics.py`、`export_figs.py` | 核心视图升级 | 阶段二 | ✅ 已完成（2026-11-26） |
-| **7** | 分析内核全面进阶（平均寿命、批量拟合表、SVD 判阶、串联 EADS、峰位移追踪） | `core/kinetics.py`、`core/global_kinetics.py`、`core/peak_tracking.py`（新）、`dialogs/*` | 分析内核进阶 | 阶段三 | ⬜ 待开始 |
+| **7** | 分析内核全面进阶（平均寿命、批量拟合表、SVD 判阶、串联 EADS、峰位移追踪） | `core/kinetics.py`、`core/global_kinetics.py`、`core/peak_tracking.py`（新）、`dialogs/*` | 分析内核进阶 | 阶段三 | 🚧 进行中（已完成 7.1 与 7.2，待做 7.3） |
 | **8** | 大矩阵加载提速与源文件哈希缓存 | `core/data.py`、`io/sources.py` | 底层性能 | 阶段一 | ✅ 已完成（2026-11-25） |
-| **9** | `.tas` 全局拟合存储瘦身（Schema v2 无损重建与共享输入去重） | `app.py` / `project_io.py`、`core/global_kinetics.py` | 存储性能 | 阶段三 | ⬜ 待开始 |
+| **9** | `.tas` 全局拟合存储瘦身（Schema v2 无损重建与共享输入去重） | `app.py` / `project_io.py`、`core/global_kinetics.py` | 存储性能 | 阶段三 | ✅ 已完成（2026-11-26） |
 | **10** | `app.py` 模块化拆分（7,260+ 行解耦为单一职责子模块） | `ui_qt/app.py` 及新增 `ui_qt/*` 控制器模块 | 工程架构 | 穿插先导 + 收口 | 🚧 进行中（已抽离 `smoke_hooks` / `undo` / `export_actions` / `project_io` / `menus_shortcuts` / `retained_ops`） |
 
 ---
@@ -516,12 +516,12 @@ flowchart TD
 
 ### 阶段三：分析内核全面进阶、`.tas` 存储瘦身与模块化收口（专题 7、9、10 收尾）
 - **交付内容**：
-  1. 单曲线拟合新增 $\langle\tau\rangle_{\text{amp}}$ / $\langle\tau\rangle_{\text{int}}$ 及传递标准误、持久化 `comparison_id`、多曲线批量拟合与一键复制汇总表（专题 7.1）；
-  2. 全局拟合新增拟合前 SVD 奇异值陡降图判阶预览、平行 DADS 到串联 EADS 精确代数变换与物种演化预览、双窗口图片导出与子进程 Origin 导出（专题 7.2）；
-  3. 新增特征峰位/半高宽动态追踪 `core/peak_tracking.py` 与非模态窗口，打通“峰位移曲线 → 多指数动力学拟合”闭环（专题 7.3）；
-  4. `global_kinetics_fits` Schema v2 存储瘦身与打开无损重建（专题 9）；
-  5. 抽离 `fit_controller.py` 与 `origin_controller.py`，完成 `app.py` 瘦身至 ~1,500 行目标（专题 10 收口）。
+  1. ✅ **[已完成，2026-11-26]** 单曲线拟合新增 $\langle\tau\rangle_{\text{amp}}$ / $\langle\tau\rangle_{\text{int}}$ 及传递标准误、持久化 `comparison_id`、多曲线批量拟合（支持按各曲线自身区间或共享当前绝对区间）与一键复制/导出汇总对比表（专题 7.1）；
+  2. ✅ **[已完成，2026-11-26]** 全局拟合新增拟合前 SVD 奇异值陡降图判阶预览（含数值秩与缺失点线性插值）、平行 DADS 到串联 EADS 精确代数变换与物种演化预览、双窗口图片导出与子进程 Origin 导出（专题 7.2）；
+  3. ⬜ 新增特征峰位/半高宽动态追踪 `core/peak_tracking.py` 与非模态窗口，打通“峰位移曲线 → 多指数动力学拟合”闭环（专题 7.3）；
+  4. ✅ **[已完成，2026-11-26]** `global_kinetics_fits` Schema v2 存储瘦身（节点切片引用 + 去重共享输入池兜底 + 紧凑单行向量序列化）与打开无损重建（专题 9）；
+  5. ⬜ 抽离 `fit_controller.py` 与 `origin_controller.py`，完成 `app.py` 瘦身至 ~1,500 行目标（专题 10 收口）。
 - **验证标准**：
-  - 数值单测：用已知速率 $k_1, k_2, k_3$ 与物种真光谱 $\epsilon_1(\lambda), \epsilon_2(\lambda), \epsilon_3(\lambda)$ 构造合成串联动力学矩阵（含高斯 IRF 卷积），验证全局拟合恢复出的 `EADS` 与真物种差谱相对误差 $< 1\%$；验证合成动态红移谱带的抛物线亚像素峰位恢复精度与多指数寿命恢复；
-  - 存储回归：在 $500 \times 300$ 合成矩阵上执行 `Compare 1–3` 全局拟合，验证 Schema v2 `.tas` 文件体积相比 v1 缩减 `> 90%`，且同时兼容打开旧版 v1 `.tas` 与新版 v2 `.tas`；
+  - 数值单测：✅ 已补齐 `tests/test_stage3_topic7_9.py`，验证多指数平均寿命与传递标准误、$S_1 \to S_2 \to S_3 \to \text{GS}$ 合成串联矩阵（含高斯 IRF 与非零常数背景）`EADS` 恢复误差 `< 1%`、SVD 判阶预览及离屏 Qt 批量汇总/模式切换；专题 7.3 峰位移与 FWHM 追踪待实现后补充验收；
+  - 存储回归：✅ 在 $500 \times 300$ 合成矩阵上执行 `Compare 1–3` 全局拟合，实测 Schema v2 `.tas` 文件体积由 `53,271,931 B` 缩减至 `2,042,738 B`（`96.17%` 缩减率），且兼容打开旧版 v1、新版 v2 及缺失/修改源 CSV 场景；
   - 打包与本机边界核对：在阶段三收口后执行一次 Windows onedir 打包校验（离屏启动、SciPy/Matplotlib 动态库加载与 `TA_QT_ORIGIN_SMOKE=selftest` 子进程链路验证；本机真实 Origin COM 写入单独标注实测状态）。
