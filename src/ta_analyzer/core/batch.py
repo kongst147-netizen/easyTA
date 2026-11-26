@@ -177,7 +177,7 @@ def recorded_first_n(steps):
 
 
 def recorded_background_mode(steps):
-    """Describe the recorded background step: ("first_n", n) / ("dataset", None)."""
+    """Describe the recorded background step: ('first_n', n) / ('time_window', None) / ('dataset', None)."""
     for step in steps or []:
         if not isinstance(step, dict) or step.get("op") != BACKGROUND_OP:
             continue
@@ -185,6 +185,8 @@ def recorded_background_mode(steps):
         mode = str(params.get("mode") or "first_n").strip().lower()
         if mode == "dataset":
             return "dataset", None
+        if mode == "time_window":
+            return "time_window", None
         try:
             return "first_n", int(params.get("n_first"))
         except (TypeError, ValueError):
@@ -301,6 +303,13 @@ def apply_chirp_step(rows, step):
     return result
 
 
+def _recorded_background_step(steps):
+    for step in steps or []:
+        if isinstance(step, dict) and step.get("op") == BACKGROUND_OP:
+            return step
+    return None
+
+
 def background_summary(row, pipeline):
     """Human-readable background binding of one row."""
     try:
@@ -316,12 +325,23 @@ def background_summary(row, pipeline):
     if mode == "file":
         name = os.path.basename(row.get("bg") or "")
         return "File: %s" % (name or "(missing)")
+    recorded_step = _recorded_background_step(pipeline)
     recorded_mode, recorded_n = recorded_background_mode(pipeline)
     if recorded_mode == "dataset":
         return "Recorded (background file - bind a file per row)"
+    if recorded_mode == "time_window":
+        summary = pipeline_step_summary(recorded_step)
+        return "Recorded (%s)" % (summary or "time window")
     if recorded_mode == "first_n":
-        return "Recorded (first %s)" % (
-            "N" if recorded_n is None else "N=%d" % recorded_n)
+        params = (recorded_step.get("params") if isinstance(recorded_step, dict)
+                  and isinstance(recorded_step.get("params"), dict) else {})
+        estimator = str(params.get("estimator") or "mean").strip().lower()
+        n_label = "N" if recorded_n is None else "N=%d" % recorded_n
+        if estimator != "mean":
+            est_short = ("3\u03c3 clipped" if estimator == "trimmed_3sigma"
+                         else estimator)
+            return "Recorded (first %s, %s)" % (n_label, est_short)
+        return "Recorded (first %s)" % n_label
     return "Recorded (no background step)"
 
 
@@ -479,6 +499,8 @@ def effective_steps(steps, bind_background=False, chirp_curve=None,
         if not step["inputs"]:
             raise ValueError("The recorded Background step has no input dataset.")
         step["inputs"] = [step["inputs"][0], BACKGROUND_NODE_ID]
+        for stale_key in ("n_first", "t_min", "t_max", "estimator"):
+            step["params"].pop(stale_key, None)
         step["params"]["mode"] = "dataset"
     elif first_n is not None:
         try:
@@ -497,6 +519,8 @@ def effective_steps(steps, bind_background=False, chirp_curve=None,
                 "The pipeline records %d Background steps; first-n binding "
                 "needs exactly one." % len(background_indexes))
         step = copied[background_indexes[0]]
+        for stale_key in ("t_min", "t_max", "estimator"):
+            step["params"].pop(stale_key, None)
         step["params"]["mode"] = "first_n"
         step["params"]["n_first"] = value
 

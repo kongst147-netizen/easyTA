@@ -17,7 +17,7 @@ OP_HANDLERS = {
     "chirp_correct": chirp.apply,
 }
 
-BACKGROUND_MODES = ("first_n", "dataset")
+BACKGROUND_MODES = kernel.BACKGROUND_MODES
 
 
 def run_pipeline_op(op, inputs, params):

@@ -597,6 +597,16 @@ class ChirpDialog(DialogBase):
 
     def _on_background_applied(self):
         """背景扣除改变了当前数据集：旧拟合作废，按新数据重画。"""
+        if getattr(self, "_closed", False):
+            return
+        try:
+            import shiboken6
+            if not shiboken6.isValid(self):
+                return
+        except Exception:
+            pass
+        if not self.isVisible():
+            return
         self.fit_state.clear()
         self._set_wl_bounds(None)
         dataset = self._dataset()
@@ -651,6 +661,14 @@ class ChirpDialog(DialogBase):
 
     def _cleanup(self):
         """关闭/销毁时清掉 app 上的窗口引用与背景挂起标志（v1 同）。"""
+        self._closed = True
+        bg_win = getattr(self.app, "_chirp_background_window", None)
+        if bg_win is not None:
+            try:
+                if getattr(bg_win, "on_applied", None) == self._on_background_applied:
+                    bg_win.on_applied = None
+            except RuntimeError:
+                pass
         if getattr(self.app, "_chirp_window", None) is self:
             self.app._chirp_window = None
         self.app._chirp_bg_pending = False

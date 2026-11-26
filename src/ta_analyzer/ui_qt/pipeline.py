@@ -360,6 +360,9 @@ def step_details(step):
         if op == "background_subtract":
             mode = str(params.get("mode") or "first_n").strip().lower()
             lines.append("Background mode: %s" % mode)
+            if params.get("estimator") is not None:
+                lines.append("Estimator: %s"
+                             % str(params.get("estimator")).strip().lower())
     lines.append("Recorded parameters (JSON):")
     lines.append(json.dumps(params, indent=2, ensure_ascii=False,
                             sort_keys=True, default=str))

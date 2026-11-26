@@ -42,6 +42,8 @@ PIPELINE_OP_SUFFIX = {
     "chirp_correct": "_chirpcorr",
     "smooth": "_smooth",
 }
+BACKGROUND_MODES = ("first_n", "time_window", "dataset")
+BACKGROUND_ESTIMATORS = ("mean", "median", "trimmed_3sigma")
 # Operations that combine several source files into one dataset.
 COMBINE_OPS = ("average", "sum", "subtract")
 COMBINE_MODES = {"average": "average", "sum": "sum", "subtract": "difference"}
@@ -340,9 +342,37 @@ def pipeline_step_summary(step):
             format_param_number(params.get("scale_a", 1.0)),
             format_param_number(params.get("scale_b", 1.0)))
     if op == "background_subtract":
-        if str(params.get("mode") or "first_n").strip().lower() == "dataset":
+        mode = str(params.get("mode") or "first_n").strip().lower()
+        if mode == "dataset":
             return "subtract a background file (interpolated to the data time axis)"
-        return "subtract mean of first %s spectra" % format_param_number(params.get("n_first"))
+        estimator = str(params.get("estimator") or "mean").strip().lower()
+        if mode == "time_window":
+            est_short = {
+                "mean": "mean",
+                "median": "median",
+                "trimmed_3sigma": "3\u03c3 clipped",
+            }.get(estimator, estimator)
+            t_min = params.get("t_min")
+            t_max = params.get("t_max")
+            if t_min is not None and t_min != "":
+                return "bg: %s \u2264 t \u2264 %s ps (%s)" % (
+                    format_param_number(t_min),
+                    format_param_number(t_max),
+                    est_short,
+                )
+            return "bg: t \u2264 %s ps (%s)" % (
+                format_param_number(t_max),
+                est_short,
+            )
+        if estimator == "mean":
+            return "subtract mean of first %s spectra" % format_param_number(
+                params.get("n_first"))
+        est_phrase = {
+            "median": "median",
+            "trimmed_3sigma": "3\u03c3-clipped mean",
+        }.get(estimator, estimator)
+        return "subtract %s of first %s spectra" % (
+            est_phrase, format_param_number(params.get("n_first")))
     if op == "smooth":
         return describe_smooth_step(params)
     if op == "t0_shift":
@@ -601,6 +631,210 @@ def background_subtract_matrix(data, n_first):
         warnings.simplefilter("ignore", category=RuntimeWarning)
         background = np.nanmean(data[:, :n], axis=1)
     return data - background[:, None]
+
+
+def _parse_finite_float(value, label):
+    if value is None or isinstance(value, (bool, np.bool_)):
+        raise ValueError("%s must be a finite number." % label)
+    try:
+        num = float(value)
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError("%s must be a finite number." % label)
+    if not np.isfinite(num):
+        raise ValueError("%s must be a finite number." % label)
+    return num
+
+
+def select_background_columns(times, mode="first_n", n_first=None, t_min=None, t_max=None):
+    """Select column indices used to estimate the background spectrum."""
+    times = np.asarray(times, dtype=float).ravel()
+    if times.size == 0:
+        raise ValueError("Dataset has no time points.")
+    norm_mode = "first_n" if mode is None else str(mode).strip().lower()
+    if norm_mode == "first_n":
+        if n_first is None or isinstance(n_first, (bool, np.bool_)):
+            raise ValueError("Background points must be between 1 and %d." % times.size)
+        try:
+            n_float = float(n_first)
+        except (TypeError, ValueError, OverflowError):
+            raise ValueError("Background points must be between 1 and %d." % times.size)
+        if not np.isfinite(n_float) or not n_float.is_integer():
+            raise ValueError("Background points must be an integer between 1 and %d." % times.size)
+        n = int(n_float)
+        if n <= 0 or n > times.size:
+            raise ValueError("Background points must be between 1 and %d." % times.size)
+        return np.arange(n, dtype=int)
+    if norm_mode == "time_window":
+        tmax = _parse_finite_float(t_max, "Time window upper bound t_max")
+        finite_t = np.isfinite(times)
+        if t_min is not None and t_min != "":
+            tmin = _parse_finite_float(t_min, "Time window lower bound t_min")
+            if tmin > tmax:
+                raise ValueError("Time window lower bound t_min must be <= t_max.")
+            mask = finite_t & (times >= tmin) & (times <= tmax)
+            window_desc = "[%s, %s] ps" % (format_param_number(tmin), format_param_number(tmax))
+        else:
+            mask = finite_t & (times <= tmax)
+            window_desc = "t <= %s ps" % format_param_number(tmax)
+        cols = np.flatnonzero(mask).astype(int)
+        if cols.size == 0:
+            raise ValueError(
+                "No frames found in background time window %s." % window_desc)
+        return cols
+    raise ValueError("Unsupported background column selection mode: %s" % mode)
+
+
+def _slice_background_columns(data, cols):
+    """Return a view slice for contiguous ascending columns (preserving legacy layout)."""
+    if cols.size > 0:
+        start = int(cols[0])
+        stop = start + int(cols.size)
+        if stop <= data.shape[1] and np.array_equal(cols, np.arange(start, stop, dtype=int)):
+            return data[:, start:stop]
+    return data[:, cols]
+
+
+def estimate_background_spectrum(data, col_indices, estimator="mean"):
+    """Estimate a 1-D background spectrum and optional 3-sigma outlier mask."""
+    data = np.asarray(data, dtype=float)
+    if data.ndim != 2 or data.shape[0] == 0 or data.shape[1] == 0:
+        raise ValueError("Background estimation needs a non-empty 2D data matrix.")
+    cols = np.asarray(col_indices, dtype=int).ravel()
+    if cols.size == 0:
+        raise ValueError("At least one background frame must be selected.")
+    if np.any(cols < 0) or np.any(cols >= data.shape[1]):
+        raise ValueError("Background column index out of bounds.")
+    norm_est = "mean" if estimator is None else str(estimator).strip().lower()
+    if norm_est not in BACKGROUND_ESTIMATORS:
+        raise ValueError("Unknown background estimator: %s" % estimator)
+
+    sub = _slice_background_columns(data, cols)
+    n_wl, k = sub.shape
+    outlier_mask = np.zeros((n_wl, k), dtype=bool)
+    fallback_to_median = False
+    effective_estimator = norm_est
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", category=RuntimeWarning)
+        if norm_est == "mean":
+            background = np.nanmean(sub, axis=1)
+        elif norm_est == "median":
+            finite_sub = np.where(np.isfinite(sub), sub, np.nan)
+            background = np.nanmedian(finite_sub, axis=1)
+        else:
+            finite = np.isfinite(sub)
+            finite_sub = np.where(finite, sub, np.nan)
+            if k < 5:
+                fallback_to_median = True
+                effective_estimator = "median"
+                background = np.nanmedian(finite_sub, axis=1)
+            else:
+                finite_count = np.sum(finite, axis=1)
+                m = np.nanmedian(finite_sub, axis=1)
+                abs_dev = np.abs(finite_sub - m[:, None])
+                sigma = 1.4826 * np.nanmedian(abs_dev, axis=1)
+
+                enough = finite_count >= 5
+                pos_sigma = enough & np.isfinite(sigma) & (sigma > 0.0)
+                zero_sigma = enough & (~pos_sigma) & np.isfinite(m)
+                thresh = np.zeros(n_wl, dtype=float)
+                thresh[pos_sigma] = 3.0 * sigma[pos_sigma]
+                if np.any(zero_sigma):
+                    thresh[zero_sigma] = 1e-12 * np.maximum(1.0, np.abs(m[zero_sigma]))
+
+                candidate_outliers = finite & enough[:, None] & (abs_dev > thresh[:, None])
+                inliers = finite & (~candidate_outliers)
+                all_dropped = enough & (~np.any(inliers, axis=1))
+                if np.any(all_dropped):
+                    candidate_outliers[all_dropped, :] = False
+                    inliers[all_dropped, :] = finite[all_dropped, :]
+
+                outlier_mask = candidate_outliers
+                inlier_mean = np.nanmean(np.where(inliers, finite_sub, np.nan), axis=1)
+                background = np.where(enough, inlier_mean, m)
+
+    return {
+        "background": np.asarray(background, dtype=float),
+        "outlier_mask": np.asarray(outlier_mask, dtype=bool),
+        "outlier_count": int(np.count_nonzero(outlier_mask)),
+        "effective_estimator": effective_estimator,
+        "fallback_to_median": bool(fallback_to_median),
+    }
+
+
+def compute_background_preview(times, wavelengths, data, mode="first_n",
+                               n_first=None, t_min=None, t_max=None,
+                               estimator="mean"):
+    """Compute selected spectra, extracted background, residuals, and summary stats."""
+    times_arr = np.asarray(times, dtype=float).ravel()
+    wl_arr = np.asarray(wavelengths, dtype=float).ravel()
+    data_arr = np.asarray(data, dtype=float)
+    if data_arr.ndim != 2 or data_arr.shape[1] != times_arr.size:
+        raise ValueError("Data shape %s does not match time axis length %d."
+                         % (data_arr.shape, times_arr.size))
+    if wl_arr.size and data_arr.shape[0] != wl_arr.size:
+        raise ValueError("Data shape %s does not match wavelength axis length %d."
+                         % (data_arr.shape, wl_arr.size))
+    norm_mode = "first_n" if mode is None else str(mode).strip().lower()
+    norm_est = "mean" if estimator is None else str(estimator).strip().lower()
+    col_indices = select_background_columns(
+        times_arr, mode=norm_mode, n_first=n_first, t_min=t_min, t_max=t_max)
+    est = estimate_background_spectrum(data_arr, col_indices, estimator=norm_est)
+
+    selected_spectra = _slice_background_columns(data_arr, col_indices)
+    selected_times = times_arr[col_indices]
+    background = est["background"]
+    residuals = selected_spectra - background[:, None]
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", category=RuntimeWarning)
+        finite_raw = selected_spectra[np.isfinite(selected_spectra)]
+        finite_res = residuals[np.isfinite(residuals)]
+        raw_mean = float(np.mean(finite_raw)) if finite_raw.size else float("nan")
+        residual_mean = float(np.mean(finite_res)) if finite_res.size else float("nan")
+        residual_rms = float(np.sqrt(np.mean(finite_res ** 2))) if finite_res.size else float("nan")
+
+    finite_t = selected_times[np.isfinite(selected_times)]
+    t_span = ((float(np.min(finite_t)), float(np.max(finite_t)))
+              if finite_t.size else (float("nan"), float("nan")))
+
+    return {
+        "mode": norm_mode,
+        "estimator": norm_est,
+        "effective_estimator": est["effective_estimator"],
+        "fallback_to_median": est["fallback_to_median"],
+        "col_indices": col_indices,
+        "selected_times": selected_times,
+        "selected_spectra": selected_spectra,
+        "wavelengths": wl_arr,
+        "background": background,
+        "residuals": residuals,
+        "outlier_mask": est["outlier_mask"],
+        "outlier_count": est["outlier_count"],
+        "raw_mean": raw_mean,
+        "residual_mean": residual_mean,
+        "residual_rms": residual_rms,
+        "t_span": t_span,
+        "n_frames": int(col_indices.size),
+    }
+
+
+def background_subtract_robust(times, data, mode="first_n", n_first=None,
+                               t_min=None, t_max=None, estimator="mean"):
+    """Subtract a background spectrum using first_n/time_window and mean/median/trimmed_3sigma."""
+    norm_mode = "first_n" if mode is None else str(mode).strip().lower()
+    norm_est = "mean" if estimator is None else str(estimator).strip().lower()
+    if norm_mode == "first_n" and norm_est == "mean":
+        return background_subtract_matrix(data, n_first)
+    times_arr = np.asarray(times, dtype=float).ravel()
+    data_arr = np.asarray(data, dtype=float)
+    if data_arr.ndim != 2 or data_arr.shape[1] != times_arr.size:
+        raise ValueError("Data shape %s does not match time axis length %d."
+                         % (data_arr.shape, times_arr.size))
+    col_indices = select_background_columns(
+        times_arr, mode=norm_mode, n_first=n_first, t_min=t_min, t_max=t_max)
+    est = estimate_background_spectrum(data_arr, col_indices, estimator=norm_est)
+    return data_arr - est["background"][:, None]
 
 
 def moving_average_nan(series, window):

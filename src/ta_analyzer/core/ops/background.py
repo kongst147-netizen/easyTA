@@ -14,11 +14,29 @@ from .. import kernel
 
 
 def apply(op, source, params):
+    params = params if isinstance(params, dict) else {}
+    mode = params.get("mode")
+    mode = "first_n" if mode is None else str(mode).strip().lower()
+    estimator = params.get("estimator")
+    estimator = "mean" if estimator is None else str(estimator).strip().lower()
+    if mode == "first_n" and estimator == "mean":
+        cleaned = kernel.background_subtract_matrix(
+            source.data, params.get("n_first", 0))
+    else:
+        cleaned = kernel.background_subtract_robust(
+            source.times,
+            source.data,
+            mode=mode,
+            n_first=params.get("n_first"),
+            t_min=params.get("t_min"),
+            t_max=params.get("t_max"),
+            estimator=estimator,
+        )
     return {
         "op": op,
         "times": np.asarray(source.times, dtype=float).copy(),
         "wavelengths": np.asarray(source.wavelengths, dtype=float).copy(),
-        "data": kernel.background_subtract_matrix(source.data, params.get("n_first", 0)),
+        "data": cleaned,
         "name": kernel.append_name_suffix(source.name, kernel.PIPELINE_OP_SUFFIX[op]),
         "suffix": kernel.PIPELINE_OP_SUFFIX[op],
     }
