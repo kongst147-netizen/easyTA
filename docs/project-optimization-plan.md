@@ -21,10 +21,10 @@
 | **5** | 修复“屏幕叠加 vs 导出图片”不一致、完善偏好记忆与双语收口 | `export_figs.py`、`io/prefs.py`、`strings.py`、`dialogs/*` | 一致性与本地化 | 阶段一 | ✅ 已完成（2026-11-26） |
 | **6A** | 稳健负延迟背景扣除（按时间窗 + 中位数 / $3\sigma$ 抗毛刺 + 残差预览） | `core/ops/background.py`、`core/kernel.py`、`core/batch.py`、`dialogs/background.py` | Pipeline 算子增强 | 阶段二 | ✅ 已完成（2026-11-26） |
 | **6B** | 热图与动力学图同步的 **分段线性–对数轴（Lin-Log）** 及轴上交互标记 | `plotting.py`、`state.py`、`panels/heat.py`、`panels/kinetics.py`、`export_figs.py` | 核心视图升级 | 阶段二 | ✅ 已完成（2026-11-26） |
-| **7** | 分析内核全面进阶（平均寿命、批量拟合表、SVD 判阶、串联 EADS、峰位移追踪） | `core/kinetics.py`、`core/global_kinetics.py`、`core/peak_tracking.py`（新）、`dialogs/*` | 分析内核进阶 | 阶段三 | 🚧 进行中（已完成 7.1 与 7.2，待做 7.3） |
+| **7** | 分析内核全面进阶（平均寿命、批量拟合表、SVD 判阶、串联 EADS、峰位移追踪） | `core/kinetics.py`、`core/global_kinetics.py`、`core/peak_tracking.py`（新）、`dialogs/*` | 分析内核进阶 | 阶段三 | ✅ 已完成（2026-11-26） |
 | **8** | 大矩阵加载提速与源文件哈希缓存 | `core/data.py`、`io/sources.py` | 底层性能 | 阶段一 | ✅ 已完成（2026-11-25） |
 | **9** | `.tas` 全局拟合存储瘦身（Schema v2 无损重建与共享输入去重） | `app.py` / `project_io.py`、`core/global_kinetics.py` | 存储性能 | 阶段三 | ✅ 已完成（2026-11-26） |
-| **10** | `app.py` 模块化拆分（7,260+ 行解耦为单一职责子模块） | `ui_qt/app.py` 及新增 `ui_qt/*` 控制器模块 | 工程架构 | 穿插先导 + 收口 | 🚧 进行中（已抽离 `smoke_hooks` / `undo` / `export_actions` / `project_io` / `menus_shortcuts` / `retained_ops`） |
+| **10** | `app.py` 模块化拆分（7,263 行解耦为单一职责子模块，收口至 1,722 行） | `ui_qt/app.py` 及 11 个 `ui_qt/*` 控制器模块 | 工程架构 | 穿插先导 + 收口 | ✅ 已完成（2026-11-26） |
 
 ---
 
@@ -514,14 +514,14 @@ flowchart TD
   - 数值与兼容性：已补齐 `tests/test_background_robust.py`（13 项，验证旧配方 `examples/background-subtraction.tas` 重放逐字节一致、注入单帧毛刺与非有限值样本下 `median` 与 `trimmed_3sigma` 精度、跨网格批处理及 `ChirpDialog` 关闭后背景回调安全）与 `tests/test_stage2_topic6b_linlog.py`（覆盖 `Lin-Log` 正逆变换 C1 连续性、极端量级数值安全、刻度防拥挤与零点/微尺度格式化、`.tas` 持久化与默认阈值保留）。
   - 离屏 Qt 回归：已补齐 `tests/test_stage2_topic3_retained.py`（9 项，覆盖 `bl`/`tr` 阴影带拖拽防抖即时保留、0 点区间防护、1040 px 窗口不裁切、数据集切换与 `undo`/`redo` 状态同步）与 `tests/test_stage2_topic6b_linlog.py`（覆盖双图 `Lin-Log` 同步、抗抖动断点拖拽与越界捕获释放、`LinLogRangeDialog` 缩放保持、逐波长热图范围/点选与 Matplotlib `FuncScale` 当前视图导出）；冻结 `i18n.py` 保持 0 diff。
 
-### 阶段三：分析内核全面进阶、`.tas` 存储瘦身与模块化收口（专题 7、9、10 收尾）
+### 阶段三：分析内核全面进阶、`.tas` 存储瘦身与模块化收口（专题 7、9、10 收尾） — ✅ 已完成（2026-11-26）
 - **交付内容**：
   1. ✅ **[已完成，2026-11-26]** 单曲线拟合新增 $\langle\tau\rangle_{\text{amp}}$ / $\langle\tau\rangle_{\text{int}}$ 及传递标准误、持久化 `comparison_id`、多曲线批量拟合（支持按各曲线自身区间或共享当前绝对区间）与一键复制/导出汇总对比表（专题 7.1）；
   2. ✅ **[已完成，2026-11-26]** 全局拟合新增拟合前 SVD 奇异值陡降图判阶预览（含数值秩与缺失点线性插值）、平行 DADS 到串联 EADS 精确代数变换与物种演化预览、双窗口图片导出与子进程 Origin 导出（专题 7.2）；
-  3. ⬜ 新增特征峰位/半高宽动态追踪 `core/peak_tracking.py` 与非模态窗口，打通“峰位移曲线 → 多指数动力学拟合”闭环（专题 7.3）；
+  3. ✅ **[已完成，2026-11-26]** 新增特征峰位/半高宽动态追踪 `core/peak_tracking.py`（支持非均匀网格三点抛物线插值、区间积分质心、离散极值、精修半高宽 `nm`/`meV`、负延迟 MAD $N\sigma$ 基线屏蔽与 JSON 序列化）及非模态窗口 `dialogs/peak_tracking.py`（热图波长框双向联动、峰位轨迹叠加、`Lin`/`Log`/`Lin-Log` 联立曲线、CSV/高清组合图/零 COM Origin 导出），并打通“峰位移曲线 → 单曲线多指数动力学拟合（默认启用常数背景、自定义物理量公式与 Y 轴标签、`.tas` 持久化）”闭环（专题 7.3）；
   4. ✅ **[已完成，2026-11-26]** `global_kinetics_fits` Schema v2 存储瘦身（节点切片引用 + 去重共享输入池兜底 + 紧凑单行向量序列化）与打开无损重建（专题 9）；
-  5. ⬜ 抽离 `fit_controller.py` 与 `origin_controller.py`，完成 `app.py` 瘦身至 ~1,500 行目标（专题 10 收口）。
+  5. ✅ **[已完成，2026-11-26]** 抽离 `fit_controller.py`（680 行）、`origin_controller.py`（534 行）、`pipeline_controller.py`（1,399 行）、`view_controller.py`（1,310 行）与 `plot_actions.py`（822 行），叠加先导抽离的 6 个控制器（共 11 个单向无环、无顶层 `PySide6` 导入控制器），将 `ui_qt/app.py` 由初始 **7,263 行** 收口至 **1,722 行** 轻量壳层（保留完整对外契约、薄委托与冻结 `i18n.py` 零改动）（专题 10 收口）。
 - **验证标准**：
-  - 数值单测：✅ 已补齐 `tests/test_stage3_topic7_9.py`，验证多指数平均寿命与传递标准误、$S_1 \to S_2 \to S_3 \to \text{GS}$ 合成串联矩阵（含高斯 IRF 与非零常数背景）`EADS` 恢复误差 `< 1%`、SVD 判阶预览及离屏 Qt 批量汇总/模式切换；专题 7.3 峰位移与 FWHM 追踪待实现后补充验收；
+  - 数值与离屏 Qt 单测：✅ 已补齐 `tests/test_stage3_topic7_9.py`、`tests/test_peak_tracking.py` 与扩展 `tests/test_app_decoupling.py`（含全部 11 个控制器 DAG / 懒加载 Qt / 签名契约与 `<= 2,200` 行预算校验），验证多指数平均寿命与传递标准误、$S_1 \to S_2 \to S_3 \to \text{GS}$ 串联 `EADS` 恢复误差 `< 1%`、SVD 判阶、动态 Stokes 位移 `τ_shift` 拟合恢复（误差 `< 5%`）、非均匀质心无偏与精修 FWHM、Log 轴双路径一致与 `.tas` 往返；全量 `unittest discover -s tests -v` **151/151 通过（0 失败，0 错误，0 跳过）**；
   - 存储回归：✅ 在 $500 \times 300$ 合成矩阵上执行 `Compare 1–3` 全局拟合，实测 Schema v2 `.tas` 文件体积由 `53,271,931 B` 缩减至 `2,042,738 B`（`96.17%` 缩减率），且兼容打开旧版 v1、新版 v2 及缺失/修改源 CSV 场景；
-  - 打包与本机边界核对：在阶段三收口后执行一次 Windows onedir 打包校验（离屏启动、SciPy/Matplotlib 动态库加载与 `TA_QT_ORIGIN_SMOKE=selftest` 子进程链路验证；本机真实 Origin COM 写入单独标注实测状态）。
+  - 打包与本机边界核对：✅ 已执行 `packaging/build.py` 完成 Windows onedir 打包（`dist/TA_Data_Viewer/TA_Data_Viewer.exe`，整包 **209.00 MB**，PyInstaller 零缺失 `ta_analyzer.*` 模块，内含同步更新的中英文使用教程），实测离屏 EXE 启动、SciPy/Matplotlib/PySide6 加载、`TA_QT_ORIGIN_SMOKE=selftest`（退出码 `0`，`ok: true`，`helper: true`，`helper_exit: 0`，GUI 主进程 0 个 Origin/pywin32 COM DLL）与 `TA_QT_EXPORT_SMOKE`（退出码 `0`，`1625×1260` 有效 PNG）全绿；**本机真实 Origin COM 实写未在本轮实测**。
