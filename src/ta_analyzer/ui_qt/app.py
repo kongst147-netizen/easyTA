@@ -58,13 +58,15 @@ class QtApp(QtWidgets.QMainWindow):
     MIN_WINDOW_WIDTH = 1040
     MIN_WINDOW_HEIGHT = 743
     GRID_SPACING = 8
-    MENU_ORDER = ("file", "project", "pipeline", "analysis", "retain", "settings")
+    MENU_ORDER = ("file", "edit", "view", "process", "analysis", "curves", "settings")
     MENU_TITLES = {
         "file": "File",
         "project": "Project",
-        "pipeline": "Pipeline",
+        "edit": "Edit",
+        "view": "View",
+        "process": "Process",
         "analysis": "Analysis",
-        "retain": "Retain",
+        "curves": "Curves",
         "settings": "Settings",
     }
     LANG_BUTTON_TEXT = {"EN": "中", "ZH": "EN"}
@@ -204,6 +206,7 @@ class QtApp(QtWidgets.QMainWindow):
         self._sync_heatmap_actions()
         self.set_legends_visible(self._legend_visible, persist=False)
         self._retranslate()
+        self._sync_menu_states()
         self.redraw_all()
         if load_paths:
             self.load_paths(list(load_paths), show_errors=False)
@@ -276,6 +279,15 @@ class QtApp(QtWidgets.QMainWindow):
 
     def _rebuild_recent_menu(self):
         return menus_shortcuts.rebuild_recent_menu(self)
+
+    def _sync_menu_states(self):
+        return menus_shortcuts.sync_menu_states(self)
+
+    def can_reset_all_zoom(self):
+        return menus_shortcuts.can_reset_all_zoom(self)
+
+    def reset_all_zoom(self, _checked=False):
+        return menus_shortcuts.reset_all_zoom(self)
 
     def closeEvent(self, event):
         """Prompt to save unsaved changes, persist geometry, and close modeless dialogs."""

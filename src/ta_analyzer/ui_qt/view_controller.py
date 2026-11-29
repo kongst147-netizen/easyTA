@@ -369,6 +369,9 @@ def redraw_all(app):
         app._sync_kinetics_fit_history()
         app._sync_global_kinetics_fit()
         app._sync_peak_tracking_dialog()
+        sync_menus = getattr(app, "_sync_menu_states", None)
+        if callable(sync_menus):
+            sync_menus()
         app._update_status()
         return
     if app.data.dataset is not getattr(app, "_hover_hint_dataset", None):
@@ -640,6 +643,9 @@ def sync_toolbars(app):
     app._sync_unit_actions()
     app._sync_wl_actions()
     app._sync_heatmap_actions()
+    sync_menus = getattr(app, "_sync_menu_states", None)
+    if callable(sync_menus):
+        sync_menus()
     app._update_window_title()
 
 

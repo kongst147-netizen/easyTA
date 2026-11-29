@@ -8,9 +8,10 @@ TA Data Viewer 是用于瞬态吸收光谱的 Windows 桌面应用。它读取 C
 
 1. [动力学拟合](docs/kinetics-fitting-plan.md)（首版已实现）。支持单曲线 1–3 指数、自动多初值、可选 IRF 卷积、残差与参数诊断，以及结果叠加、导出和项目保存。操作步骤见[中文使用教程](docs/user-guide.md)。
 2. [全局动力学拟合](docs/user-guide.md#全局拟合)。对同一份 TA 数据的多个波长联合拟合共享寿命，检查衰减关联差谱（DADS）和二维残差。结果可随项目保存。
-3. [AI助手接入](docs/ai-assistant-plan.md)（后续计划）。通过 DeepSeek 侧栏分析拟合结果、曲线、区间平均、chirp、差分、质量摘要、批处理汇总及热图选区，包含提示词与上下文、验收标准和本机 API Key 配置方式。
+3. [主菜单栏 7 栏重构](docs/menu-bar-redesign-plan.md)（已实现）。按「文件 · 编辑 · 视图 · 预处理 · 分析 · 曲线 · 设置」重排顶层菜单，理顺预处理先后顺序，收敛导出子菜单并提级 Origin、差谱、归一化与色标入口。
+4. [AI助手接入](docs/ai-assistant-plan.md)（后续计划）。通过 DeepSeek 侧栏分析拟合结果、曲线、区间平均、chirp、差分、质量摘要、批处理汇总及热图选区，包含提示词与上下文、验收标准和本机 API Key 配置方式。
 
-新对话可从[动力学拟合开发交接](docs/kinetics-fitting-handoff.md)接续。
+新对话可从[主菜单栏重构计划](docs/menu-bar-redesign-plan.md)或[动力学拟合开发交接](docs/kinetics-fitting-handoff.md)接续。
 
 ## 从源码运行
 

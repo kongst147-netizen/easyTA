@@ -170,234 +170,588 @@ def rebuild_recent_menu(app):
     app._actions["action_file_clear_recent"] = clear_act
 
 
+def _set_actions_enabled(app, names, enabled):
+    actions = getattr(app, "_actions", {})
+    flag = bool(enabled)
+    for name in names:
+        act = actions.get(name)
+        if act is not None:
+            act.setEnabled(flag)
+
+
+def can_reset_all_zoom(app):
+    """Return True when any plot panel has active zoom or custom axis locks."""
+    heat = getattr(app, "heat_panel", None)
+    return bool(
+        app.can_reset_profile_zoom("tr")
+        or app.can_reset_profile_zoom("bl")
+        or (heat is not None and heat.can_reset_zoom())
+    )
+
+
+def reset_all_zoom(app):
+    """Reset zoom on kinetics, spectrum, and heatmap panels."""
+    did_reset = False
+    if app.can_reset_profile_zoom("tr"):
+        app.reset_profile_zoom("tr")
+        did_reset = True
+    if app.can_reset_profile_zoom("bl"):
+        app.reset_profile_zoom("bl")
+        did_reset = True
+    heat = getattr(app, "heat_panel", None)
+    if heat is not None and heat.can_reset_zoom():
+        heat.reset_zoom()
+        did_reset = True
+    sync = getattr(app, "_sync_menu_states", None)
+    if callable(sync):
+        sync()
+    return did_reset
+
+
+def _sync_file_menu(app):
+    has_data = app.data.dataset is not None
+    origin_ok = has_data and not bool(getattr(app, "_origin_export_busy", False))
+    _set_actions_enabled(app, (
+        "action_file_export_full_dataset",
+        "action_file_export_spectrum",
+        "action_file_export_kinetics",
+        "action_file_save_heatmap",
+        "action_file_save_kinetics",
+        "action_file_save_spectrum",
+        "action_file_export_plots_new_ppt",
+        "action_file_export_plots_existing_ppt",
+    ), has_data)
+    _set_actions_enabled(app, (
+        "action_file_origin_heatmap",
+        "action_file_origin_kinetics",
+        "action_file_origin_spectrum",
+    ), origin_ok)
+
+
+def _sync_edit_menu(app):
+    sync_undo = getattr(app, "_sync_undo_actions", None)
+    if callable(sync_undo):
+        sync_undo()
+    has_data = app.data.dataset is not None
+    _set_actions_enabled(app, (
+        "action_edit_copy_selection",
+        "action_edit_copy_kinetics",
+        "action_edit_copy_spectrum",
+        "action_edit_copy_heatmap",
+        "action_edit_copy_image_heatmap",
+        "action_edit_copy_image_kinetics",
+        "action_edit_copy_image_spectrum",
+    ), has_data)
+    _set_actions_enabled(
+        app,
+        ("action_edit_delete_dataset",),
+        len(getattr(app.data, "files", ()) or ()) > 0,
+    )
+
+
+def _sync_view_menu(app):
+    for attr in ("_sync_unit_actions", "_sync_wl_actions", "_sync_heatmap_actions"):
+        fn = getattr(app, attr, None)
+        if callable(fn):
+            fn()
+    _set_actions_enabled(app, ("action_view_reset_all_zoom",),
+                         can_reset_all_zoom(app))
+
+
+def _populate_view_colorbar_submenu(app):
+    sub = getattr(app, "_view_colorbar_menu", None)
+    pop = getattr(app, "_populate_colorbar_menu", None)
+    if sub is not None and callable(pop):
+        pop(sub)
+
+
+def _sync_process_menu(app):
+    has_data = app.data.dataset is not None
+    _set_actions_enabled(app, (
+        "action_analysis_background_correction",
+        "action_analysis_chirp_correction",
+        "action_analysis_manual_chirp_fit",
+        "action_analysis_time_zero_correction",
+        "action_analysis_smooth_data",
+    ), has_data)
+    _set_actions_enabled(
+        app,
+        ("action_process_scaled_difference",),
+        len(getattr(app.data, "files", ()) or ()) >= 2,
+    )
+
+
+def _sync_analysis_menu(app):
+    has_data = app.data.dataset is not None
+    _set_actions_enabled(app, (
+        "action_analysis_average_kinetics",
+        "action_analysis_average_spectrum",
+    ), has_data)
+    for attr in ("_sync_kinetics_fit_actions", "_sync_global_kinetics_fit",
+                 "_sync_peak_tracking_dialog"):
+        fn = getattr(app, attr, None)
+        if callable(fn):
+            fn()
+
+
+def _sync_curves_menu(app):
+    has_data = app.data.dataset is not None
+    has_tr = bool(getattr(app.retained, "curves", ()))
+    has_bl = bool(getattr(app.retained, "spectra", ()))
+    _set_actions_enabled(app, (
+        "action_retain_retain_kinetics",
+        "action_retain_retain_spectrum",
+        "action_retain_remove_current_kinetics",
+        "action_retain_remove_current_spectrum",
+    ), has_data)
+    _set_actions_enabled(app, (
+        "action_retain_remove_last_kinetics",
+        "action_retain_clear_kinetics",
+    ), has_tr)
+    _set_actions_enabled(app, (
+        "action_retain_remove_last_spectrum",
+        "action_retain_clear_spectra",
+    ), has_bl)
+
+
+def _populate_curves_norm_submenu(app, which):
+    attr = "_curves_norm_tr_menu" if which == "tr" else "_curves_norm_bl_menu"
+    sub = getattr(app, attr, None)
+    pop = getattr(app, "_populate_normalization_menu", None)
+    if sub is not None and callable(pop):
+        sub.clear()
+        pop(sub, which)
+
+
+def sync_menu_states(app):
+    """Synchronize enabled/checked states across all top-level menus."""
+    _sync_file_menu(app)
+    _sync_edit_menu(app)
+    _sync_view_menu(app)
+    _sync_process_menu(app)
+    _sync_analysis_menu(app)
+    _sync_curves_menu(app)
+
+
 def build_menu(app):
-    """Build the six menus; labels and separators follow v1 _build_menu."""
+    """Build the 7 visible menus (plus hidden project menu) and corner bar."""
     from PySide6 import QtCore, QtGui, QtWidgets
 
     menubar = app.menuBar()
     menubar.setObjectName("menubar")
     menubar.setNativeMenuBar(False)
+    lang = getattr(app, "lang", "EN")
 
-    # ---- File ----
-    menu = app._new_menu("file")
-    app._add_action(menu, "file", "open", "Open file... (Ctrl+O)",
-                    handler=app.open_files, shortcut="Ctrl+O")
-    menu.addSeparator()
-    app._add_action(menu, "file", "open_pipeline",
-                    "Open Pipeline... (Ctrl+Shift+O)",
+    # ---- 1. File ----
+    menu_file = app._new_menu("file")
+    app._add_action(menu_file, "file", "open", ui_text(lang, "act_file_open"),
+                    handler=lambda _checked=False: app.open_files(),
+                    shortcut="Ctrl+O")
+    menu_file.addSeparator()
+    app._add_action(menu_file, "file", "new_project",
+                    ui_text(lang, "act_file_new_project"),
+                    handler=lambda _checked=False: app.new_project())
+    app._add_action(menu_file, "file", "open_pipeline",
+                    ui_text(lang, "act_file_open_pipeline"),
                     handler=lambda _checked=False: app.open_project(),
                     shortcut="Ctrl+Shift+O")
     app._recent_menu = app._add_cascade(
-        menu, "file", "open_recent", ui_text(app.lang, "open_recent"))
+        menu_file, "file", "open_recent", ui_text(lang, "open_recent"))
     app._recent_menu.setToolTipsVisible(True)
-    app._add_action(menu, "file", "save_pipeline",
-                    "Save Pipeline... (Ctrl+Shift+S)",
+    app._add_action(menu_file, "file", "save_pipeline",
+                    ui_text(lang, "act_file_save_pipeline"),
                     handler=lambda _checked=False: app.save_project(),
                     shortcut="Ctrl+Shift+S")
-    app._add_action(menu, "file", "save_pipeline_as",
-                    ui_text(app.lang, "save_pipeline_as"),
+    app._add_action(menu_file, "file", "save_pipeline_as",
+                    ui_text(lang, "save_pipeline_as"),
                     handler=lambda _checked=False: app.save_project_as(),
                     shortcut="Ctrl+Alt+S")
-    menu.addSeparator()
-    app._add_action(menu, "file", "export_spectrum",
-                    "Export Current Spectrum to CSV",
-                    handler=lambda _checked=False: app.export_spectrum())
-    app._add_action(menu, "file", "export_kinetics",
-                    "Export Current Kinetics to CSV",
-                    handler=lambda _checked=False: app.export_kinetics())
-    menu.addSeparator()
-    app._add_action(menu, "file", "save_heatmap", "Save Heatmap Image...",
-                    handler=lambda _checked=False: app.save_heatmap_image())
-    menu.addSeparator()
-    app._add_action(menu, "file", "export_plots_new_ppt",
-                    "Export Plots to New PPT...",
-                    handler=lambda _checked=False: app.export_plots_to_new_ppt())
-    app._add_action(menu, "file", "export_plots_existing_ppt",
-                    "Append Plots to Existing PPT...",
-                    handler=lambda _checked=False: app.export_plots_to_existing_ppt())
-    menu.addSeparator()
-    app._add_action(menu, "file", "export_full_dataset",
-                    "Export Full Dataset to CSV",
+    menu_file.addSeparator()
+
+    export_csv = app._add_cascade(
+        menu_file, "file", "export_csv", ui_text(lang, "act_file_export_csv"))
+    app._add_action(export_csv, "file", "export_full_dataset",
+                    ui_text(lang, "act_file_export_full_dataset"),
                     handler=lambda _checked=False: app.export_full_dataset())
-    menu.addSeparator()
-    app._add_action(menu, "file", "exit", "Exit",
+    app._add_action(export_csv, "file", "export_spectrum",
+                    ui_text(lang, "act_file_export_spectrum"),
+                    handler=lambda _checked=False: app.export_spectrum())
+    app._add_action(export_csv, "file", "export_kinetics",
+                    ui_text(lang, "act_file_export_kinetics"),
+                    handler=lambda _checked=False: app.export_kinetics())
+
+    export_figs = app._add_cascade(
+        menu_file, "file", "export_figures",
+        ui_text(lang, "act_file_export_figures"))
+    app._add_action(export_figs, "file", "save_heatmap",
+                    ui_text(lang, "act_file_save_heatmap"),
+                    handler=lambda _checked=False: app.save_heatmap_image())
+    app._add_action(
+        export_figs, "file", "save_kinetics",
+        ui_text(lang, "act_file_save_kinetics"),
+        handler=lambda _checked=False: app._save_plot_image(
+            "kinetics", png_only=False))
+    app._add_action(
+        export_figs, "file", "save_spectrum",
+        ui_text(lang, "act_file_save_spectrum"),
+        handler=lambda _checked=False: app._save_plot_image(
+            "spectrum", png_only=False))
+    export_figs.addSeparator()
+    app._add_action(
+        export_figs, "file", "export_plots_new_ppt",
+        ui_text(lang, "act_file_export_plots_new_ppt"),
+        handler=lambda _checked=False: app.export_plots_to_new_ppt())
+    app._add_action(
+        export_figs, "file", "export_plots_existing_ppt",
+        ui_text(lang, "act_file_export_plots_existing_ppt"),
+        handler=lambda _checked=False: app.export_plots_to_existing_ppt())
+
+    send_origin = app._add_cascade(
+        menu_file, "file", "send_origin",
+        ui_text(lang, "act_file_send_origin"))
+    app._add_action(
+        send_origin, "file", "origin_heatmap",
+        ui_text(lang, "act_file_origin_heatmap"),
+        handler=lambda _checked=False: app._export_data_to_origin("heatmap"))
+    app._add_action(
+        send_origin, "file", "origin_kinetics",
+        ui_text(lang, "act_file_origin_kinetics"),
+        handler=lambda _checked=False: app._export_data_to_origin("kinetics"))
+    app._add_action(
+        send_origin, "file", "origin_spectrum",
+        ui_text(lang, "act_file_origin_spectrum"),
+        handler=lambda _checked=False: app._export_data_to_origin("spectrum"))
+
+    menu_file.addSeparator()
+    app._add_action(menu_file, "file", "exit", ui_text(lang, "act_file_exit"),
                     handler=lambda _checked=False: app.close())
 
     rebuild_recent_menu(app)
+    for m in (menu_file, export_csv, export_figs, send_origin):
+        m.aboutToShow.connect(lambda: _sync_file_menu(app))
 
-    # ---- Project：隐藏菜单，保留 actions 供程序化调用；不重复挂快捷键 ----
-    menu = app._new_menu("project", visible=False)
-    app._add_action(menu, "project", "new", "New Project",
+    # ---- Hidden Project menu (retained for programmatic callers) ----
+    menu_project = app._new_menu("project", visible=False)
+    app._add_action(menu_project, "project", "new",
+                    ui_text(lang, "act_project_new"),
                     handler=lambda _checked=False: app.new_project())
-    app._add_action(menu, "project", "open", "Open Project...",
+    app._add_action(menu_project, "project", "open",
+                    ui_text(lang, "act_project_open"),
                     handler=lambda _checked=False: app.open_project())
-    app._add_action(menu, "project", "save", "Save Project",
+    app._add_action(menu_project, "project", "save",
+                    ui_text(lang, "act_project_save"),
                     handler=lambda _checked=False: app.save_project())
-    app._add_action(menu, "project", "save_as", "Save Project As...",
+    app._add_action(menu_project, "project", "save_as",
+                    ui_text(lang, "act_project_save_as"),
                     handler=lambda _checked=False: app.save_project_as())
 
-    # ---- Pipeline ----
-    menu = app._new_menu("pipeline")
+    # ---- 2. Edit ----
+    menu_edit = app._new_menu("edit")
     app._undo_action = app._add_action(
-        menu, "pipeline", "undo", "Undo (Ctrl+Z)",
+        menu_edit, "pipeline", "undo", ui_text(lang, "act_pipeline_undo"),
         handler=app.undo_workspace, shortcut="Ctrl+Z")
     app._redo_action = app._add_action(
-        menu, "pipeline", "redo", "Redo (Ctrl+Y)",
+        menu_edit, "pipeline", "redo", ui_text(lang, "act_pipeline_redo"),
         handler=app.redo_workspace, shortcut=["Ctrl+Y", "Ctrl+Shift+Z"])
     app._undo_action.setEnabled(False)
     app._redo_action.setEnabled(False)
-    menu.addSeparator()
-    app._add_action(menu, "pipeline", "show_panel", "Operation History...",
-                    handler=lambda _checked=False: app.show_pipeline_panel("history"))
-    app._add_action(menu, "pipeline", "apply_chirp", "Batch Apply Chirp...",
-                    handler=lambda _checked=False: app.show_pipeline_panel("chirp"))
-    app._add_action(menu, "pipeline", "clear", "Clear Pipeline",
-                    handler=lambda _checked=False: app.clear_pipeline())
-    advanced = menu.addMenu(ui_text(app.lang, "menu_pipeline_advanced"))
-    advanced.setObjectName("submenu_pipeline_advanced")
-    app._menus["pipeline_advanced"] = advanced
-    app._add_action(advanced, "pipeline", "replay", "Rebuild Results",
-                    handler=lambda _checked=False: app.replay_pipeline(keep_view=True))
-    app._add_action(advanced, "pipeline", "apply_to_new_files",
-                    "Apply Pipeline to New Files...",
-                    handler=lambda _checked=False: app.batch_apply_pipeline())
+    menu_edit.addSeparator()
 
-    # ---- Analysis ----
-    menu = app._new_menu("analysis")
-    app._add_action(menu, "analysis", "average_multiple",
-                    "Average Multiple CSV Data...",
-                    handler=lambda _checked=False: app.average_multiple_datasets())
-    app._add_action(menu, "analysis", "sum_multiple",
-                    "Sum Multiple CSV Data...",
-                    handler=lambda _checked=False: app.sum_multiple_datasets())
-    app._add_action(menu, "analysis", "subtract_multiple",
-                    "Subtract Multiple CSV Data (first - rest)...",
-                    handler=lambda _checked=False: app.subtract_multiple_datasets())
-    menu.addSeparator()
-    app._add_action(menu, "analysis", "average_kinetics",
-                    "Average Wavelength Kinetics...",
-                    handler=lambda _checked=False: app.average_kinetics())
-    app._add_action(menu, "analysis", "average_spectrum",
-                    "Average Time Spectrum...",
-                    handler=lambda _checked=False: app.average_spectrum())
-    app._kinetics_fit_action = app._add_action(
-        menu, "analysis", "kinetics_fit", ui_text(app.lang, "kinetics_fit"),
-        handler=app.open_kinetics_fit_dialog)
-    app._kinetics_fit_action.setEnabled(False)
-    app._global_kinetics_fit_action = app._add_action(
-        menu, "analysis", "global_kinetics_fit",
-        ui_text(app.lang, "global_kinetics_fit"),
-        handler=app.open_global_kinetics_fit_dialog)
-    app._global_kinetics_fit_action.setEnabled(False)
-    app._peak_tracking_action = app._add_action(
-        menu, "analysis", "peak_tracking",
-        ui_text(app.lang, "peak_tracking"),
-        handler=app.open_peak_tracking_dialog)
-    app._peak_tracking_action.setEnabled(False)
-    menu.addSeparator()
-    app._add_action(menu, "analysis", "chirp_correction",
-                    "Chirp Correction (T0)...",
-                    handler=lambda _checked=False: app.open_chirp_dialog())
-    heatmap_mode = app._add_cascade(menu, "analysis", "heatmap_mode",
-                                    "Heatmap Mode")
-    app._heatmap_mode_actions = app._add_radio_options(
-        heatmap_mode, "analysis", "heatmap_mode", [
-            ("Common time axis (interpolated)", "common"),
-            ("Per-wavelength time axis (no interpolation)", "per_wavelength"),
-        ], handlers=[
-            partial(app._on_heatmap_mode_action, "common"),
-            partial(app._on_heatmap_mode_action, "per_wavelength"),
+    copy_data = app._add_cascade(
+        menu_edit, "edit", "copy_data", ui_text(lang, "act_edit_copy_data"))
+    app._add_action(copy_data, "edit", "copy_selection",
+                    ui_text(lang, "act_edit_copy_selection"),
+                    handler=lambda _checked=False: app._copy_selection())
+    app._add_action(copy_data, "edit", "copy_kinetics",
+                    ui_text(lang, "act_edit_copy_kinetics"),
+                    handler=lambda _checked=False: app._copy_kinetics())
+    app._add_action(copy_data, "edit", "copy_spectrum",
+                    ui_text(lang, "act_edit_copy_spectrum"),
+                    handler=lambda _checked=False: app._copy_spectrum())
+    app._add_action(copy_data, "edit", "copy_heatmap",
+                    ui_text(lang, "act_edit_copy_heatmap"),
+                    handler=lambda _checked=False: app._copy_heatmap())
+
+    copy_img = app._add_cascade(
+        menu_edit, "edit", "copy_image", ui_text(lang, "act_edit_copy_image"))
+    app._add_action(
+        copy_img, "edit", "copy_image_heatmap",
+        ui_text(lang, "act_edit_copy_image_heatmap"),
+        handler=lambda _checked=False: app._copy_plot_image("heatmap"))
+    app._add_action(
+        copy_img, "edit", "copy_image_kinetics",
+        ui_text(lang, "act_edit_copy_image_kinetics"),
+        handler=lambda _checked=False: app._copy_plot_image("kinetics"))
+    app._add_action(
+        copy_img, "edit", "copy_image_spectrum",
+        ui_text(lang, "act_edit_copy_image_spectrum"),
+        handler=lambda _checked=False: app._copy_plot_image("spectrum"))
+
+    menu_edit.addSeparator()
+    app._add_action(
+        menu_edit, "edit", "delete_dataset",
+        ui_text(lang, "act_edit_delete_dataset"),
+        handler=lambda _checked=False: app.delete_selected_dataset())
+    app._add_action(
+        menu_edit, "pipeline", "show_panel",
+        ui_text(lang, "act_pipeline_show_panel"),
+        handler=lambda _checked=False: app.show_pipeline_panel("history"))
+    for m in (menu_edit, copy_data, copy_img):
+        m.aboutToShow.connect(lambda: _sync_edit_menu(app))
+
+    # ---- 3. View ----
+    menu_view = app._new_menu("view")
+    menu_view.setToolTipsVisible(True)
+    submenu = app._add_cascade(
+        menu_view, "settings", "signal_unit",
+        ui_text(lang, "act_settings_signal_unit"))
+    app._unit_actions = app._add_radio_options(
+        submenu, "settings", "signal_unit", [
+            (ui_text(lang, "act_settings_signal_unit_od"), "od"),
+            (ui_text(lang, "act_settings_signal_unit_mod"), "mod"),
+        ], checked_index=1, handlers=[
+            partial(app._on_unit_action, "OD"),
+            partial(app._on_unit_action, "mOD"),
         ])
-    heat_scale = app._add_cascade(menu, "analysis",
-                                  "heatmap_time_axis_scale",
-                                  "Heatmap Time Axis Scale")
+    submenu = app._add_cascade(
+        menu_view, "settings", "wavelength_unit",
+        ui_text(lang, "act_settings_wavelength_unit"))
+    app._wl_actions = app._add_radio_options(
+        submenu, "settings", "wavelength_unit", [
+            (ui_text(lang, "act_settings_wavelength_unit_nm"), "nm"),
+            (ui_text(lang, "act_settings_wavelength_unit_ev"), "ev"),
+        ], handlers=[
+            partial(app._on_wl_mode_action, "nm"),
+            partial(app._on_wl_mode_action, "eV"),
+        ])
+    heat_scale = app._add_cascade(
+        menu_view, "analysis", "heatmap_time_axis_scale",
+        ui_text(lang, "act_analysis_heatmap_time_axis_scale"))
     app._heatmap_scale_actions = app._add_radio_options(
         heat_scale, "analysis", "heatmap_time_axis_scale", [
-            ("Logarithmic (default)", "logarithmic"),
-            ("Linear", "linear"),
-            ("Linear-Log (Piecewise)", "linlog"),
+            (ui_text(lang, "act_analysis_heatmap_time_axis_scale_logarithmic"),
+             "logarithmic"),
+            (ui_text(lang, "act_analysis_heatmap_time_axis_scale_linear"),
+             "linear"),
+            (ui_text(lang, "act_analysis_heatmap_time_axis_scale_linlog"),
+             "linlog"),
         ], handlers=[
             partial(app._on_heatmap_scale_action, "log"),
             partial(app._on_heatmap_scale_action, "linear"),
             partial(app._on_heatmap_scale_action, "linlog"),
         ])
-    app._add_action(menu, "analysis", "manual_chirp_fit",
-                    "Manual Chirp Fit (T0)...",
-                    handler=lambda _checked=False: app.open_manual_fit_dialog())
-    menu.addSeparator()
-    app._add_action(menu, "analysis", "background_correction",
-                    "Background Correction...",
-                    handler=lambda _checked=False: app.open_background_dialog())
-    app._add_action(menu, "analysis", "time_zero_correction",
-                    "Time Zero Correction...",
-                    handler=lambda _checked=False: app.open_t0_dialog())
-    app._add_action(menu, "analysis", "smooth_data",
-                    "Smooth Data (Wavelength / Time)...",
-                    handler=lambda _checked=False: app.open_smooth_dialog())
-
-    # ---- Retain ----
-    menu = app._new_menu("retain")
-    app._add_action(menu, "retain", "retain_kinetics",
-                    "Retain Current Kinetics (Ctrl+X)",
-                    handler=app.retain_kinetics, shortcut="Ctrl+X")
-    app._add_action(menu, "retain", "retain_spectrum",
-                    "Retain Current Spectrum (Ctrl+S)",
-                    handler=app.retain_spectrum, shortcut="Ctrl+S")
-    menu.addSeparator()
-    app._add_action(menu, "retain", "remove_current_kinetics",
-                    "Remove Current Kinetics from Plot",
-                    handler=app.remove_current_kinetics)
-    app._add_action(menu, "retain", "remove_current_spectrum",
-                    "Remove Current Spectrum from Plot",
-                    handler=app.remove_current_spectrum)
-    menu.addSeparator()
-    app._add_action(menu, "retain", "remove_last_kinetics",
-                    "Remove Last Retained Kinetics",
-                    handler=app.remove_last_retained_kinetics)
-    app._add_action(menu, "retain", "remove_last_spectrum",
-                    "Remove Last Retained Spectrum",
-                    handler=app.remove_last_retained_spectrum)
-    menu.addSeparator()
-    app._add_action(menu, "retain", "clear_kinetics",
-                    "Clear Retained Kinetics",
-                    handler=app.clear_retained_kinetics)
-    app._add_action(menu, "retain", "clear_spectra",
-                    "Clear Retained Spectra",
-                    handler=app.clear_retained_spectra)
-    menu.addSeparator()
-    app._add_action(menu, "retain", "show_all",
-                    "Show All Curves Again",
-                    handler=app.show_all_curves)
-
-    # ---- Settings ----
-    menu = app._new_menu("settings")
-    submenu = app._add_cascade(menu, "settings", "signal_unit",
-                               "Signal Unit")
-    app._unit_actions = app._add_radio_options(
-        submenu, "settings", "signal_unit", [
-            ("OD", "od"),
-            ("mOD", "mod"),
-        ], checked_index=1, handlers=[
-            partial(app._on_unit_action, "OD"),
-            partial(app._on_unit_action, "mOD"),
-        ])
-    submenu = app._add_cascade(menu, "settings", "wavelength_unit",
-                               "Wavelength Unit")
-    app._wl_actions = app._add_radio_options(
-        submenu, "settings", "wavelength_unit", [
-            ("Wavelength (nm)", "nm"),
-            ("Energy (eV)", "ev"),
+    heatmap_mode = app._add_cascade(
+        menu_view, "analysis", "heatmap_mode",
+        ui_text(lang, "act_analysis_heatmap_mode"))
+    app._heatmap_mode_actions = app._add_radio_options(
+        heatmap_mode, "analysis", "heatmap_mode", [
+            (ui_text(lang, "act_analysis_heatmap_mode_common"), "common"),
+            (ui_text(lang, "act_analysis_heatmap_mode_per_wavelength"),
+             "per_wavelength"),
         ], handlers=[
-            partial(app._on_wl_mode_action, "nm"),
-            partial(app._on_wl_mode_action, "eV"),
+            partial(app._on_heatmap_mode_action, "common"),
+            partial(app._on_heatmap_mode_action, "per_wavelength"),
         ])
-    submenu = app._add_cascade(menu, "settings", "plot_style",
-                               "Plot Style")
+    menu_view.addSeparator()
+
+    cbar_sub = app._add_cascade(
+        menu_view, "view", "colorbar", ui_text(lang, "act_view_colorbar"))
+    app._view_colorbar_menu = cbar_sub
+    cbar_sub.aboutToShow.connect(lambda: _populate_view_colorbar_submenu(app))
+    _populate_view_colorbar_submenu(app)
+
+    app._legend_action = app._add_action(
+        menu_view, "settings", "show_legend",
+        ui_text(lang, "act_settings_show_legend"),
+        handler=app._on_legend_visibility_action,
+        checkable=True, checked=True)
+    app._legend_action.setToolTip(
+        ui_text(lang, "act_settings_show_legend_tooltip"))
+    menu_view.addSeparator()
+    app._add_action(
+        menu_view, "view", "reset_all_zoom",
+        ui_text(lang, "act_view_reset_all_zoom"),
+        handler=lambda _checked=False: app.reset_all_zoom())
+    menu_view.aboutToShow.connect(lambda: _sync_view_menu(app))
+
+    # ---- 4. Process ----
+    menu_process = app._new_menu("process")
+    app._menus["pipeline"] = menu_process
+    app._add_action(
+        menu_process, "analysis", "background_correction",
+        ui_text(lang, "act_analysis_background_correction"),
+        handler=lambda _checked=False: app.open_background_dialog())
+    app._add_action(
+        menu_process, "analysis", "chirp_correction",
+        ui_text(lang, "act_analysis_chirp_correction"),
+        handler=lambda _checked=False: app.open_chirp_dialog())
+    app._add_action(
+        menu_process, "analysis", "manual_chirp_fit",
+        ui_text(lang, "act_analysis_manual_chirp_fit"),
+        handler=lambda _checked=False: app.open_manual_fit_dialog())
+    app._add_action(
+        menu_process, "analysis", "time_zero_correction",
+        ui_text(lang, "act_analysis_time_zero_correction"),
+        handler=lambda _checked=False: app.open_t0_dialog())
+    app._add_action(
+        menu_process, "analysis", "smooth_data",
+        ui_text(lang, "act_analysis_smooth_data"),
+        handler=lambda _checked=False: app.open_smooth_dialog())
+    menu_process.addSeparator()
+    app._add_action(
+        menu_process, "process", "scaled_difference",
+        ui_text(lang, "act_process_scaled_difference"),
+        handler=lambda _checked=False: app.open_scaled_difference())
+
+    combine_sub = app._add_cascade(
+        menu_process, "process", "combine_csvs",
+        ui_text(lang, "act_process_combine_csvs"))
+    app._add_action(
+        combine_sub, "analysis", "average_multiple",
+        ui_text(lang, "act_analysis_average_multiple"),
+        handler=lambda _checked=False: app.average_multiple_datasets())
+    app._add_action(
+        combine_sub, "analysis", "sum_multiple",
+        ui_text(lang, "act_analysis_sum_multiple"),
+        handler=lambda _checked=False: app.sum_multiple_datasets())
+    app._add_action(
+        combine_sub, "analysis", "subtract_multiple",
+        ui_text(lang, "act_analysis_subtract_multiple"),
+        handler=lambda _checked=False: app.subtract_multiple_datasets())
+
+    menu_process.addSeparator()
+    app._add_action(
+        menu_process, "pipeline", "apply_chirp",
+        ui_text(lang, "act_pipeline_apply_chirp"),
+        handler=lambda _checked=False: app.show_pipeline_panel("chirp"))
+
+    recipes_sub = app._add_cascade(
+        menu_process, "process", "pipeline_recipes",
+        ui_text(lang, "act_process_pipeline_recipes"))
+    app._menus["pipeline_advanced"] = recipes_sub
+    app._add_action(
+        recipes_sub, "pipeline", "apply_to_new_files",
+        ui_text(lang, "act_pipeline_apply_to_new_files"),
+        handler=lambda _checked=False: app.batch_apply_pipeline())
+    app._add_action(
+        recipes_sub, "pipeline", "replay",
+        ui_text(lang, "act_pipeline_replay"),
+        handler=lambda _checked=False: app.replay_pipeline(keep_view=True))
+    recipes_sub.addSeparator()
+    app._add_action(
+        recipes_sub, "pipeline", "clear",
+        ui_text(lang, "act_pipeline_clear"),
+        handler=lambda _checked=False: app.clear_pipeline())
+    menu_process.aboutToShow.connect(lambda: _sync_process_menu(app))
+
+    # ---- 5. Analysis ----
+    menu_analysis = app._new_menu("analysis")
+    app._add_action(
+        menu_analysis, "analysis", "average_kinetics",
+        ui_text(lang, "act_analysis_average_kinetics"),
+        handler=lambda _checked=False: app.average_kinetics())
+    app._add_action(
+        menu_analysis, "analysis", "average_spectrum",
+        ui_text(lang, "act_analysis_average_spectrum"),
+        handler=lambda _checked=False: app.average_spectrum())
+    menu_analysis.addSeparator()
+    app._kinetics_fit_action = app._add_action(
+        menu_analysis, "analysis", "kinetics_fit", ui_text(lang, "kinetics_fit"),
+        handler=app.open_kinetics_fit_dialog)
+    app._kinetics_fit_action.setEnabled(False)
+    app._global_kinetics_fit_action = app._add_action(
+        menu_analysis, "analysis", "global_kinetics_fit",
+        ui_text(lang, "global_kinetics_fit"),
+        handler=app.open_global_kinetics_fit_dialog)
+    app._global_kinetics_fit_action.setEnabled(False)
+    app._peak_tracking_action = app._add_action(
+        menu_analysis, "analysis", "peak_tracking",
+        ui_text(lang, "peak_tracking"),
+        handler=app.open_peak_tracking_dialog)
+    app._peak_tracking_action.setEnabled(False)
+    menu_analysis.aboutToShow.connect(lambda: _sync_analysis_menu(app))
+
+    # ---- 6. Curves ----
+    menu_curves = app._new_menu("curves")
+    app._menus["retain"] = menu_curves
+    app._add_action(
+        menu_curves, "retain", "retain_kinetics",
+        ui_text(lang, "act_retain_retain_kinetics"),
+        handler=app.retain_kinetics, shortcut="Ctrl+X")
+    app._add_action(
+        menu_curves, "retain", "retain_spectrum",
+        ui_text(lang, "act_retain_retain_spectrum"),
+        handler=app.retain_spectrum, shortcut="Ctrl+S")
+    menu_curves.addSeparator()
+
+    norm_tr = app._add_cascade(
+        menu_curves, "curves", "norm_kinetics",
+        ui_text(lang, "act_curves_norm_kinetics"))
+    app._curves_norm_tr_menu = norm_tr
+    norm_tr.aboutToShow.connect(
+        lambda: _populate_curves_norm_submenu(app, "tr"))
+    _populate_curves_norm_submenu(app, "tr")
+
+    norm_bl = app._add_cascade(
+        menu_curves, "curves", "norm_spectra",
+        ui_text(lang, "act_curves_norm_spectra"))
+    app._curves_norm_bl_menu = norm_bl
+    norm_bl.aboutToShow.connect(
+        lambda: _populate_curves_norm_submenu(app, "bl"))
+    _populate_curves_norm_submenu(app, "bl")
+
+    menu_curves.addSeparator()
+    app._add_action(
+        menu_curves, "retain", "show_all",
+        ui_text(lang, "act_retain_show_all"),
+        handler=app.show_all_curves)
+
+    remove_hide = app._add_cascade(
+        menu_curves, "curves", "remove_hide",
+        ui_text(lang, "act_curves_remove_hide"))
+    app._add_action(
+        remove_hide, "retain", "remove_last_kinetics",
+        ui_text(lang, "act_retain_remove_last_kinetics"),
+        handler=lambda _checked=False: app.remove_last_retained_kinetics())
+    app._add_action(
+        remove_hide, "retain", "remove_last_spectrum",
+        ui_text(lang, "act_retain_remove_last_spectrum"),
+        handler=lambda _checked=False: app.remove_last_retained_spectrum())
+    remove_hide.addSeparator()
+    app._add_action(
+        remove_hide, "retain", "remove_current_kinetics",
+        ui_text(lang, "act_retain_remove_current_kinetics"),
+        handler=lambda _checked=False: app.remove_current_kinetics())
+    app._add_action(
+        remove_hide, "retain", "remove_current_spectrum",
+        ui_text(lang, "act_retain_remove_current_spectrum"),
+        handler=lambda _checked=False: app.remove_current_spectrum())
+
+    app._add_action(
+        menu_curves, "retain", "clear_kinetics",
+        ui_text(lang, "act_retain_clear_kinetics"),
+        handler=app.clear_retained_kinetics)
+    app._add_action(
+        menu_curves, "retain", "clear_spectra",
+        ui_text(lang, "act_retain_clear_spectra"),
+        handler=app.clear_retained_spectra)
+    menu_curves.aboutToShow.connect(lambda: _sync_curves_menu(app))
+    remove_hide.aboutToShow.connect(lambda: _sync_curves_menu(app))
+
+    # ---- 7. Settings ----
+    menu_settings = app._new_menu("settings")
+    submenu = app._add_cascade(
+        menu_settings, "settings", "plot_style",
+        ui_text(lang, "act_settings_plot_style"))
     style_options = [
-        ("Original Modern", "original_modern", "Original Modern"),
-        ("Nature Classic", "nature_classic", "Nature Classic"),
-        ("Nature Bright", "nature_bright", "Nature Bright"),
-        ("Nature Muted", "nature_muted", "Nature Muted"),
+        (ui_text(lang, "act_settings_plot_style_original_modern"),
+         "original_modern", "Original Modern"),
+        (ui_text(lang, "act_settings_plot_style_nature_classic"),
+         "nature_classic", "Nature Classic"),
+        (ui_text(lang, "act_settings_plot_style_nature_bright"),
+         "nature_bright", "Nature Bright"),
+        (ui_text(lang, "act_settings_plot_style_nature_muted"),
+         "nature_muted", "Nature Muted"),
     ]
     app._plot_style_actions = {}
     app._plot_style_group = QtGui.QActionGroup(app)
@@ -408,50 +762,43 @@ def build_menu(app):
             handler=partial(app._on_plot_style_action, style_name),
             checkable=True, group=app._plot_style_group)
         app._plot_style_actions[style_name] = action
-    submenu = app._add_cascade(menu, "settings", "theme", "Theme")
+
+    submenu = app._add_cascade(
+        menu_settings, "settings", "theme", ui_text(lang, "act_settings_theme"))
     theme_group = QtGui.QActionGroup(app)
     theme_group.setExclusive(True)
     app._theme_actions = {}
-    for mode, label in (("light", "Light"), ("dark", "Dark")):
+    for mode, label_key in (("light", "act_settings_theme_light"),
+                            ("dark", "act_settings_theme_dark")):
         action = app._add_action(
-            submenu, "settings", "theme_" + mode, label,
+            submenu, "settings", "theme_" + mode, ui_text(lang, label_key),
             handler=partial(app._on_theme_action, mode),
             checkable=True, group=theme_group)
         app._theme_actions[mode] = action
-    submenu = app._add_cascade(menu, "settings", "language", "Language")
+
+    submenu = app._add_cascade(
+        menu_settings, "settings", "language",
+        ui_text(lang, "act_settings_language"))
     language_group = QtGui.QActionGroup(app)
     language_group.setExclusive(True)
     app._language_actions = {}
-    for code, label in (("EN", "English"), ("ZH", "中文")):
+    for code, label_key in (("EN", "act_settings_language_en"),
+                            ("ZH", "act_settings_language_zh")):
         action = app._add_action(
-            submenu, "settings", "language_" + code.lower(), label,
+            submenu, "settings", "language_" + code.lower(),
+            ui_text(lang, label_key),
             handler=partial(app._on_language_action, code),
             checkable=True, group=language_group)
         app._language_actions[code] = action
-    app._legend_action = app._add_action(
-        menu, "settings", "show_legend", "Show Legends",
-        handler=app._on_legend_visibility_action,
-        checkable=True, checked=True)
-    app._legend_action.setToolTip(
-        "Show / hide the legend cards on the kinetics and spectrum plots")
-    menu.setToolTipsVisible(True)
-    menu.addSeparator()
-    app._add_action(menu, "settings", "clear_spectra",
-                    "Clear Retained Spectra",
-                    handler=app.clear_retained_spectra)
-    app._add_action(menu, "settings", "clear_kinetics",
-                    "Clear Retained Kinetics",
-                    handler=app.clear_retained_kinetics)
 
-    lang = getattr(app, "lang", "EN")
-    menu.addSeparator()
+    menu_settings.addSeparator()
     help_action = QtGui.QAction(ui_text(lang, "help_action_label"), app)
     help_action.setObjectName("action_help_quick_ref")
     help_action.setShortcut(QtGui.QKeySequence("F1"))
     help_action.setShortcutContext(QtCore.Qt.WindowShortcut)
     help_action.triggered.connect(
         lambda _checked=False: app.toggle_quick_help(from_anchor_click=False))
-    menu.addAction(help_action)
+    menu_settings.addAction(help_action)
     app._actions[help_action.objectName()] = help_action
     app._action_wiring[help_action.objectName()] = app.toggle_quick_help
 
@@ -486,30 +833,41 @@ def build_menu(app):
     menubar.setCornerWidget(corner_bar, QtCore.Qt.TopRightCorner)
     app._menubar_corner_bar = corner_bar
 
+    sync_menu_states(app)
+
 
 _RETRANSLATABLE_MENUS = (
     ("file", "menu_file"),
     ("project", "menu_project"),
-    ("pipeline", "menu_pipeline"),
+    ("edit", "menu_edit"),
+    ("view", "menu_view"),
+    ("process", "menu_process"),
     ("analysis", "menu_analysis"),
-    ("retain", "menu_retain"),
+    ("curves", "menu_curves"),
     ("settings", "menu_settings"),
-    ("pipeline_advanced", "menu_pipeline_advanced"),
 )
 
 _RETRANSLATABLE_ACTIONS = (
-    ("action_help_quick_ref", "help_action_label"),
     ("action_file_open", "act_file_open"),
+    ("action_file_new_project", "act_file_new_project"),
     ("action_file_open_pipeline", "act_file_open_pipeline"),
     ("action_file_open_recent", "open_recent"),
     ("action_file_save_pipeline", "act_file_save_pipeline"),
     ("action_file_save_pipeline_as", "save_pipeline_as"),
+    ("action_file_export_csv", "act_file_export_csv"),
+    ("action_file_export_full_dataset", "act_file_export_full_dataset"),
     ("action_file_export_spectrum", "act_file_export_spectrum"),
     ("action_file_export_kinetics", "act_file_export_kinetics"),
+    ("action_file_export_figures", "act_file_export_figures"),
     ("action_file_save_heatmap", "act_file_save_heatmap"),
+    ("action_file_save_kinetics", "act_file_save_kinetics"),
+    ("action_file_save_spectrum", "act_file_save_spectrum"),
     ("action_file_export_plots_new_ppt", "act_file_export_plots_new_ppt"),
     ("action_file_export_plots_existing_ppt", "act_file_export_plots_existing_ppt"),
-    ("action_file_export_full_dataset", "act_file_export_full_dataset"),
+    ("action_file_send_origin", "act_file_send_origin"),
+    ("action_file_origin_heatmap", "act_file_origin_heatmap"),
+    ("action_file_origin_kinetics", "act_file_origin_kinetics"),
+    ("action_file_origin_spectrum", "act_file_origin_spectrum"),
     ("action_file_exit", "act_file_exit"),
     ("action_project_new", "act_project_new"),
     ("action_project_open", "act_project_open"),
@@ -517,11 +875,24 @@ _RETRANSLATABLE_ACTIONS = (
     ("action_project_save_as", "act_project_save_as"),
     ("action_pipeline_undo", "act_pipeline_undo"),
     ("action_pipeline_redo", "act_pipeline_redo"),
+    ("action_edit_copy_data", "act_edit_copy_data"),
+    ("action_edit_copy_selection", "act_edit_copy_selection"),
+    ("action_edit_copy_kinetics", "act_edit_copy_kinetics"),
+    ("action_edit_copy_spectrum", "act_edit_copy_spectrum"),
+    ("action_edit_copy_heatmap", "act_edit_copy_heatmap"),
+    ("action_edit_copy_image", "act_edit_copy_image"),
+    ("action_edit_copy_image_heatmap", "act_edit_copy_image_heatmap"),
+    ("action_edit_copy_image_kinetics", "act_edit_copy_image_kinetics"),
+    ("action_edit_copy_image_spectrum", "act_edit_copy_image_spectrum"),
+    ("action_edit_delete_dataset", "act_edit_delete_dataset"),
     ("action_pipeline_show_panel", "act_pipeline_show_panel"),
     ("action_pipeline_apply_chirp", "act_pipeline_apply_chirp"),
     ("action_pipeline_clear", "act_pipeline_clear"),
     ("action_pipeline_replay", "act_pipeline_replay"),
     ("action_pipeline_apply_to_new_files", "act_pipeline_apply_to_new_files"),
+    ("action_process_scaled_difference", "act_process_scaled_difference"),
+    ("action_process_combine_csvs", "act_process_combine_csvs"),
+    ("action_process_pipeline_recipes", "act_process_pipeline_recipes"),
     ("action_analysis_average_multiple", "act_analysis_average_multiple"),
     ("action_analysis_sum_multiple", "act_analysis_sum_multiple"),
     ("action_analysis_subtract_multiple", "act_analysis_subtract_multiple"),
@@ -542,8 +913,13 @@ _RETRANSLATABLE_ACTIONS = (
     ("action_analysis_background_correction", "act_analysis_background_correction"),
     ("action_analysis_time_zero_correction", "act_analysis_time_zero_correction"),
     ("action_analysis_smooth_data", "act_analysis_smooth_data"),
+    ("action_view_colorbar", "act_view_colorbar"),
+    ("action_view_reset_all_zoom", "act_view_reset_all_zoom"),
     ("action_retain_retain_kinetics", "act_retain_retain_kinetics"),
     ("action_retain_retain_spectrum", "act_retain_retain_spectrum"),
+    ("action_curves_norm_kinetics", "act_curves_norm_kinetics"),
+    ("action_curves_norm_spectra", "act_curves_norm_spectra"),
+    ("action_curves_remove_hide", "act_curves_remove_hide"),
     ("action_retain_remove_current_kinetics", "act_retain_remove_current_kinetics"),
     ("action_retain_remove_current_spectrum", "act_retain_remove_current_spectrum"),
     ("action_retain_remove_last_kinetics", "act_retain_remove_last_kinetics"),
@@ -569,8 +945,7 @@ _RETRANSLATABLE_ACTIONS = (
     ("action_settings_language_en", "act_settings_language_en"),
     ("action_settings_language_zh", "act_settings_language_zh"),
     ("action_settings_show_legend", "act_settings_show_legend"),
-    ("action_settings_clear_spectra", "act_settings_clear_spectra"),
-    ("action_settings_clear_kinetics", "act_settings_clear_kinetics"),
+    ("action_help_quick_ref", "help_action_label"),
 )
 
 
@@ -601,6 +976,9 @@ def retranslate_menus(app):
     if recent_menu is not None:
         recent_menu.setTitle(ui_text(lang, "open_recent"))
     rebuild_recent_menu(app)
+    _populate_view_colorbar_submenu(app)
+    _populate_curves_norm_submenu(app, "tr")
+    _populate_curves_norm_submenu(app, "bl")
 
 
 def is_text_input_focused(widget=None):
@@ -710,17 +1088,7 @@ def handle_escape(app, watched=None):
             app.reset_profile_zoom("bl")
             return True
         return False
-    did_reset = False
-    if app.can_reset_profile_zoom("tr"):
-        app.reset_profile_zoom("tr")
-        did_reset = True
-    if app.can_reset_profile_zoom("bl"):
-        app.reset_profile_zoom("bl")
-        did_reset = True
-    if heat is not None and heat.can_reset_zoom():
-        heat.reset_zoom()
-        did_reset = True
-    return did_reset
+    return reset_all_zoom(app)
 
 
 def handle_delete(app, watched=None):
