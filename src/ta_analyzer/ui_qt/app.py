@@ -148,6 +148,10 @@ class QtApp(QtWidgets.QMainWindow):
         self._hover_hint_dataset = None
         self._status_right_full_text = ""
         self._quick_help_popup = None
+        self._onboarding_overlay = None
+        self._onboarding_seen = user_prefs["onboarding_seen"]
+        self._onboarding_auto_checked = False
+        self._onboarding_hidden_legends = []
         self._legend_visible = bool(user_prefs["show_legends"])
         self.plot_style = user_prefs["plot_style"]
         self._plot_style_actions = {}
@@ -294,6 +298,7 @@ class QtApp(QtWidgets.QMainWindow):
         if not self._confirm_discard_or_save():
             event.ignore()
             return
+        view_controller.hide_onboarding_overlay(self, dispose=True)
         try:
             maximized = bool(self.isMaximized())
             rect = self.normalGeometry() if maximized else self.geometry()
@@ -347,6 +352,7 @@ class QtApp(QtWidgets.QMainWindow):
         super().resizeEvent(event)
         if getattr(self, "status_right", None) is not None:
             self._refresh_status_right()
+        self._sync_onboarding_overlay_geometry()
 
     @classmethod
     def _ratio_height(cls, width):
@@ -428,6 +434,7 @@ class QtApp(QtWidgets.QMainWindow):
             self._center_frame()
         self._apply_native_title_bar()
         self._sync_floating_legends(defer=True)
+        self._maybe_schedule_onboarding()
 
     def changeEvent(self, event):
         super().changeEvent(event)
@@ -1306,6 +1313,8 @@ class QtApp(QtWidgets.QMainWindow):
     def _toggle_language(self): return view_controller.toggle_language(self)
     def _sync_language_actions(self): return view_controller.sync_language_actions(self)
     def _retranslate(self): return view_controller.retranslate(self)
+    def _maybe_schedule_onboarding(self): return view_controller.maybe_schedule_onboarding(self)
+    def _sync_onboarding_overlay_geometry(self): return view_controller.sync_onboarding_overlay_geometry(self)
     def toggle_quick_help(self, _checked=False, *, from_anchor_click=False):
         return view_controller.toggle_quick_help(self, from_anchor_click=from_anchor_click)
     def _sync_dialog_color_attrs(self): return view_controller.sync_dialog_color_attrs(self)

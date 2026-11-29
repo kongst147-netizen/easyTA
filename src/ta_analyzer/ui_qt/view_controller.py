@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """Display settings, theme/language sync, plot rendering, ranges, colorbar, and zoom controller."""
+import os
 import time
 from functools import partial
 
@@ -7,6 +8,7 @@ import numpy as np
 
 from ..io import prefs as prefs_mod
 from . import normalization as normalization_mod
+from .dialogs.onboarding_layout import find_sample_csv_path
 from .i18n import L
 from .menus_shortcuts import retranslate_menus
 from .plotting import (
@@ -61,6 +63,9 @@ def set_theme(app, mode, persist=True):
             popup.set_theme(app.theme_mode)
         except RuntimeError:
             pass
+    overlay = getattr(app, "_onboarding_overlay", None)
+    if overlay is not None:
+        overlay.set_theme(app.theme_mode)
     app.redraw_all()
     app._resync_avg_band()
     app._update_window_title()
@@ -188,9 +193,121 @@ def retranslate(app):
     else:
         app._sync_toolbars()
     app._resync_avg_band()
+    overlay = getattr(app, "_onboarding_overlay", None)
+    if overlay is not None:
+        overlay.set_language(app.lang)
+
+
+def should_auto_show_onboarding(app):
+    """Allow one startup check and keep automated runs opt-in."""
+    from .project_io import _smoke_guard_active
+
+    skip = os.environ.get("TA_QT_SKIP_ONBOARDING", "").strip().lower()
+    offscreen = os.environ.get("QT_QPA_PLATFORM", "").strip().lower() == "offscreen"
+    return not (
+        getattr(app, "_onboarding_seen", False)
+        or getattr(app, "_onboarding_auto_checked", False)
+        or skip in {"1", "true", "yes", "on"}
+        or _smoke_guard_active()
+        or (offscreen and os.environ.get("TA_QT_FORCE_ONBOARDING") != "1")
+    )
+
+
+def maybe_schedule_onboarding(app):
+    """Schedule the first tour after the initial window layout settles."""
+    if not should_auto_show_onboarding(app):
+        return
+    from PySide6 import QtCore
+
+    app._onboarding_auto_checked = True
+
+    def show_if_ready():
+        if app.isVisible() and not app.isMinimized() and not app._onboarding_seen:
+            show_onboarding_overlay(app)
+
+    QtCore.QTimer.singleShot(80, app, show_if_ready)
+
+
+def is_onboarding_visible(app):
+    overlay = getattr(app, "_onboarding_overlay", None)
+    return overlay is not None and overlay.isVisible()
+
+
+def show_onboarding_overlay(app):
+    """Open the tour at step one and record that it has been seen."""
+    from .dialogs.onboarding_overlay import OnboardingOverlay
+
+    popup = getattr(app, "_quick_help_popup", None)
+    if popup is not None and popup.isVisible():
+        popup.hide_programmatic()
+    overlay = app._onboarding_overlay
+    if overlay is None:
+        overlay = OnboardingOverlay(app, lang=app.lang, theme_mode=app.theme_mode)
+        overlay.dismissed.connect(partial(hide_onboarding_overlay, app))
+        overlay.sample_requested.connect(partial(load_onboarding_sample, app))
+        overlay.shortcuts_requested.connect(partial(toggle_quick_help, app))
+        overlay.language_requested.connect(partial(toggle_language, app))
+        app._onboarding_overlay = overlay
+    if not overlay.isVisible():
+        for panel in (app.tr_panel, app.bl_panel):
+            legend = getattr(panel, "legend_window", None)
+            if legend is not None and legend.isVisible():
+                app._onboarding_hidden_legends.append(legend)
+                legend.hide()
+    overlay.sample_path = find_sample_csv_path()
+    overlay.set_step(0)
+    overlay.show()
+    sync_onboarding_overlay_geometry(app)
+    overlay.setFocus()
+    if not app._onboarding_seen:
+        app._onboarding_seen = True
+        prefs_mod.write_prefs(onboarding_seen=True)
+    return overlay
+
+
+def hide_onboarding_overlay(app, *, dispose=False):
+    """Close the tour and restore the floating legends it temporarily hid."""
+    overlay = getattr(app, "_onboarding_overlay", None)
+    if overlay is None:
+        return
+    overlay.hide()
+    if dispose:
+        app._onboarding_overlay = None
+        overlay.deleteLater()
+    elif app.isVisible() and not app.isMinimized():
+        for legend in app._onboarding_hidden_legends:
+            legend.show()
+    app._onboarding_hidden_legends.clear()
+
+
+def sync_onboarding_overlay_geometry(app):
+    if not is_onboarding_visible(app):
+        return
+    overlay = app._onboarding_overlay
+    overlay.setGeometry(app.rect())
+    overlay.set_sample_available(overlay.sample_path is not None and app.data.dataset is None)
+    overlay.reposition()
+    overlay.raise_()
+
+
+def load_onboarding_sample(app):
+    """Load the bundled synthetic data behind the open tour."""
+    if not is_onboarding_visible(app) or app.data.dataset is not None:
+        return
+    path = app._onboarding_overlay.sample_path
+    if path is not None:
+        app.load_paths([path], show_errors=False)
+        if app.data.dataset is not None:
+            app._mark_workspace_clean()
+    sync_onboarding_overlay_geometry(app)
+
+
 def toggle_quick_help(app, from_anchor_click=False):
     """Toggle the floating ? quick-reference card anchored below help_button."""
     from .dialogs.quick_help import QuickHelpPopup
+
+    if is_onboarding_visible(app):
+        hide_onboarding_overlay(app)
     popup = getattr(app, "_quick_help_popup", None)
     if popup is None:
         popup = QuickHelpPopup(
@@ -199,6 +316,9 @@ def toggle_quick_help(app, from_anchor_click=False):
             theme_mode=getattr(app, "theme_mode", "light"),
         )
         app._quick_help_popup = popup
+        sig = getattr(popup, "tour_requested", None)
+        if sig is not None and callable(getattr(sig, "connect", None)):
+            sig.connect(partial(show_onboarding_overlay, app))
     else:
         if from_anchor_click:
             if popup.consume_anchor_dismissal():
@@ -373,6 +493,7 @@ def redraw_all(app):
         if callable(sync_menus):
             sync_menus()
         app._update_status()
+        sync_onboarding_overlay_geometry(app)
         return
     if app.data.dataset is not getattr(app, "_hover_hint_dataset", None):
         reset_hover_hint(app)
@@ -647,6 +768,7 @@ def sync_toolbars(app):
     if callable(sync_menus):
         sync_menus()
     app._update_window_title()
+    sync_onboarding_overlay_geometry(app)
 
 
 def on_cmap_selected(app, name):

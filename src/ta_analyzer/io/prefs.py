@@ -26,6 +26,7 @@ ALLOWED_PREFS_KEYS = frozenset({
     "default_cmap",
     "plot_style",
     "show_legends",
+    "onboarding_seen",
     "last_open_dir",
     "last_project_dir",
     "last_export_dir",
@@ -48,6 +49,7 @@ _DEFAULT_USER_PREFS = {
     "default_cmap": "RdBu_r",
     "plot_style": "Original Modern",
     "show_legends": True,
+    "onboarding_seen": False,
     "last_open_dir": "",
     "last_project_dir": "",
     "last_export_dir": "",
@@ -190,6 +192,8 @@ def _sanitize_pref_value(key, val):
         return (True, cmap) if cmap is not None else (False, None)
     if key == "plot_style":
         return (True, val) if val in _PLOT_STYLES else (False, None)
+    if key == "onboarding_seen":
+        return (True, val) if isinstance(val, bool) else (False, None)
     if key == "show_legends":
         if isinstance(val, bool) or (isinstance(val, int) and val in (0, 1)):
             return (True, bool(val))
@@ -252,6 +256,10 @@ def sanitize_prefs(raw):
         raw_leg = raw["show_legends"]
         if isinstance(raw_leg, bool) or (isinstance(raw_leg, int) and raw_leg in (0, 1)):
             prefs["show_legends"] = bool(raw_leg)
+
+    accepted, seen = _sanitize_pref_value("onboarding_seen", raw.get("onboarding_seen"))
+    if accepted:
+        prefs["onboarding_seen"] = seen
 
     for dir_key in ("last_open_dir", "last_project_dir", "last_export_dir"):
         prefs[dir_key] = _sanitize_dir(raw.get(dir_key))

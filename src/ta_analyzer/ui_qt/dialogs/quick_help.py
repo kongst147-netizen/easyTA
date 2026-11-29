@@ -54,6 +54,7 @@ class QuickHelpPopup(QtWidgets.QFrame):
     """Floating 2x2 quick-reference card anchored to the top-right ? button."""
 
     OBJECT_NAME = "quick_help_popup"
+    tour_requested = QtCore.Signal()
 
     def __init__(self, parent=None, *, lang="EN", theme_mode="light"):
         super().__init__(parent, QtCore.Qt.Popup | QtCore.Qt.FramelessWindowHint)
@@ -84,6 +85,11 @@ class QuickHelpPopup(QtWidgets.QFrame):
         self.title_label = QtWidgets.QLabel("", self)
         self.title_label.setObjectName("quick_help_title")
         header.addWidget(self.title_label)
+        self.tour_button = QtWidgets.QToolButton(self)
+        self.tour_button.setObjectName("quick_help_tour_btn")
+        self.tour_button.setCursor(QtCore.Qt.PointingHandCursor)
+        self.tour_button.clicked.connect(self._request_tour)
+        header.addWidget(self.tour_button)
         header.addStretch(1)
 
         self.close_hint_label = QtWidgets.QLabel("", self)
@@ -180,6 +186,8 @@ class QuickHelpPopup(QtWidgets.QFrame):
         """Retranslate all group headers, badges, and descriptions."""
         self._lang = str(lang or "EN")
         self.title_label.setText(ui_text(self._lang, "quick_help_title"))
+        self.tour_button.setText(ui_text(self._lang, "quick_help_tour_btn"))
+        self.tour_button.setToolTip(ui_text(self._lang, "quick_help_tour_tip"))
         self.close_hint_label.setText(ui_text(self._lang, "quick_help_close_hint"))
         close_tip = ui_text(self._lang, "quick_help_close_tip")
         self.close_button.setToolTip(close_tip)
@@ -220,6 +228,18 @@ class QuickHelpPopup(QtWidgets.QFrame):
                 padding: 2px 7px;
                 font-family: %(MONO_FAMILY)s;
                 font-size: 8.5pt;
+            }
+            QToolButton#quick_help_tour_btn {
+                background: %(CHIP_BG)s;
+                color: %(ACCENT)s;
+                border: 1px solid %(CHIP_BORDER)s;
+                border-radius: 8px;
+                padding: 3px 8px;
+                font-size: 9pt;
+            }
+            QToolButton#quick_help_tour_btn:hover {
+                background: %(CHIP_ACTIVE_BG)s;
+                border-color: %(ACCENT)s;
             }
             QToolButton#quick_help_close_btn {
                 background: transparent;
@@ -321,6 +341,7 @@ class QuickHelpPopup(QtWidgets.QFrame):
             body_h = max(body_h, self._body.heightForWidth(inner_w))
         header_h = max(
             self.title_label.sizeHint().height(),
+            self.tour_button.sizeHint().height(),
             self.close_button.sizeHint().height(),
             self.close_hint_label.sizeHint().height(),
         )
@@ -378,6 +399,10 @@ class QuickHelpPopup(QtWidgets.QFrame):
             self.hide()
         finally:
             self._programmatic_hide = False
+
+    def _request_tour(self):
+        self.hide_programmatic()
+        self.tour_requested.emit()
 
     def clear_anchor_dismissal(self):
         """Clear any pending anchor-click dismissal timestamp."""

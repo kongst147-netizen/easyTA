@@ -1766,6 +1766,10 @@ class ProfilePanel(QtWidgets.QFrame):
             window.hide()
             return
         main = self.window()
+        overlay = getattr(main, "_onboarding_overlay", None)
+        if overlay is not None and overlay.isVisible():
+            window.hide()
+            return
         if (main is not None and main is not window
                 and (main.isMinimized() or not main.isVisible())):
             window.hide()

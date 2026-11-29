@@ -101,6 +101,9 @@ hiddenimports = [
     # Topic 7.3：特征峰动态位移与展宽追踪
     "ta_analyzer.core.peak_tracking",
     "ta_analyzer.ui_qt.dialogs.peak_tracking",
+    "ta_analyzer.ui_qt.dialogs.onboarding_layout",
+    "ta_analyzer.ui_qt.dialogs.onboarding_overlay",
+    "ta_analyzer.ui_qt.dialogs.quick_help",
 ]
 
 a = Analysis(

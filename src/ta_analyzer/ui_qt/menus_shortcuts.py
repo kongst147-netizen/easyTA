@@ -1191,9 +1191,13 @@ def _is_avg_pill_input(app, widget):
 def handle_key_press(app, event, watched=None):
     """Dispatch Esc, Enter, Delete, and arrow scanning when no modal/text input blocks."""
     from PySide6 import QtCore, QtWidgets
+    from .view_controller import is_onboarding_visible
 
     if QtWidgets.QApplication.activeModalWidget() is not None:
         return False
+    if is_onboarding_visible(app):
+        app._onboarding_overlay.handle_key_press(event)
+        return True
     key = event.key()
     mods = event.modifiers()
     focus = QtWidgets.QApplication.focusWidget() or watched
@@ -1250,6 +1254,7 @@ def handle_key_release(app, event, watched=None):
 
 def _make_shortcut_filter(app):
     from PySide6 import QtCore, QtWidgets
+    from .view_controller import is_onboarding_visible
 
     class _ShortcutEventFilter(QtCore.QObject):
         def __init__(self, host):
@@ -1262,6 +1267,9 @@ def _make_shortcut_filter(app):
             if etype == QtCore.QEvent.ShortcutOverride:
                 if QtWidgets.QApplication.activeModalWidget() is not None:
                     return False
+                if is_onboarding_visible(self._host):
+                    event.accept()
+                    return True
                 if is_text_input_focused():
                     mods = event.modifiers()
                     ctrl = bool(mods & QtCore.Qt.ControlModifier)
