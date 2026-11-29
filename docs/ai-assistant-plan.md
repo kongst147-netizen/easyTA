@@ -2,7 +2,7 @@
 
 更新于 2026-11-18。状态为计划中，接续动力学拟合首版。
 
-在 TA Data Viewer 中增加 DeepSeek AI 侧栏，将当前曲线、处理结果和相关处理记录组织成可预览的附件，辅助解释数据、比较结果和安排下一步验证。优先接通动力学拟合结果、曲线、区间平均、chirp 拟合和差分入口，再补充质量摘要、批处理汇总和热图选区。
+在 easyTA 中增加 DeepSeek AI 侧栏，将当前曲线、处理结果和相关处理记录组织成可预览的附件，辅助解释数据、比较结果和安排下一步验证。优先接通动力学拟合结果、曲线、区间平均、chirp 拟合和差分入口，再补充质量摘要、批处理汇总和热图选区。
 
 ## 动力学拟合前置阶段
 
@@ -75,12 +75,11 @@ AI 回答增加 **保存本次分析** 入口，先支持保存为本地 Markdow
 
 长期使用时，在 Windows 搜索并打开“编辑账户的环境变量”，在用户变量中新增 `DEEPSEEK_API_KEY` 并填入 Key。保存后重新打开用于启动软件的终端，再运行软件。
 
-测试时也可在 PowerShell 7.1 或更新版本中使用掩码输入。下面的设置作用于当前终端及其随后启动的进程。 [PowerShell 掩码输入](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.utility/read-host?view=powershell-7.6#-maskinput)
+测试时也可在 PowerShell 7.1 或更新版本中使用掩码输入。在仓库根目录运行以下命令，设置作用于当前终端及其随后启动的进程。 [PowerShell 掩码输入](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.utility/read-host?view=powershell-7.6#-maskinput)
 
 ```powershell
-Set-Location 'D:\data\Code\ta-data-viewer'
 $env:DEEPSEEK_API_KEY = Read-Host 'DeepSeek API Key' -MaskInput
 .\run_main.bat
 ```
 
-打包版同样从设置好环境变量的终端启动 `TA_Data_Viewer.exe`。联调结果通过侧栏连接状态、回复内容和错误提示确认，Key 由用户在本机输入。
+打包版同样从设置好环境变量的终端启动 `easyTA.exe`。联调结果通过侧栏连接状态、回复内容和错误提示确认，Key 由用户在本机输入。

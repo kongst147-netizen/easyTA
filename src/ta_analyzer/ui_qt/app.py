@@ -8,6 +8,7 @@ import numpy as np
 import pyqtgraph as pg
 from PySide6 import QtCore, QtGui, QtWidgets
 
+from .. import APP_NAME
 from ..core.data import Dataset
 from ..io import prefs as prefs_mod
 from ..io.sources import source_file_record
@@ -84,10 +85,8 @@ class QtApp(QtWidgets.QMainWindow):
     IMAGE_FILTER = "PNG images (*.png);;PDF (*.pdf);;SVG (*.svg)"
     PNG_FILTER = "PNG images (*.png)"
     PPTX_FILTER = "PowerPoint presentation (*.pptx)"
-    PROJECT_SAVE_FILTER = "TA Analyzer project (*.tas);;JSON files (*.json)"
-    PROJECT_OPEN_FILTER = (
-        "TA Analyzer project (*.tas);;JSON files (*.json);;All files (*.*)"
-    )
+    PROJECT_SAVE_FILTER = project_io.PROJECT_SAVE_FILTER
+    PROJECT_OPEN_FILTER = project_io.PROJECT_OPEN_FILTER
     UNDO_LIMIT = undo_mod.UNDO_LIMIT
 
     _ORIGIN_TRANSIENT_HRESULTS = origin_export.TRANSIENT_HRESULTS
@@ -1822,7 +1821,7 @@ def create_app(argv=None, theme_mode=None, lang=None, load_paths=None):
     app = QtWidgets.QApplication.instance()
     if app is None:
         app = QtWidgets.QApplication(list(sys.argv if argv is None else argv))
-        app.setApplicationName("TA Data Viewer")
+        app.setApplicationName(APP_NAME)
         app.setOrganizationName("TA Analyzer")
         try:
             app.setStyle("Fusion")

@@ -1,8 +1,10 @@
-# TA Data Viewer
+# easyTA
 
-TA Data Viewer 是用于瞬态吸收光谱的 Windows 桌面应用。它读取 CSV 和 UFS 数据，显示热图、动力学曲线和光谱，支持保存 `.tas` 项目及批量执行处理配方。
+easyTA 是用于瞬态吸收光谱的 Windows 桌面应用。它读取 CSV 和 UFS 数据，显示热图、动力学曲线和光谱，支持保存 `.tas` 项目及批量执行处理配方。
 
 [中文使用教程](docs/user-guide.md) · [English User Guide](docs/user-guide.en.md) · [合成 TA 样例](examples/synthetic-ta.csv)
+
+[下载 Windows x64 版](https://github.com/kongst147-netizen/easyTA/releases/latest)。解压完整 ZIP 后，双击 `easyTA.exe`。
 
 ## 短期计划
 
@@ -40,10 +42,10 @@ py -3.12 -m venv .venv
 安装上述依赖后，在仓库根目录运行以下命令。示例将 Windows 包写入仓库旁的独立输出目录。
 
 ```powershell
-.\.venv\Scripts\python.exe -B -I packaging\build.py "..\ta-data-viewer-dist"
+.\.venv\Scripts\python.exe -B -I packaging\build.py "..\easyTA-dist"
 ```
 
-省略最后一个参数时，产物写入 `dist\TA_Data_Viewer`。保留完整的 `TA_Data_Viewer` 目录，运行其中的 `TA_Data_Viewer.exe`。
+省略最后一个参数时，产物写入 `dist\easyTA`。保留完整的 `easyTA` 目录，运行其中的 `easyTA.exe`。
 
 ## 许可证
 

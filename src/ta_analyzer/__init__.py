@@ -1,4 +1,5 @@
 # -*- coding: utf-8 -*-
-"""TA Data Viewer desktop application."""
+"""easyTA desktop application."""
 
-__version__ = "3.9.0"
+APP_NAME = "easyTA"
+__version__ = "3.9.1"

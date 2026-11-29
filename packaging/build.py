@@ -2,11 +2,13 @@
 
 import os
 from pathlib import Path
+from runpy import run_path
 import subprocess
 import sys
 
 
 PROJECT_ROOT = Path(__file__).absolute().parents[1]
+APP_NAME = run_path(str(PROJECT_ROOT / "src/ta_analyzer/__init__.py"))["APP_NAME"]
 
 
 def main():
@@ -23,7 +25,7 @@ def main():
         cwd=PROJECT_ROOT, env=env, check=True,
     )
     subprocess.run(
-        [sys.executable, "-B", "-I", "packaging/copy_user_guides.py", str(output / "TA_Data_Viewer")],
+        [sys.executable, "-B", "-I", "packaging/copy_user_guides.py", str(output / APP_NAME)],
         cwd=PROJECT_ROOT, env=env, check=True,
     )
 

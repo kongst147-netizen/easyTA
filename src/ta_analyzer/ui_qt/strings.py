@@ -7,8 +7,11 @@ Use this table only for labels introduced by the v3.3.0 UI pass; keep the
 existing v1 strings in ``i18n.L`` untouched.
 """
 
+from .. import APP_NAME
+
 STRINGS = {
     "EN": {
+        "processing_log_title": f"{APP_NAME} - processing log",
         "save_plot_png": "Save Plot as PNG...",
         "copy_plot_image": "Copy Plot Image to Clipboard",
         "copy_plot_image_error": "Unable to copy the plot image:\n{error}",
@@ -636,6 +639,7 @@ STRINGS = {
         "quick_help_g4_d4": "2-item Difference or process menu",
     },
     "ZH": {
+        "processing_log_title": f"{APP_NAME} — 处理日志",
         "save_plot_png": "保存图表为 PNG…",
         "copy_plot_image": "复制图片到剪贴板",
         "copy_plot_image_error": "无法复制图表图片：\n{error}",

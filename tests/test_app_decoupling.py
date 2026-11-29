@@ -630,7 +630,7 @@ class _FakeApp:
         self._redo_action = _FakeAction()
         self._export_smoke_result = None
         self.controls_panel = _FakeControlsPanel()
-        self.window_title = "TA Data Viewer"
+        self.window_title = project_io.window_title_default()
         self.toasts = []
         self.origin_logs = []
         self.redraw_calls = 0
@@ -1028,8 +1028,12 @@ class DecoupledControllersUnitTests(unittest.TestCase):
             self.assertTrue(os.path.isfile(os.path.join(tmpdir, "full_log.txt")))
 
             log_txt = app._operation_log_text(full_csv)
+            self.assertEqual(log_txt.splitlines()[0], "easyTA - processing log")
             self.assertIn("synthetic-ta.csv", log_txt)
             self.assertIn("OPERATION JOURNAL", log_txt)
+            with mock.patch.object(app, "lang", "ZH"):
+                self.assertEqual(app._operation_log_text(full_csv).splitlines()[0],
+                                 "easyTA — 处理日志")
 
             # Round-trip full dataset CSV via core.data.parse_csv
             times, wl, mat = core_data.parse_csv(full_csv)
@@ -1065,6 +1069,7 @@ class DecoupledControllersUnitTests(unittest.TestCase):
                 self.assertIn("ppt/slides/slide1.xml", names)
                 self.assertIn("ppt/media/image1.png", names)
                 self.assertIn("ppt/media/image3.png", names)
+                self.assertIn(b"<Application>easyTA</Application>", zf.read("docProps/app.xml"))
 
             appended = app.export_plots_to_existing_ppt(ppt_path)
             self.assertEqual(appended, ppt_path)
@@ -1196,7 +1201,9 @@ class DecoupledControllersUnitTests(unittest.TestCase):
         self.assertEqual(app.data.files, [])
         self.assertIsNone(app.data.dataset)
         self.assertIsNone(app.project_path)
-        self.assertEqual(app.window_title, "TA Data Viewer")
+        self.assertEqual(app.window_title, "easyTA")
+        app.lang = "ZH"
+        self.assertEqual(project_io.update_window_title(app), "easyTA")
         self.assertEqual(app.pipeline, [])
         self.assertEqual(app.state.journal[-1]["op"], "new_project")
 

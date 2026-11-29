@@ -74,7 +74,7 @@ def ask_open_path(app, title, filters):
 def operation_log_text(app, output_path=None):
     """Human-readable record of everything that was done to the data."""
     table = L.get(app.lang) or L["EN"]
-    lines = [table["log_title"], "=" * 40, ""]
+    lines = [ui_text(app.lang, "processing_log_title"), "=" * 40, ""]
     lines.append("%s: %s" % (table["log_time"],
                              datetime.now().strftime("%Y-%m-%d %H:%M:%S")))
     if output_path:

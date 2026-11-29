@@ -4,8 +4,8 @@
 来源：v1 main.py:69-77（XML 命名空间常量与 ET 前缀注册）、80-303
 （_ppt_q / _png_dimensions / _ppt_slide_xml / _ppt_slide_rels /
 _ppt_new_package / _ppt_write_new / _ppt_append_slide）。
-函数体逐语句保留；本模块只新增 UTF-8 头、本 docstring、导入和 __all__，
-生成文件的内容由 tools/check_pptx_equivalence.py 与 v1 逐 ZIP 成员比对。
+文档属性使用当前软件名称。其他生成内容由 tools/check_pptx_equivalence.py
+与 v1 逐 ZIP 成员比对。
 """
 import os
 import re
@@ -14,6 +14,8 @@ import tempfile
 import zipfile
 import xml.etree.ElementTree as ET
 from datetime import datetime
+
+from .. import APP_NAME
 
 _P_NS = "http://schemas.openxmlformats.org/presentationml/2006/main"
 _A_NS = "http://schemas.openxmlformats.org/drawingml/2006/main"
@@ -162,8 +164,8 @@ def _ppt_new_package(images):
 <Relationships xmlns="{_PR_NS}"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme" Target="../theme/theme1.xml"/></Relationships>'''.encode()
     parts["ppt/theme/theme1.xml"] = f'''<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <a:theme xmlns:a="{_A_NS}" name="TA Analyzer"><a:themeElements><a:clrScheme name="Office"><a:dk1><a:sysClr val="windowText" lastClr="000000"/></a:dk1><a:lt1><a:sysClr val="window" lastClr="FFFFFF"/></a:lt1><a:dk2><a:srgbClr val="1F2937"/></a:dk2><a:lt2><a:srgbClr val="F8FAFC"/></a:lt2><a:accent1><a:srgbClr val="2563EB"/></a:accent1><a:accent2><a:srgbClr val="059669"/></a:accent2><a:accent3><a:srgbClr val="E11D48"/></a:accent3><a:accent4><a:srgbClr val="7C3AED"/></a:accent4><a:accent5><a:srgbClr val="D97706"/></a:accent5><a:accent6><a:srgbClr val="0891B2"/></a:accent6><a:hlink><a:srgbClr val="0563C1"/></a:hlink><a:folHlink><a:srgbClr val="954F72"/></a:folHlink></a:clrScheme><a:fontScheme name="Office"><a:majorFont><a:latin typeface="Aptos Display"/></a:majorFont><a:minorFont><a:latin typeface="Aptos"/></a:minorFont></a:fontScheme><a:fmtScheme name="Office"/></a:themeElements></a:theme>'''.encode()
-    parts["docProps/core.xml"] = f'''<?xml version="1.0" encoding="UTF-8" standalone="yes"?><cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>TA Analyzer plots</dc:title><dc:creator>TA Analyzer</dc:creator><dcterms:created xmlns:dcterms="http://purl.org/dc/terms/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:type="dcterms:W3CDTF">{datetime.now().isoformat()}</dcterms:created></cp:coreProperties>'''.encode()
-    parts["docProps/app.xml"] = b'''<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/extended-properties"><Application>TA Analyzer</Application><PresentationFormat>Widescreen</PresentationFormat><Slides>1</Slides></Properties>'''
+    parts["docProps/core.xml"] = f'''<?xml version="1.0" encoding="UTF-8" standalone="yes"?><cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>{APP_NAME} plots</dc:title><dc:creator>{APP_NAME}</dc:creator><dcterms:created xmlns:dcterms="http://purl.org/dc/terms/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:type="dcterms:W3CDTF">{datetime.now().isoformat()}</dcterms:created></cp:coreProperties>'''.encode()
+    parts["docProps/app.xml"] = f'''<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/extended-properties"><Application>{APP_NAME}</Application><PresentationFormat>Widescreen</PresentationFormat><Slides>1</Slides></Properties>'''.encode()
     for idx, image in enumerate(images, 1):
         parts[f"ppt/media/image{idx}.png"] = image
     return parts

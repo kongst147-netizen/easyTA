@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Run the TA Data Viewer desktop application or command-line interface."""
+"""Run the easyTA desktop application or command-line interface."""
 import os
 import sys
 

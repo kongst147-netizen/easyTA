@@ -1,4 +1,4 @@
-# TA Data Viewer direct dependencies for Windows x64 and CPython 3.12.
+# easyTA direct dependencies for Windows x64 and CPython 3.12.
 # Install requirements-lock.txt to reproduce the tested environment.
 # GUI / 交互绘图（.venv 实际安装 PySide6-Essentials，无 PySide6 元包）
 PySide6-Essentials==6.10.3

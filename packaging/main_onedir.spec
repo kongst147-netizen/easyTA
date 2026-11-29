@@ -1,5 +1,5 @@
 # -*- mode: python ; coding: utf-8 -*-
-"""TA Analyzer v3 final folder build (PyInstaller onedir, B6).
+"""easyTA v3 final folder build (PyInstaller onedir, B6).
 
 B6 删除 Tk 层后本 spec 只服务 PySide6 Qt 应用（默认入口 Qt；--tk 已移除）。
 原包体积目标 ≤120 MB，动力学拟合版本增加 SciPy 及其运行库：
@@ -31,9 +31,11 @@ import glob
 import os
 from importlib.metadata import distribution
 from pathlib import Path
+from runpy import run_path
 
 project_root = Path(SPECPATH).parent
 src = project_root / "src"
+app_name = run_path(str(src / "ta_analyzer" / "__init__.py"))["APP_NAME"]
 icon = src / "ta_analyzer" / "assets" / "ta_icon.ico"
 scipy_dist = distribution("scipy")
 scipy_license = scipy_dist.locate_file(f"scipy-{scipy_dist.version}.dist-info/LICENSE.txt")
@@ -192,7 +194,7 @@ exe = EXE(
     a.scripts,
     [],
     exclude_binaries=True,
-    name="TA_Data_Viewer",
+    name=app_name,
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
@@ -208,5 +210,5 @@ coll = COLLECT(
     a.datas,
     strip=False,
     upx=False,
-    name="TA_Data_Viewer",
+    name=app_name,
 )

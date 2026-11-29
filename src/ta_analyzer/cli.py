@@ -10,6 +10,7 @@ import json
 import os
 import sys
 
+from . import APP_NAME
 from .core import batch as batch_core
 from .core.data import Dataset, write_dataset_csv
 from .core.kernel import (ensure_not_source_file, pipeline_step_summary,
@@ -28,7 +29,7 @@ def load_recipe_payload(path):
     with open(path, "r", encoding="utf-8") as handle:
         payload = json.load(handle)
     if not isinstance(payload, dict) or payload.get("format") != "TA Analyzer Project":
-        raise ValueError("Not a TA Analyzer project: %s" % path)
+        raise ValueError(f"Not an {APP_NAME} project: {path}")
     return payload, os.path.dirname(os.path.abspath(path))
 
 

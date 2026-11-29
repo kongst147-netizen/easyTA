@@ -19,6 +19,7 @@ import json
 import os
 from datetime import datetime
 
+from .. import APP_NAME
 from . import averages
 from .data import Dataset, write_dataset_csv
 from .kernel import (PIPELINE_OP_LABELS, VIEW_OPS, ensure_not_source_file,
@@ -1107,8 +1108,7 @@ def validate_recipe(payload):
     if not isinstance(payload, dict):
         raise ValueError("A batch recipe must be a JSON object.")
     if payload.get("format") != RECIPE_FORMAT:
-        raise ValueError("Not a TA Analyzer batch recipe: %r"
-                         % (payload.get("format"),))
+        raise ValueError(f"Not an {APP_NAME} batch recipe: {payload.get('format')!r}")
     try:
         version = int(payload.get("version") or 0)
     except (TypeError, ValueError):

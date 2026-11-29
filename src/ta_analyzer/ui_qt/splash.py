@@ -17,7 +17,8 @@ ui_qt.app / 构造主窗口，主窗口 show() 后关闭画面。
 import os
 import sys
 
-APP_NAME = "TA Data Viewer"
+from .. import APP_NAME
+
 ORG_NAME = "TA Analyzer"
 SPLASH_DISABLE_ENV = "TA_QT_NO_SPLASH"
 SPLASH_SIZE = (460, 170)

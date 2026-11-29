@@ -7,6 +7,7 @@ from datetime import datetime
 
 import numpy as np
 
+from .. import APP_NAME
 from ..core import batch as batch_core
 from ..core import journal as journal_core
 from ..core.data import Dataset
@@ -22,9 +23,8 @@ from .strings import ui_text
 UNIT_OD = 1.0
 UNIT_MOD = 1000.0
 
-PROJECT_SAVE_FILTER = "TA Analyzer project (*.tas);;JSON files (*.json)"
-PROJECT_OPEN_FILTER = ("TA Analyzer project (*.tas);;JSON files (*.json);;"
-                       "All files (*.*)")
+PROJECT_SAVE_FILTER = f"{APP_NAME} project (*.tas);;JSON files (*.json)"
+PROJECT_OPEN_FILTER = PROJECT_SAVE_FILTER + ";;All files (*.*)"
 
 _UNSET = object()
 _SMOKE_GUARD_ENV_VARS = (
@@ -37,14 +37,10 @@ _SMOKE_GUARD_ENV_VARS = (
 
 def window_title_default():
     """Return the default main-window title."""
-    return "TA Data Viewer"
+    return APP_NAME
 
 
 def _base_window_title(app):
-    lang = getattr(app, "lang", "EN")
-    if lang == "ZH":
-        table = L.get("ZH") or L["EN"]
-        return table["title"]
     getter = getattr(app, "_window_title_default", None)
     return getter() if callable(getter) else window_title_default()
 
@@ -860,7 +856,7 @@ def open_project(app, path=None, show_notes=True):
         with open(path, "r", encoding="utf-8") as handle:
             payload = json.load(handle)
         if payload.get("format") != "TA Analyzer Project":
-            raise ValueError("This file is not a TA Analyzer project.")
+            raise ValueError(f"This file is not an {APP_NAME} project.")
     except Exception as exc:        # noqa: BLE001
         from PySide6 import QtWidgets
 

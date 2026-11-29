@@ -1,6 +1,6 @@
 # 主菜单栏 7 栏重构短期计划
 
-更新于 2026-11-29。状态为**已实施**（已完成 **7 栏顶层菜单架构**、中英文教程同步与契约 / 无 Qt 控制器定向测试；离屏 Qt 集成用例已合入 [tests/test_menu_bar_redesign.py](../tests/test_menu_bar_redesign.py)，待具备 PySide6 运行时的本机环境实跑验收）。仓库位于 `D:\data\Code\ta-data-viewer`。 [总体顺序](../README.md) · [中文使用教程](user-guide.md) · [AI 助手计划](ai-assistant-plan.md)
+更新于 2026-11-29。状态为**已实施**（已完成 **7 栏顶层菜单架构**、中英文教程同步、契约 / 无 Qt 控制器定向测试和 [离屏 Qt 集成验证](../tests/test_menu_bar_redesign.py)）。 [总体顺序](../README.md) · [中文使用教程](user-guide.md) · [AI 助手计划](ai-assistant-plan.md)
 
 将当前随版本演进堆叠而成的 5 栏菜单（`文件 | 处理流水线 | 分析 | 保留曲线 | 设置`）重构为符合**通用桌面直觉 + 瞬态吸收（TA）科研工作流**的 **7 栏架构**：
 

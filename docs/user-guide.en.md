@@ -1,4 +1,4 @@
-# TA Data Viewer User Guide
+# easyTA User Guide
 
 [简体中文](user-guide.md)
 
@@ -6,7 +6,7 @@ Use a synthetic transient absorption (TA) sample to learn how to read a heatmap,
 
 ## Getting started
 
-If you received the Windows ZIP, extract the entire folder and double-click `TA_Data_Viewer.exe`. If you have the repository and its development environment, double-click `run_main.bat` in the repository root.
+If you received the Windows ZIP, extract the entire folder and double-click `easyTA.exe`. If you have the repository and its development environment, double-click `run_main.bat` in the repository root.
 
 On first launch, a six-step tour highlights the data controls, heatmap, kinetics, spectrum, menu bar, and status bar in order. Click **中 / EN** in the upper right of the tour card to change the interface language and stay on the current step. If the workspace is empty, click **Load Sample Data** in step 1 to follow along with the plots. Move between steps with **Previous**, **Next**, the progress dots, or the arrow keys. Press `Esc` or click **Skip** or **Start Using** to exit. To revisit the tour anytime, open the quick reference with `?` or `F1` and click **Interface Tour** at the top.
 

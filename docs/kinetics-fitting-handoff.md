@@ -1,6 +1,6 @@
-# TA Data Viewer 动力学拟合与 AI 助手交接
+# easyTA 动力学拟合与 AI 助手交接
 
-更新于 2026-11-18。仓库位于 `D:\data\Code\ta-data-viewer`，当前分支为 `main`。动力学拟合已实现并打包，DeepSeek 助手处于计划阶段。现有实现和计划文档都在当前工作区，包含未提交修改和新增文件。新对话在同一目录接续，先用 `git status --short` 核对状态。 [总体顺序](../README.md) · [AI 助手计划](ai-assistant-plan.md)
+更新于 2026-11-18。动力学拟合已实现并打包，DeepSeek 助手处于计划阶段。新对话在仓库根目录接续，可先用 `git status --short` 核对状态。 [总体顺序](../README.md) · [AI 助手计划](ai-assistant-plan.md)
 
 ## 当前拟合版本
 
@@ -33,7 +33,7 @@
 ## 验证与交付
 
 - 6 项数值测试已通过，覆盖 1–3 指数、边界与固定参数、高斯 IRF、权重和自由 t₀。源码版的离屏 Qt 验证覆盖模型公式、预览隐藏、浅色与深色、比较、主图叠加、删除及撤销重做、CSV 导出和 `.tas` 保存重开。 [数值测试](../tests/test_kinetics.py)
-- 最新发行位于 `outputs\kinetics-layout-release`。ZIP 共 1083 个文件，85,345,289 字节，已校验 CRC、核对包内模块与源码，并验证 Windows EXE 离屏启动及退出。 [Windows ZIP](../outputs/kinetics-layout-release/TA_Data_Viewer.zip)
+- 当时的动力学拟合包已校验 ZIP 完整性，并验证 Windows EXE 离屏启动及退出。当前 Windows 下载见 [GitHub Releases](https://github.com/kongst147-netizen/easyTA/releases/latest)。
 - 用仓库的合成样例验收后续附件时，可沿用 550 nm 的背景扣减基线。扣减前三条光谱的平均背景后，四个负延迟点（−5、−3、−1、−0.5 ps）的均值由 0.130 mOD 变为 0.000 mOD。 [合成 TA](../examples/synthetic-ta.csv) · [背景扣减项目](../examples/background-subtraction.tas)
 
 在仓库根目录使用以下命令启动源码版、运行测试或生成 Windows 包。

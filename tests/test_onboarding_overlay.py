@@ -273,6 +273,7 @@ class OnboardingOffscreenTests(unittest.TestCase):
                 self.assertEqual(prefs.load_user_prefs()["lang"], lang)
                 self.assertEqual(language_button.text(), "EN")
             window.set_theme(theme_mode, persist=False)
+            self.assertEqual(window.windowTitle(), "easyTA")
             for size in ((1040, 743), (1280, 820), (1700, 960)):
                 window.resize(*size)
                 qapp.processEvents()
