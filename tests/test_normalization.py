@@ -1090,13 +1090,16 @@ class NormalizationQtUITests(unittest.TestCase):
             self.assertTrue(win.tr_panel._norm_region.isVisible())
             self.assertFalse(win.tr_panel._norm_line.isVisible())
 
-            # Test linlog and log scale + dark theme + ZH retranslate
-            win._on_tr_scale_action("log")
+            # Switch through the toolbar and verify the guide stays visible.
+            scale_combo = win.tr_panel.scale_combo
+            log_index = scale_combo.findData("log")
+            self.assertGreaterEqual(log_index, 0)
+            scale_combo.setCurrentIndex(log_index)
             self._qt_app.processEvents()
             self.assertTrue(win.tr_panel._norm_region.isVisible())
-            win._on_theme_action("Dark")
+            win.set_theme("dark", persist=False)
             self._qt_app.processEvents()
-            win.set_language("ZH")
+            win.set_language("ZH", persist=False)
             self._qt_app.processEvents()
             self.assertEqual(win.tr_panel.norm_button.text(), "归一化")
             self.assertEqual(win.controls_panel.chirp_button.text(), "Chirp 校正…")
@@ -1104,6 +1107,7 @@ class NormalizationQtUITests(unittest.TestCase):
             self._qt_app.processEvents()
             self.assertTrue(win.tr_panel._norm_line.isVisible())
         finally:
+            win.new_project(confirm=False)
             win.close()
 
     def test_normalization_range_dialog(self):
