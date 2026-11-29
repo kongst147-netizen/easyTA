@@ -106,15 +106,22 @@ def current_curve_recipe(app, which):
 def curve_recipe_with_factor(app, recipe):
     """Attach active normalization factor/reference to a curve recipe if active."""
     which = recipe["profile"]
+    if not app._norm_active(which):
+        return recipe
     if which == "bl":
         factor = app._spectrum_norm_factor()
     else:
-        factor = (app._curve_norm_scale("tr", None, None, None)
-                  if app._norm_active("tr") else None)
+        factor = app._curve_norm_factor("tr", None)
     if factor is None:
         return recipe
-    return {**recipe, "factor": factor,
-            "normalization_reference": app._norm_state(which)["coordinate"]}
+    state = app._norm_state(which)
+    return {
+        **recipe,
+        "factor": float(factor),
+        "normalization_reference": state.get("coordinate"),
+        "normalization_mode": state.get("mode"),
+        "normalization_sign": state.get("sign_mode"),
+    }
 
 
 def rebuild_retained_curves(app):
@@ -237,6 +244,7 @@ def remove_current_kinetics(app):
     """Hide the current TR curve from the plot."""
     app._push_undo("Hide Current Kinetics")
     app.view.show_current_tr = False
+    app.retained.tr_hidden.add(CURRENT_CURVE_KEY)
     if app.data.dataset is not None:
         app.redraw_tr()
     app._update_window_title()
@@ -246,6 +254,7 @@ def remove_current_spectrum(app):
     """Hide the current BL curve from the plot."""
     app._push_undo("Hide Current Spectrum")
     app.view.show_current_bl = False
+    app.retained.bl_hidden.add(CURRENT_CURVE_KEY)
     if app.data.dataset is not None:
         app.redraw_bl()
     app._update_window_title()
@@ -268,6 +277,7 @@ def remove_retained_kinetics_at(app, index, undo_label, operation):
     app.retained.tr_selected.discard(label)
     app.retained.tr_hidden.discard(label)
     app._drop_norm_scale("tr", label)
+    app._sync_recorded_norm_factors("tr")
     app._journal("retain", operation,
                  "Removed retained kinetics %s" % label,
                  {"label": label})
@@ -318,12 +328,16 @@ def show_all_curves(app, _checked=False):
 def clear_retained_kinetics(app, _checked=False):
     """Clear all retained kinetics curves."""
     count = len(app.retained.curves)
+    old_labels = [str(lbl) for _t, _v, lbl in app.retained.curves]
     app._push_undo("Clear Retained Kinetics")
     app.retained.curves = []
     app.retained.tr_origins = {}
     app.retained.recipes["tr"].clear()
     app.retained.tr_selected.clear()
     app.retained.tr_hidden.clear()
+    for lbl in old_labels:
+        app._drop_norm_scale("tr", lbl)
+    app._sync_recorded_norm_factors("tr")
     if count:
         app._journal("retain", "clear_kinetics",
                      "Cleared %d retained kinetics" % count,
@@ -390,6 +404,7 @@ def remove_selected_retained_curves(app, which):
             remaining.append(item)
     if kinetics:
         app.retained.curves = remaining
+        app._sync_recorded_norm_factors("tr")
         if app.data.dataset is not None:
             app.redraw_tr()
     else:
@@ -523,14 +538,26 @@ def on_legend_hidden(app, which, label, hidden):
     """Toggle curve visibility from legend checkbox."""
     hidden_set = (app.retained.tr_hidden if which == "tr"
                   else app.retained.bl_hidden)
-    if hidden:
-        hidden_set.add(str(label))
+    key_str = str(label)
+    is_hidden = bool(hidden)
+    if is_hidden:
+        hidden_set.add(key_str)
     else:
-        hidden_set.discard(str(label))
+        hidden_set.discard(key_str)
+    if key_str == CURRENT_CURVE_KEY:
+        if which == "tr":
+            app.view.show_current_tr = not is_hidden
+        else:
+            app.view.show_current_bl = not is_hidden
     if which == "tr":
         app.redraw_tr()
     else:
         app.redraw_bl()
+    if key_str == CURRENT_CURVE_KEY:
+        sync = getattr(app, "_sync_toolbars", None)
+        if callable(sync):
+            sync()
+        app._update_window_title()
 
 
 def on_legend_selected(app, which, label, selected):
@@ -895,7 +922,21 @@ def on_avg_band_changed(app, which, lo, hi):
         return
 
     if target_panel is not None and hasattr(target_panel, "set_avg_preview"):
-        target_panel.set_avg_preview(product["x"], product["y"], app.state)
+        target_which = "tr" if which == "bl" else "bl"
+        norm_state = (app._norm_state(target_which)
+                      if hasattr(app, "_norm_state") else None)
+        if (normalization_mod.is_active(norm_state)
+                and norm_state.get("live", False)
+                and norm_state.get("scope") == normalization_mod.SCOPE_ALL):
+            raw_disp = (np.asarray(product["y"], dtype=float)
+                        * float(app.view.unit_scale))
+            scaled_y, _factor = normalization_mod.apply_curve(
+                norm_state, raw_disp, product["x"],
+                "__avg_preview__", app.view.unit_scale)
+            target_panel.set_avg_preview(
+                product["x"], scaled_y, app.state, y_is_display=True)
+        else:
+            target_panel.set_avg_preview(product["x"], product["y"], app.state)
     info, tip = _format_avg_info(app, which, source_ds, lo, hi, int(product["points"]))
     if source_panel is not None and hasattr(source_panel, "set_avg_pill_status"):
         source_panel.set_avg_pill_status(info, valid=True, tooltip=tip)

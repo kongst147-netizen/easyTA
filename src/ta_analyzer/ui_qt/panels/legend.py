@@ -17,11 +17,11 @@
 """
 from PySide6 import QtCore, QtGui, QtWidgets
 
+from .legend_geometry import FLOATING_MARGIN, HEADER_HEIGHT, clamp_drag_pos
+
 # 浮窗四周留给阴影的透明边距（ProfilePanel 定位时按此偏移）。
-FLOATING_MARGIN = 12
 CARD_RADIUS_FLOAT = 12
 CARD_RADIUS_EMBED = 9
-HEADER_HEIGHT = 24
 ROW_HEIGHT = 26
 VALUE_FONT_POINT = 9.0
 UNIT_FONT_POINT = 8.0
@@ -393,6 +393,7 @@ class _LegendRow(QtWidgets.QWidget):
     hidden_requested = QtCore.Signal(str, bool)
     selection_requested = QtCore.Signal(str, bool)
     export_requested = QtCore.Signal(str)
+    hover_changed = QtCore.Signal(bool)
 
     def __init__(self, entry, colors, parent=None, value_column=0):
         super().__init__(parent)
@@ -447,11 +448,13 @@ class _LegendRow(QtWidgets.QWidget):
     def enterEvent(self, event):
         self._hover = True
         self.update()
+        self.hover_changed.emit(True)
         super().enterEvent(event)
 
     def leaveEvent(self, event):
         self._hover = False
         self.update()
+        self.hover_changed.emit(False)
         super().leaveEvent(event)
 
     def mousePressEvent(self, event):
@@ -551,6 +554,7 @@ class LegendWidget(QtWidgets.QFrame):
     current_context_requested = QtCore.Signal(str, QtCore.QPoint)
     entries_changed = QtCore.Signal()
     close_requested = QtCore.Signal()
+    hover_hint_changed = QtCore.Signal(str)
 
     def __init__(self, parent=None, *, manage_retained=False):
         super().__init__(parent)
@@ -560,6 +564,7 @@ class LegendWidget(QtWidgets.QFrame):
         self.setMouseTracking(True)
         self.setMinimumSize(*LEGEND_MIN_SIZE)
         self._rows = {}
+        self._last_hover_hint = ""
         self._manage_retained = manage_retained
         self.manage_current = False
         self._spec = None
@@ -661,6 +666,26 @@ class LegendWidget(QtWidgets.QFrame):
             row[0].set_colors(self._colors)
         self.update()
 
+    def _emit_hover_hint(self, hint):
+        hint = str(hint or "")
+        if hint != self._last_hover_hint:
+            self._last_hover_hint = hint
+            self.hover_hint_changed.emit(hint)
+
+    def clear_hover_hint_cache(self):
+        """Reset cached hover hint so the next hover re-emits cleanly."""
+        self._last_hover_hint = ""
+
+    def _on_row_hover_changed(self, hovered):
+        if hovered:
+            self._emit_hover_hint("hint_legend_row")
+            return
+        for row_tuple in self._rows.values():
+            if getattr(row_tuple[0], "_hover", False):
+                self._emit_hover_hint("hint_legend_row")
+                return
+        self._emit_hover_hint("")
+
     def clear(self):
         while self._rows_layout.count():
             item = self._rows_layout.takeAt(0)
@@ -672,6 +697,7 @@ class LegendWidget(QtWidgets.QFrame):
                 widget.setParent(None)
                 widget.deleteLater()
         self._rows = {}
+        self._emit_hover_hint("")
 
     def set_entries(self, entries):
         """entries: [(key, text, color, hidden, selected, is_current, tip)]。
@@ -688,6 +714,7 @@ class LegendWidget(QtWidgets.QFrame):
             row.hidden_requested.connect(self.hidden_toggled.emit)
             row.selection_requested.connect(self.selection_toggled.emit)
             row.export_requested.connect(self.export_requested.emit)
+            row.hover_changed.connect(self._on_row_hover_changed)
             if (entry[5] and self.manage_current
                     or not entry[5] and self._manage_retained):
                 context = (self.current_context_requested if entry[5]
@@ -755,6 +782,26 @@ class LegendWidget(QtWidgets.QFrame):
             painter.drawLine(QtCore.QPointF(8.0, y),
                              QtCore.QPointF(self.width() - 8.0, y))
 
+    def _move_floating_window(self, global_pos):
+        window = self.window()
+        if (window is None or self._drag_origin is None
+                or self._drag_window_pos is None):
+            return
+        delta = global_pos - self._drag_origin
+        target = self._drag_window_pos + delta
+        screens = QtGui.QGuiApplication.screens() or []
+        screen_rects = [s.availableGeometry().getRect() for s in screens]
+        size = window.size()
+        cx, cy = clamp_drag_pos(
+            (target.x(), target.y()),
+            (size.width(), size.height()),
+            (global_pos.x(), global_pos.y()),
+            screen_rects,
+            margin=FLOATING_MARGIN,
+            header_height=HEADER_HEIGHT,
+        )
+        window.move(cx, cy)
+
     def eventFilter(self, watched, event):
         """抓取条拖动窗口（装在 header 上：子控件忽略的事件会冒泡到这里）。"""
         if self._floating and watched is self._header:
@@ -765,13 +812,19 @@ class LegendWidget(QtWidgets.QFrame):
                 self._drag_window_pos = self.window().pos()
                 return True
             if kind == QtCore.QEvent.MouseMove and self._drag_origin is not None:
-                delta = event.globalPosition().toPoint() - self._drag_origin
-                self.window().move(self._drag_window_pos + delta)
+                if not (event.buttons() & QtCore.Qt.LeftButton):
+                    self._drag_origin = None
+                    self._drag_window_pos = None
+                    return False
+                self._move_floating_window(event.globalPosition().toPoint())
                 return True
-            if kind == QtCore.QEvent.MouseButtonRelease:
+            if kind in (QtCore.QEvent.MouseButtonRelease,
+                        QtCore.QEvent.Hide,
+                        QtCore.QEvent.WindowDeactivate):
                 self._drag_origin = None
                 self._drag_window_pos = None
-                return True
+                if kind == QtCore.QEvent.MouseButtonRelease:
+                    return True
         return super().eventFilter(watched, event)
 
     def mousePressEvent(self, event):
@@ -781,11 +834,26 @@ class LegendWidget(QtWidgets.QFrame):
 
     def mouseMoveEvent(self, event):
         if self._drag_origin is not None:
-            delta = event.globalPosition().toPoint() - self._drag_origin
-            self.window().move(self._drag_window_pos + delta)
+            if not (event.buttons() & QtCore.Qt.LeftButton):
+                self._drag_origin = None
+                self._drag_window_pos = None
+            else:
+                self._move_floating_window(event.globalPosition().toPoint())
         event.accept()
 
     def mouseReleaseEvent(self, event):
         self._drag_origin = None
         self._drag_window_pos = None
         event.accept()
+
+    def leaveEvent(self, event):
+        for row_tuple in self._rows.values():
+            row_tuple[0]._hover = False
+        self._emit_hover_hint("")
+        super().leaveEvent(event)
+
+    def hideEvent(self, event):
+        for row_tuple in self._rows.values():
+            row_tuple[0]._hover = False
+        self._emit_hover_hint("")
+        super().hideEvent(event)

@@ -21,12 +21,14 @@ import pyqtgraph as pg
 from .. import icons
 from ..i18n import t
 from ..plotting import (apply_plot_style, axis_band_at,
-                        invalidate_scene_rects, normalize_time_scale,
-                        retained_color, wheel_zoom_axes, zoom_interval)
+                        invalidate_scene_rects, item_scene_rects,
+                        normalize_time_scale, retained_color, wheel_zoom_axes,
+                        zoom_interval)
 from ..state import CURRENT_CURVE_KEY
 from ..strings import ui_text
 from .legend import (FLOATING_MARGIN, LEGEND_MIN_SIZE,
                      LegendWidget, _LegendLabel)  # noqa: F401
+from .legend_geometry import resolve_floating_legend_pos
 
 PANEL_MIN_SIZE = (420, 260)
 
@@ -65,16 +67,30 @@ class PickPlotWidget(pg.PlotWidget):
     pressed = QtCore.Signal(object)      # scene pos（QPointF）
     dragged = QtCore.Signal(object)
     released = QtCore.Signal(object)
+    press_cancelled = QtCore.Signal()
     clicked = QtCore.Signal(object)
+    pan_pressed = QtCore.Signal(object)
+    pan_dragged = QtCore.Signal(object)
+    pan_released = QtCore.Signal(object)
     hovered = QtCore.Signal(object)
     pointer_left = QtCore.Signal()
     double_clicked = QtCore.Signal(object)   # scene pos -> 双击坐标轴编辑范围
     wheel_zoomed = QtCore.Signal(object, float, object)  # scene_pos, steps, modifiers
 
+    # Class-level defaults so overridden event()/viewportEvent() triggered during
+    # QGraphicsView/PlotWidget base construction never see missing attributes.
+    _pressed = False
+    _mid_pressed = False
+    _press_pos = None
+    _moved = False
+    _press_seq = 0
+    _last_press_time = 0.0
+
     def __init__(self, parent=None, axis_items=None):
         super().__init__(parent=parent, axisItems=axis_items)
         self.setMouseTracking(True)
         self._pressed = False
+        self._mid_pressed = False
         self._press_pos = None
         self._moved = False
         self._press_seq = 0
@@ -83,20 +99,82 @@ class PickPlotWidget(pg.PlotWidget):
     def _scene_pos(self, event):
         return self.mapToScene(event.position().toPoint())
 
-    def mousePressEvent(self, event):
-        self._pressed = event.button() == QtCore.Qt.LeftButton
-        self._press_pos = event.position()
+    def _cancel_mid_pan(self, scene_pos=None):
+        if not getattr(self, "_mid_pressed", False):
+            return
+        self._mid_pressed = False
+        self.pan_released.emit(scene_pos)
+
+    def _cancel_left_press(self):
+        if not getattr(self, "_pressed", False):
+            return
+        self._pressed = False
         self._moved = False
-        if self._pressed:
+        self.press_cancelled.emit()
+
+    def event(self, ev):
+        if ev.type() in (
+            QtCore.QEvent.UngrabMouse,
+            QtCore.QEvent.WindowDeactivate,
+            QtCore.QEvent.Hide,
+            QtCore.QEvent.FocusOut,
+        ):
+            if getattr(self, "_mid_pressed", False):
+                self._cancel_mid_pan(None)
+            if getattr(self, "_pressed", False):
+                self._cancel_left_press()
+        return super().event(ev)
+
+    def viewportEvent(self, ev):
+        if ev.type() in (
+            QtCore.QEvent.UngrabMouse,
+            QtCore.QEvent.WindowDeactivate,
+            QtCore.QEvent.Hide,
+        ):
+            if getattr(self, "_mid_pressed", False):
+                self._cancel_mid_pan(None)
+            if getattr(self, "_pressed", False):
+                self._cancel_left_press()
+        return super().viewportEvent(ev)
+
+    def mousePressEvent(self, event):
+        if event.button() == QtCore.Qt.MiddleButton:
+            if self._pressed:
+                event.accept()
+                return
+            self._mid_pressed = True
+            event.accept()
+            self.pan_pressed.emit(self._scene_pos(event))
+            return
+        if self._mid_pressed:
+            event.accept()
+            return
+        is_left = event.button() == QtCore.Qt.LeftButton
+        if is_left:
+            self._pressed = True
+            self._press_pos = event.position()
+            self._moved = False
             self._press_seq += 1
             self._last_press_time = time.monotonic()
         super().mousePressEvent(event)
-        if self._pressed:
+        if is_left:
             self.pressed.emit(self._scene_pos(event))
 
     def mouseMoveEvent(self, event):
         pos = self._scene_pos(event)
+        if self._mid_pressed:
+            if not (event.buttons() & QtCore.Qt.MiddleButton):
+                self._cancel_mid_pan(pos)
+            else:
+                event.accept()
+                self.pan_dragged.emit(pos)
+                return
         if self._pressed:
+            if not (event.buttons() & QtCore.Qt.LeftButton):
+                self._cancel_left_press()
+                super().mouseMoveEvent(event)
+                self.hovered.emit(pos)
+                return
             if self._press_pos is not None:
                 delta = event.position() - self._press_pos
                 if abs(delta.x()) + abs(delta.y()) > 2:
@@ -108,7 +186,20 @@ class PickPlotWidget(pg.PlotWidget):
             self.hovered.emit(pos)
 
     def mouseReleaseEvent(self, event):
+        if event.button() == QtCore.Qt.MiddleButton:
+            if self._mid_pressed:
+                self._mid_pressed = False
+                event.accept()
+                self.pan_released.emit(self._scene_pos(event))
+            else:
+                event.accept()
+            return
+        if self._mid_pressed:
+            event.accept()
+            return
         super().mouseReleaseEvent(event)
+        if event.button() != QtCore.Qt.LeftButton:
+            return
         was_pressed = self._pressed
         moved = self._moved
         self._pressed = False
@@ -123,6 +214,17 @@ class PickPlotWidget(pg.PlotWidget):
         self.pointer_left.emit()
 
     def mouseDoubleClickEvent(self, event):
+        if self._mid_pressed:
+            event.accept()
+            return
+        if event.button() == QtCore.Qt.MiddleButton:
+            if self._pressed:
+                event.accept()
+                return
+            self._mid_pressed = True
+            event.accept()
+            self.pan_pressed.emit(self._scene_pos(event))
+            return
         if event.button() != QtCore.Qt.LeftButton:
             super().mouseDoubleClickEvent(event)
             return
@@ -154,6 +256,9 @@ class ProfilePanel(QtWidgets.QFrame):
     HAS_STYLE = False
     HAS_SYNC_SCALE = False
     ENTRY_WIDTH = 6
+    SEL_DEFAULT_TEXT = "000.00"
+    SEL_MIN_WIDTH = 56
+    SEL_MAX_WIDTH = 136
     # v3.7.3：右上动力学图例改为独立小浮窗（不挡曲线）；BL 保持绘图区内浮层。
     FLOATING_LEGEND = False
 
@@ -163,6 +268,7 @@ class ProfilePanel(QtWidgets.QFrame):
     scale_changed = QtCore.Signal(str)        # "linear" / "log"
     style_changed = QtCore.Signal(str)        # "line" / "line_marker" / "marker"
     show_changed = QtCore.Signal(bool)
+    retain_requested = QtCore.Signal()
     auto_y_current = QtCore.Signal()
     auto_y_all = QtCore.Signal()
     auto_x_current = QtCore.Signal()
@@ -184,6 +290,9 @@ class ProfilePanel(QtWidgets.QFrame):
     avg_band_changed = QtCore.Signal(float, float)
     avg_band_retain_requested = QtCore.Signal()
     avg_band_cancel_requested = QtCore.Signal()
+    norm_quick_requested = QtCore.Signal()
+    norm_menu_requested = QtCore.Signal(object)     # global QPoint
+    hover_hint_changed = QtCore.Signal(str)
 
     SCALE_OPTIONS = (("Lin", "linear"), ("Log", "log"))
     STYLE_OPTIONS = (("Line", "line"), ("L+Pt", "line_marker"),
@@ -207,33 +316,50 @@ class ProfilePanel(QtWidgets.QFrame):
         self.scale_combo = None
         self.style_combo = None
         self.show_check = None
+        self.retain_button = None
+        self.auto_range_button = None
+        self._tool_states = {
+            "y_cur": False, "y_all": False, "x_cur": False, "x_all": False,
+            "box": False, "avg": False,
+        }
+        self._can_reset_zoom = False
+        self._last_auto_range_menu = None
+        self._synced_sel_text = ""
+        self._committed_sel_text = None
         self.setObjectName(self.OBJECT_NAME)
         self.setMinimumSize(*PANEL_MIN_SIZE)
 
         layout = QtWidgets.QVBoxLayout(self)
-        # v3.3.1：保留 v3.3.0 的四卡统一卡内网格（U2）；U1/U3 已按用户要求回退——
-        # 图例回到绘图区右上角浮层（v3.2.4 行为），不再有元信息条/context 标签。
-        layout.setContentsMargins(14, 10, 14, 12)
+        # 四卡统一舒适留白（14/12/14/12，与 heat/controls 对齐），避免控件紧贴卡边。
+        layout.setContentsMargins(14, 12, 14, 12)
         layout.setSpacing(8)
 
-        # ---- 单行功能栏（v3.2.2）：范围按钮分组（左）+ 工具条控件（右）。
-        #      卡片不再有标题行；objectName <which>_range_group / <which>_badge
-        #      保持既有契约不变。
+        # ---- 自适应单/双行功能栏：宽屏单行展开，标准/窄屏自动折成对称双行，
+        #      始终保持 9pt 清晰字阶与舒适控件间距；全部子控件父级仍为 self.badge。
         self.badge = QtWidgets.QFrame(self)
         self.badge.setObjectName("%s_badge" % self._which)
         self.badge.setFrameShape(QtWidgets.QFrame.NoFrame)
-        # v3.3.0（U2 保留）：卡内首行统一 32px（冒烟 #56 契约 ≤34）。
         self.badge.setFixedHeight(32)
-        badge_layout = QtWidgets.QHBoxLayout(self.badge)
-        badge_layout.setContentsMargins(0, 0, 0, 0)
-        # 单行工具条在 1040px 最小窗口下也要放得下：间距 6，控件宽度收紧。
-        badge_layout.setSpacing(6)
+        self._badge_vbox = QtWidgets.QVBoxLayout(self.badge)
+        self._badge_vbox.setContentsMargins(0, 0, 0, 0)
+        self._badge_vbox.setSpacing(0)
+        self._badge_row1 = QtWidgets.QHBoxLayout()
+        self._badge_row1.setContentsMargins(0, 0, 0, 0)
+        self._badge_row1.setSpacing(0)
+        self._badge_row2 = QtWidgets.QHBoxLayout()
+        self._badge_row2.setContentsMargins(0, 0, 0, 0)
+        self._badge_row2.setSpacing(0)
+        self._badge_vbox.addLayout(self._badge_row1)
+        self._badge_vbox.addLayout(self._badge_row2)
+        self._badge_wrapped = None
         self.range_group = QtWidgets.QFrame(self.badge)
         self.range_group.setObjectName("%s_range_group" % self._which)
         self.range_group.setFrameShape(QtWidgets.QFrame.NoFrame)
-        badge_layout.addWidget(self.range_group, 0, QtCore.Qt.AlignVCenter)
-        badge_layout.addStretch(1)
-        self._build_controls(badge_layout)
+        self._badge_row1.addWidget(self.range_group, 0, QtCore.Qt.AlignVCenter)
+        self._badge_row1.addStretch(1)
+        self._build_controls(self._badge_row1)
+        self._build_retain_button(self._badge_row1)
+        self._build_norm_button(self._badge_row1)
         layout.addWidget(self.badge)
 
         # ---- 绘图区 ----
@@ -274,6 +400,8 @@ class ProfilePanel(QtWidgets.QFrame):
             self.legend_selected_changed.emit)
         self.legend_widget.export_requested.connect(
             self.legend_export_requested.emit)
+        self.legend_widget.hover_hint_changed.connect(
+            self._on_legend_hover_hint)
         # 行内容/数量变化后重新定位（否则 overlay 可能保持初始 0 尺寸）
         self.legend_widget.entries_changed.connect(self._place_legend)
         self.legend_window = None
@@ -288,6 +416,7 @@ class ProfilePanel(QtWidgets.QFrame):
         self.plot.customContextMenuRequested.connect(self._emit_context_menu)
         self._legend_entries = []
         self._legend_place_pending = False
+        self._floating_legend_sync_pending = False
         self._box_armed = False
         self._box_start = None
         self._box_start_scene = None
@@ -297,6 +426,7 @@ class ProfilePanel(QtWidgets.QFrame):
         self._avg_range = None
         self._avg_syncing_region = False
         self._avg_pointer_captured = False
+        self._avg_region_last_rects = []
         self._avg_preview_data = None
         self._avg_preview_halo = None
         self._avg_preview_curve = None
@@ -304,12 +434,17 @@ class ProfilePanel(QtWidgets.QFrame):
         self._avg_throttle_timer.setSingleShot(True)
         self._avg_throttle_timer.setInterval(15)
         self._avg_throttle_timer.timeout.connect(self._emit_avg_band_from_region)
+        self._norm_active = False
+        self._base_current_tip = ""
+        self._last_hover_hint = ""
 
         self._build_axis_buttons()
         self._build_avg_band_ui()
+        self._build_norm_guides()
         self.plot.pressed.connect(self._on_pressed)
         self.plot.dragged.connect(self._on_dragged)
         self.plot.released.connect(self._on_released)
+        self.plot.press_cancelled.connect(self._on_press_cancelled)
         self.plot.hovered.connect(self._on_hovered)
         self.plot.pointer_left.connect(self._on_pointer_left)
         self.plot.wheel_zoomed.connect(self._on_wheel_zoom)
@@ -338,7 +473,7 @@ class ProfilePanel(QtWidgets.QFrame):
         # 外层保留契约 objectName <which>_range_group；内层 range_group 由
         # theme.py 的 QSS（QFrame#range_group）负责 chip 观感。
         self._range_group_outer = self.range_group
-        # 固定宽度：单行工具条里不允许布局把 5 个图标按钮压扁/裁切。
+        # 固定宽度：单行工具条里不允许布局把图标按钮压扁/裁切。
         self.range_group.setSizePolicy(QtWidgets.QSizePolicy.Fixed,
                                        QtWidgets.QSizePolicy.Fixed)
         self._range_group_inner = QtWidgets.QFrame(self.range_group)
@@ -349,8 +484,8 @@ class ProfilePanel(QtWidgets.QFrame):
         outer_layout.setSpacing(0)
         outer_layout.addWidget(self._range_group_inner)
         group_layout = QtWidgets.QHBoxLayout(self._range_group_inner)
-        group_layout.setContentsMargins(4, 2, 4, 2)
-        group_layout.setSpacing(1)
+        group_layout.setContentsMargins(3, 2, 3, 2)
+        group_layout.setSpacing(3)
         group_layout.setAlignment(QtCore.Qt.AlignVCenter)
         self._range_group_layout = group_layout
 
@@ -372,8 +507,21 @@ class ProfilePanel(QtWidgets.QFrame):
             button.setToolTip(tooltip)
             button.clicked.connect(
                 lambda _checked=False, sig=signal: sig.emit())
-            group_layout.addWidget(button, 0, QtCore.Qt.AlignVCenter)
+            button.hide()
             self._tool_buttons[key] = button
+
+        auto_btn = QtWidgets.QToolButton(self._range_group_inner)
+        auto_btn.setObjectName("%s_auto_range_btn" % self._which)
+        auto_btn.setCheckable(True)
+        auto_btn.setFixedHeight(26)
+        auto_btn.setSizePolicy(QtWidgets.QSizePolicy.Fixed,
+                               QtWidgets.QSizePolicy.Fixed)
+        auto_btn.setCursor(QtCore.Qt.PointingHandCursor)
+        auto_btn.setToolTip(ui_text(self._lang, "auto_range_tip"))
+        auto_btn.clicked.connect(self._on_auto_range_clicked)
+        group_layout.addWidget(auto_btn, 0, QtCore.Qt.AlignVCenter)
+        self.auto_range_button = auto_btn
+        self._sync_auto_range_button()
 
         self._range_divider = QtWidgets.QFrame(self._range_group_inner)
         self._range_divider.setObjectName("range_divider")
@@ -384,15 +532,24 @@ class ProfilePanel(QtWidgets.QFrame):
         box_button = range_tool_button(
             self._range_group_inner, "%s_box_btn" % self._which,
             QtCore.Qt.CrossCursor)
+        box_button.setFixedSize(28, 26)
+        box_button.setIconSize(QtCore.QSize(16, 16))
         box_button.setToolTip("Box — drag a rectangle to zoom both axes")
         box_button.clicked.connect(
             lambda _checked=False: self.box_zoom_toggled.emit())
         group_layout.addWidget(box_button, 0, QtCore.Qt.AlignVCenter)
         self._tool_buttons["box"] = box_button
 
-        avg_button = range_tool_button(
-            self._range_group_inner, "%s_avg_btn" % self._which,
-            QtCore.Qt.PointingHandCursor)
+        avg_button = QtWidgets.QPushButton(self._range_group_inner)
+        avg_button.setObjectName("%s_avg_btn" % self._which)
+        avg_button.setCheckable(True)
+        avg_button.setProperty("role", "range")
+        avg_button.setFixedHeight(26)
+        avg_button.setSizePolicy(QtWidgets.QSizePolicy.Fixed,
+                                 QtWidgets.QSizePolicy.Fixed)
+        avg_button.setIconSize(QtCore.QSize(15, 15))
+        avg_button.setCursor(QtCore.Qt.PointingHandCursor)
+        avg_button.setText(ui_text(self._lang, "profile_avg_btn"))
         avg_button.setToolTip(ui_text(
             self._lang,
             "range_tip_avg_bl" if self._which == "bl" else "range_tip_avg_tr"))
@@ -401,6 +558,336 @@ class ProfilePanel(QtWidgets.QFrame):
         group_layout.addWidget(avg_button, 0, QtCore.Qt.AlignVCenter)
         self._tool_buttons["avg"] = avg_button
         self._refresh_range_icons()
+
+    def _sync_auto_range_button(self):
+        """Sync compact Auto/All/Manual dropdown label & checked state."""
+        btn = getattr(self, "auto_range_button", None)
+        if btn is None:
+            return
+        states = getattr(self, "_tool_states", {})
+        if states.get("y_all") or states.get("x_all"):
+            text = ui_text(self._lang, "auto_range_all")
+            checked = True
+        elif states.get("y_cur") or states.get("x_cur"):
+            text = ui_text(self._lang, "auto_range_auto")
+            checked = True
+        else:
+            text = ui_text(self._lang, "auto_range_manual")
+            checked = False
+        btn.setText(text)
+        btn.setChecked(checked)
+        fm = btn.fontMetrics()
+        btn.setMinimumWidth(int(fm.horizontalAdvance(text)) + 6)
+        btn.updateGeometry()
+        inner = getattr(self, "_range_group_inner", None)
+        if inner is not None:
+            if inner.layout() is not None:
+                inner.layout().invalidate()
+                inner.layout().activate()
+            inner.updateGeometry()
+        if self.range_group.layout() is not None:
+            self.range_group.layout().invalidate()
+            self.range_group.layout().activate()
+        self.range_group.updateGeometry()
+        self._sync_badge_layout()
+
+    def _badge_layout_groups(self):
+        """Return (single_row, row1, row2) descriptors; None denotes a stretch."""
+        coord = tuple(
+            w for w in (getattr(self, "sel_label", None),
+                        getattr(self, "sel_entry", None),
+                        getattr(self, "unit_label", None))
+            if w is not None
+        )
+        row1 = [self.range_group, None]
+        if coord:
+            row1.append(coord)
+        if getattr(self, "show_check", None) is not None:
+            row1.append(self.show_check)
+        row2 = [None]
+        for w in (getattr(self, "retain_button", None),
+                  getattr(self, "norm_group", None)):
+            if w is not None:
+                row2.append(w)
+        single = [self.range_group, None]
+        if coord:
+            single.append(coord)
+        for w in (getattr(self, "show_check", None),
+                  getattr(self, "retain_button", None),
+                  getattr(self, "norm_group", None)):
+            if w is not None:
+                single.append(w)
+        return single, row1, row2
+
+    @staticmethod
+    def _populate_badge_row(row_layout, items, item_gap=5):
+        prev_was_widget = False
+        for entry in items:
+            if entry is None:
+                row_layout.addStretch(1)
+                prev_was_widget = False
+                continue
+            if isinstance(entry, tuple):
+                widgets = [w for w in entry if w is not None]
+                if not widgets:
+                    continue
+                if prev_was_widget:
+                    row_layout.addSpacing(item_gap)
+                for idx, w in enumerate(widgets):
+                    if idx > 0:
+                        row_layout.addSpacing(4)
+                    row_layout.addWidget(w, 0, QtCore.Qt.AlignVCenter)
+                prev_was_widget = True
+            else:
+                if prev_was_widget:
+                    row_layout.addSpacing(item_gap)
+                row_layout.addWidget(entry, 0, QtCore.Qt.AlignVCenter)
+                prev_was_widget = True
+
+    @staticmethod
+    def _widget_layout_width(widget):
+        min_w = int(widget.minimumWidth())
+        max_w = int(widget.maximumWidth())
+        hint_w = int(widget.sizeHint().width())
+        width = max(min_w, hint_w)
+        if max_w > 0:
+            width = min(width, max_w)
+        return max(min_w, width)
+
+    @classmethod
+    def _measure_badge_row_width(cls, items, item_gap=5):
+        total = 0
+        prev_was_widget = False
+        for entry in items:
+            if entry is None:
+                total += 8
+                prev_was_widget = False
+                continue
+            if isinstance(entry, tuple):
+                widgets = [w for w in entry if w is not None]
+                if not widgets:
+                    continue
+                if prev_was_widget:
+                    total += item_gap
+                for idx, w in enumerate(widgets):
+                    if idx > 0:
+                        total += 4
+                    total += cls._widget_layout_width(w)
+                prev_was_widget = True
+            else:
+                if prev_was_widget:
+                    total += item_gap
+                total += cls._widget_layout_width(entry)
+                prev_was_widget = True
+        return total
+
+    def _sync_badge_layout(self, force=False):
+        """Switch cleanly between 1-row (default/wide) and 2-row (narrow) toolbar."""
+        vbox = getattr(self, "_badge_vbox", None)
+        if vbox is None or getattr(self, "auto_range_button", None) is None:
+            return
+        single, row1, row2 = self._badge_layout_groups()
+        needed = self._measure_badge_row_width(single, item_gap=5)
+        avail = int(self.badge.width())
+        if avail <= 0:
+            avail = max(0, int(self.width()) - 28)
+        prev = getattr(self, "_badge_wrapped", None)
+        # Before the panel is shown (still at PANEL_MIN_SIZE during __init__),
+        # stay in 1-row default so startup geometry never latches into 2-row hysteresis.
+        if not self.isVisible() or avail <= 0:
+            wrapped = False
+        elif prev is True:
+            wrapped = avail < (needed + 8)
+        else:
+            wrapped = avail < needed
+        if not force and prev == wrapped:
+            return
+        self._badge_wrapped = wrapped
+        for row in (self._badge_row1, self._badge_row2):
+            while row.count():
+                row.takeAt(0)
+        if not wrapped:
+            self._populate_badge_row(self._badge_row1, single, item_gap=5)
+            self._badge_vbox.setSpacing(0)
+            self.badge.setFixedHeight(32)
+        else:
+            self._populate_badge_row(self._badge_row1, row1, item_gap=6)
+            self._populate_badge_row(self._badge_row2, row2, item_gap=6)
+            self._badge_vbox.setSpacing(6)
+            self.badge.setFixedHeight(66)
+        self._badge_vbox.invalidate()
+        self._badge_vbox.activate()
+        self.badge.updateGeometry()
+
+    def _on_menu_reset_zoom(self, _checked=False):
+        self.plot._press_seq += 1
+        self.reset_zoom_requested.emit()
+
+    def build_auto_range_menu(self):
+        """Build the axis auto-fit / reset zoom dropdown menu."""
+        menu = QtWidgets.QMenu(self)
+        menu.setObjectName("%s_auto_range_menu" % self._which)
+        states = getattr(self, "_tool_states", {})
+        items = (
+            ("auto_range_menu_y_cur", "y_cur", self.auto_y_current),
+            ("auto_range_menu_y_all", "y_all", self.auto_y_all),
+        )
+        for text_key, state_key, sig in items:
+            act = menu.addAction(ui_text(self._lang, text_key))
+            act.setCheckable(True)
+            act.setChecked(bool(states.get(state_key)))
+            act.triggered.connect(lambda _checked=False, s=sig: s.emit())
+        menu.addSeparator()
+        x_items = (
+            ("auto_range_menu_x_cur", "x_cur", self.auto_x_current),
+            ("auto_range_menu_x_all", "x_all", self.auto_x_all),
+        )
+        for text_key, state_key, sig in x_items:
+            act = menu.addAction(ui_text(self._lang, text_key))
+            act.setCheckable(True)
+            act.setChecked(bool(states.get(state_key)))
+            act.triggered.connect(lambda _checked=False, s=sig: s.emit())
+        menu.addSeparator()
+        act_reset = menu.addAction(ui_text(self._lang, "auto_range_menu_reset"))
+        act_reset.setEnabled(bool(getattr(self, "_can_reset_zoom", False)))
+        act_reset.triggered.connect(self._on_menu_reset_zoom)
+        self._last_auto_range_menu = menu
+        return menu
+
+    def _on_auto_range_clicked(self, _checked=False):
+        self._sync_auto_range_button()
+        menu = self.build_auto_range_menu()
+        btn = getattr(self, "auto_range_button", None)
+        pos = (btn.mapToGlobal(QtCore.QPoint(0, btn.height()))
+               if btn is not None else QtGui.QCursor.pos())
+        menu.exec_(pos)
+        self._sync_auto_range_button()
+
+    def set_can_reset_zoom(self, enabled):
+        """Enable or disable the Reset Default Zoom entry in the auto-range menu."""
+        self._can_reset_zoom = bool(enabled)
+
+    def _build_retain_button(self, layout):
+        """Build compact [+ Retain] action button after Cur and before Norm | ▾."""
+        btn = QtWidgets.QToolButton(self.badge)
+        btn.setObjectName("%s_retain_button" % self._which)
+        btn.setFixedHeight(28)
+        btn.setSizePolicy(QtWidgets.QSizePolicy.Fixed,
+                          QtWidgets.QSizePolicy.Fixed)
+        btn.setCursor(QtCore.Qt.PointingHandCursor)
+        btn.setEnabled(False)
+        btn.setText(ui_text(self._lang, "profile_retain_btn"))
+        btn.setToolTip(ui_text(
+            self._lang,
+            "profile_retain_tip_tr" if self._which == "tr"
+            else "profile_retain_tip_bl"))
+        btn.clicked.connect(lambda _checked=False: self.retain_requested.emit())
+        show_chk = getattr(self, "show_check", None)
+        if show_chk is not None:
+            idx = layout.indexOf(show_chk)
+            if idx >= 0:
+                layout.insertWidget(idx + 1, btn)
+            else:
+                layout.addWidget(btn)
+        else:
+            layout.addWidget(btn)
+        self.retain_button = btn
+
+    def set_retain_enabled(self, enabled):
+        """Enable or disable the top-bar Retain button."""
+        btn = getattr(self, "retain_button", None)
+        if btn is not None:
+            btn.setEnabled(bool(enabled))
+
+    def _build_norm_button(self, layout):
+        """Build Fit-style split pill button [Norm | ▾] on the right toolbar."""
+        group = QtWidgets.QFrame(self.badge)
+        group.setObjectName("%s_norm_group" % self._which)
+        group.setFrameShape(QtWidgets.QFrame.NoFrame)
+        group.setFixedHeight(28)
+        group.setSizePolicy(QtWidgets.QSizePolicy.Fixed,
+                            QtWidgets.QSizePolicy.Fixed)
+        group_layout = QtWidgets.QHBoxLayout(group)
+        group_layout.setContentsMargins(0, 0, 0, 0)
+        group_layout.setSpacing(0)
+
+        button = QtWidgets.QToolButton(group)
+        button.setObjectName("%s_norm_button" % self._which)
+        button.setCheckable(True)
+        button.setFixedHeight(28)
+        button.setCursor(QtCore.Qt.PointingHandCursor)
+        button.setEnabled(False)
+        button.setText(ui_text(self._lang, "profile_norm_btn"))
+        button.setToolTip(ui_text(
+            self._lang,
+            "range_tip_norm_tr" if self._which == "tr" else "range_tip_norm_bl"))
+        button.clicked.connect(self._on_norm_quick_clicked)
+
+        menu_btn = QtWidgets.QToolButton(group)
+        menu_btn.setObjectName("%s_norm_menu_button" % self._which)
+        menu_btn.setCheckable(True)
+        menu_btn.setFixedSize(18, 28)
+        menu_btn.setCursor(QtCore.Qt.PointingHandCursor)
+        menu_btn.setEnabled(False)
+        menu_btn.setText("▾")
+        menu_btn.setToolTip(ui_text(self._lang, "profile_norm_menu_tip"))
+        menu_btn.clicked.connect(self._on_norm_menu_clicked)
+
+        group_layout.addWidget(button)
+        group_layout.addWidget(menu_btn)
+
+        fit_btn = getattr(self, "fit_button", None)
+        if fit_btn is not None:
+            idx = layout.indexOf(fit_btn)
+            if idx >= 0:
+                layout.insertWidget(idx, group)
+            else:
+                layout.addWidget(group)
+        else:
+            layout.addWidget(group)
+        self.norm_group = group
+        self.norm_button = button
+        self.norm_menu_button = menu_btn
+
+    def _on_norm_quick_clicked(self, _checked=False):
+        for btn in (getattr(self, "norm_button", None),
+                    getattr(self, "norm_menu_button", None)):
+            if btn is not None:
+                btn.setChecked(bool(getattr(self, "_norm_active", False)))
+        self.norm_quick_requested.emit()
+
+    def _on_norm_menu_clicked(self, _checked=False):
+        for btn in (getattr(self, "norm_button", None),
+                    getattr(self, "norm_menu_button", None)):
+            if btn is not None:
+                btn.setChecked(bool(getattr(self, "_norm_active", False)))
+        anchor = (getattr(self, "norm_button", None)
+                  or getattr(self, "norm_menu_button", None))
+        if anchor is not None:
+            pos = anchor.mapToGlobal(QtCore.QPoint(0, anchor.height()))
+        else:
+            pos = QtGui.QCursor.pos()
+        self.norm_menu_requested.emit(pos)
+
+    def set_norm_state(self, active, tooltip=None, *, enabled=None):
+        """Sync split Norm pill checked, enabled, and tooltip state."""
+        self._norm_active = bool(active)
+        for btn in (getattr(self, "norm_button", None),
+                    getattr(self, "norm_menu_button", None)):
+            if btn is None:
+                continue
+            btn.setChecked(self._norm_active)
+            if enabled is not None:
+                btn.setEnabled(bool(enabled))
+        button = getattr(self, "norm_button", None)
+        if button is None:
+            return
+        if tooltip:
+            button.setToolTip(str(tooltip))
+        else:
+            button.setToolTip(ui_text(
+                self._lang,
+                "range_tip_norm_tr" if self._which == "tr" else "range_tip_norm_bl"))
 
     def _refresh_range_icons(self):
         """Normal=MUTED / On=ACCENT 的线性图标（主题切换时重刷）。"""
@@ -582,6 +1069,106 @@ class ProfilePanel(QtWidgets.QFrame):
         pill.move(x, y)
         pill.raise_()
 
+    def _build_norm_guides(self):
+        """Build non-interactive reference line and range band for normalization."""
+        self._norm_line = pg.InfiniteLine(
+            angle=90, movable=False,
+            pen=pg.mkPen("#2563EB", width=1.2, style=QtCore.Qt.DashDotLine))
+        self._norm_line.setZValue(14)
+        self._norm_line.setVisible(False)
+        self._norm_line.setAcceptedMouseButtons(QtCore.Qt.NoButton)
+        self._norm_line.setAcceptHoverEvents(False)
+        self.plot_item.addItem(self._norm_line, ignoreBounds=True)
+
+        self._norm_region = pg.LinearRegionItem(
+            values=(0.0, 1.0), orientation="vertical",
+            movable=False, swapMode="sort")
+        self._norm_region.setZValue(5)
+        self._norm_region.setVisible(False)
+        self._norm_region.setAcceptedMouseButtons(QtCore.Qt.NoButton)
+        self._norm_region.setAcceptHoverEvents(False)
+        for line in getattr(self._norm_region, "lines", ()):
+            line.setAcceptedMouseButtons(QtCore.Qt.NoButton)
+            line.setAcceptHoverEvents(False)
+        self.plot_item.addItem(self._norm_region, ignoreBounds=True)
+        self._apply_norm_guide_colors()
+
+    def _apply_norm_guide_colors(self):
+        accent = self._accent_color()
+        line = getattr(self, "_norm_line", None)
+        if line is not None:
+            c = pg.mkColor(accent)
+            c.setAlpha(180)
+            line.setPen(pg.mkPen(c, width=1.2, style=QtCore.Qt.DashDotLine))
+        region = getattr(self, "_norm_region", None)
+        if region is not None:
+            fill = pg.mkColor(accent)
+            fill.setAlpha(20)
+            region.setBrush(pg.mkBrush(fill))
+            region.setHoverBrush(pg.mkBrush(fill))
+            edge = pg.mkColor(accent)
+            edge.setAlpha(110)
+            edge_pen = pg.mkPen(edge, width=1.0, style=QtCore.Qt.DashLine)
+            for rline in getattr(region, "lines", ()):
+                rline.setPen(edge_pen)
+                rline.setHoverPen(edge_pen)
+
+    def set_norm_guide(self, norm_state, state=None):
+        """Show or hide visual reference line/band for active normalization rule."""
+        state = state or self._state
+        line = getattr(self, "_norm_line", None)
+        region = getattr(self, "_norm_region", None)
+        if line is None or region is None:
+            return
+        mode = (norm_state or {}).get("mode", "none")
+        if not norm_state or mode == "none" or state is None:
+            line.setVisible(False)
+            region.setVisible(False)
+            return
+        if mode == "reference":
+            coord = norm_state.get("coordinate")
+            region.setVisible(False)
+            if coord is None:
+                line.setVisible(False)
+                return
+            mapped = np.asarray(
+                self._map_x(np.asarray([float(coord)], dtype=float), state),
+                dtype=float)
+            if mapped.size == 1 and np.isfinite(mapped[0]):
+                line.setPos(float(mapped[0]))
+                line.setVisible(True)
+            else:
+                line.setVisible(False)
+            return
+        if mode in ("peak_range", "window"):
+            line.setVisible(False)
+            x_range = norm_state.get("x_range")
+            if not x_range or len(x_range) != 2:
+                region.setVisible(False)
+                return
+            lo, hi = sorted((float(x_range[0]), float(x_range[1])))
+            if (self._which == "tr"
+                    and normalize_time_scale(
+                        getattr(state.view, "tr_scale", "linear")) == "log"):
+                if hi <= 0.0:
+                    region.setVisible(False)
+                    return
+                if lo <= 0.0:
+                    pos_raw = self._x_raw[np.isfinite(self._x_raw) & (self._x_raw > 0)]
+                    floor = float(pos_raw.min()) if pos_raw.size else min(hi * 0.1, 1e-3)
+                    lo = min(floor, hi)
+            mapped = np.asarray(
+                self._map_x(np.asarray([lo, hi], dtype=float), state),
+                dtype=float)
+            if mapped.size == 2 and np.all(np.isfinite(mapped)) and mapped[1] > mapped[0]:
+                region.setRegion((float(mapped[0]), float(mapped[1])))
+                region.setVisible(True)
+            else:
+                region.setVisible(False)
+            return
+        line.setVisible(False)
+        region.setVisible(False)
+
     def _apply_avg_band_colors(self):
         region = getattr(self, "_avg_region", None)
         if region is None:
@@ -624,7 +1211,58 @@ class ProfilePanel(QtWidgets.QFrame):
             self.plot_item.addItem(self._avg_preview_curve, ignoreBounds=True)
         self._apply_avg_preview_colors()
 
-    def set_avg_preview(self, x_data, y_data, state=None):
+    def _update_plot_viewport(self):
+        try:
+            self.plot.viewport().update()
+        except Exception:       # noqa: BLE001 - 场景已销毁时不外溢
+            pass
+
+    def _has_visible_avg_preview(self):
+        return any(
+            item is not None and item.isVisible()
+            for item in (self._avg_preview_halo, self._avg_preview_curve)
+        )
+
+    def _sync_viewport_update_mode(self):
+        """Scope FullViewportUpdate to active avg band / preview lifecycles.
+
+        PyQtGraph 0.13.7 LinearRegionItem and PlotCurveItem mutate geometry
+        before prepareGeometryChange(), which leaves MinimalViewportUpdate
+        residue during interactive band drags and preview updates. Outside
+        averaging mode, keep MinimalViewportUpdate so ordinary marker sweeps
+        stay fast with many retained curves.
+        """
+        use_full = bool(self._avg_active or self._has_visible_avg_preview())
+        target_mode = (
+            QtWidgets.QGraphicsView.ViewportUpdateMode.FullViewportUpdate
+            if use_full
+            else QtWidgets.QGraphicsView.ViewportUpdateMode.MinimalViewportUpdate
+        )
+        try:
+            if self.plot.viewportUpdateMode() != target_mode:
+                self.plot.setViewportUpdateMode(target_mode)
+                # Ensure mode transitions (especially Full -> Minimal cleanup)
+                # queue a full-viewport repaint.
+                self._update_plot_viewport()
+        except Exception:       # noqa: BLE001 - 场景已销毁时不外溢
+            pass
+
+    def _avg_preview_rects(self):
+        return (item_scene_rects(self._avg_preview_halo)
+                + item_scene_rects(self._avg_preview_curve))
+
+    def _invalidate_avg_region(self, extra_rects=None, reset=False):
+        current_rects = [] if reset else item_scene_rects(self._avg_region)
+        rects = list(self._avg_region_last_rects)
+        if extra_rects:
+            rects.extend(extra_rects)
+        rects.extend(current_rects)
+        if rects:
+            invalidate_scene_rects(self.plot, rects, margin=6)
+        self._update_plot_viewport()
+        self._avg_region_last_rects = [] if reset else current_rects
+
+    def set_avg_preview(self, x_data, y_data, state=None, *, y_is_display=False):
         """Draw or update the live interval-averaged preview curve on this panel."""
         state = state or self._state
         if state is None or x_data is None or y_data is None:
@@ -638,14 +1276,20 @@ class ProfilePanel(QtWidgets.QFrame):
         self._avg_preview_data = (x_arr.copy(), y_arr.copy())
         x_plot = self._map_x(x_arr, state)
         unit_scale = float(getattr(state.view, "unit_scale", 1.0))
-        y_plot = y_arr * unit_scale
+        y_plot = y_arr if y_is_display else y_arr * unit_scale
         mask = np.isfinite(x_plot) & np.isfinite(y_plot)
+        old_rects = self._avg_preview_rects()
+        was_visible = self._has_visible_avg_preview()
         self._ensure_avg_preview_items()
         if not np.any(mask):
             self._avg_preview_halo.setData([], [])
             self._avg_preview_curve.setData([], [])
             self._avg_preview_halo.setVisible(False)
             self._avg_preview_curve.setVisible(False)
+            self._sync_viewport_update_mode()
+            if old_rects or was_visible:
+                invalidate_scene_rects(self.plot, old_rects, margin=8)
+                self._update_plot_viewport()
             return
         xv = x_plot[mask]
         yv = y_plot[mask]
@@ -653,17 +1297,29 @@ class ProfilePanel(QtWidgets.QFrame):
         self._avg_preview_curve.setData(xv, yv)
         self._avg_preview_halo.setVisible(True)
         self._avg_preview_curve.setVisible(True)
+        self._sync_viewport_update_mode()
+        new_rects = self._avg_preview_rects()
+        if old_rects or new_rects or not was_visible:
+            invalidate_scene_rects(self.plot, old_rects + new_rects, margin=8)
+            self._update_plot_viewport()
 
     def clear_avg_preview(self):
         """Clear and hide the live averaging preview curve."""
         self._avg_preview_data = None
+        old_rects = self._avg_preview_rects()
+        was_visible = False
         for item in (self._avg_preview_halo, self._avg_preview_curve):
             if item is not None:
                 try:
+                    was_visible = was_visible or bool(item.isVisible())
                     item.setData([], [])
                     item.setVisible(False)
                 except Exception:   # noqa: BLE001
                     pass
+        self._sync_viewport_update_mode()
+        if old_rects or was_visible:
+            invalidate_scene_rects(self.plot, old_rects, margin=8)
+            self._update_plot_viewport()
 
     def avg_preview_data(self):
         """Return currently plotted preview (x_plot, y_plot) arrays, or None."""
@@ -735,6 +1391,7 @@ class ProfilePanel(QtWidgets.QFrame):
         else:
             self._avg_region.setBounds([None, None])
 
+        pre_rects = item_scene_rects(self._avg_region)
         self._avg_syncing_region = True
         try:
             self._avg_region.setRegion((float(mapped[0]), float(mapped[1])))
@@ -744,6 +1401,8 @@ class ProfilePanel(QtWidgets.QFrame):
         self._avg_active = True
         self._avg_valid = True
         self._avg_region.setVisible(True)
+        self._sync_viewport_update_mode()
+        self._invalidate_avg_region(extra_rects=pre_rects)
         self._set_avg_edits(lo_val, hi_val)
         self._avg_retain_btn.setEnabled(True)
         self.avg_pill.show()
@@ -757,6 +1416,7 @@ class ProfilePanel(QtWidgets.QFrame):
     def stop_avg_band(self):
         """Hide the LinearRegionItem and floating control pill."""
         self._avg_throttle_timer.stop()
+        was_active = bool(self._avg_active)
         self._avg_active = False
         self._avg_valid = False
         self._avg_from_dirty = False
@@ -764,8 +1424,12 @@ class ProfilePanel(QtWidgets.QFrame):
         self._avg_pointer_captured = False
         self._avg_bounds = None
         self._avg_range = None
+        pre_rects = item_scene_rects(self._avg_region)
         self._avg_region.setVisible(False)
         self.avg_pill.hide()
+        self._sync_viewport_update_mode()
+        if was_active or pre_rects or self._avg_region_last_rects:
+            self._invalidate_avg_region(extra_rects=pre_rects, reset=True)
         self.set_tool_state("avg", False)
 
     def is_avg_band_active(self):
@@ -784,12 +1448,14 @@ class ProfilePanel(QtWidgets.QFrame):
     def _on_avg_region_moved(self):
         if self._avg_syncing_region or not self._avg_active:
             return
+        self._invalidate_avg_region()
         if not self._avg_throttle_timer.isActive():
             self._avg_throttle_timer.start()
 
     def _on_avg_region_finished(self):
         if self._avg_syncing_region or not self._avg_active:
             return
+        self._invalidate_avg_region()
         self._avg_throttle_timer.stop()
         self._emit_avg_band_from_region()
 
@@ -865,11 +1531,13 @@ class ProfilePanel(QtWidgets.QFrame):
                 ui_text(self._lang, "avg_pill_invalid"), valid=False)
             return False
         self._set_avg_edits(lo, hi)
+        pre_rects = item_scene_rects(self._avg_region)
         self._avg_syncing_region = True
         try:
             self._avg_region.setRegion((float(mapped[0]), float(mapped[1])))
         finally:
             self._avg_syncing_region = False
+        self._invalidate_avg_region(extra_rects=pre_rects)
         self._avg_range = (float(lo), float(hi))
         self.avg_band_changed.emit(float(lo), float(hi))
         return True
@@ -931,19 +1599,150 @@ class ProfilePanel(QtWidgets.QFrame):
         if getattr(self, "legend_window", None) is not None:
             self.legend_window.hide()
 
+    def reset_legend_dismissed(self):
+        """清除浮窗被用户主动关闭的标记（用于重置工作区或全局恢复显示）。"""
+        self._legend_window_closed = False
+
+    def _ensure_floating_legend_owner(self):
+        """确保独立图例浮窗绑定主窗口为 transientParent（避免被主窗口遮挡或丢失归属）。"""
+        window = getattr(self, "legend_window", None)
+        if window is None:
+            return
+        main = self.window()
+        if main is None or main is window:
+            return
+        try:
+            main_handle = main.windowHandle()
+            if main_handle is None:
+                return
+            win_handle = window.windowHandle()
+            if win_handle is None:
+                window.winId()
+                win_handle = window.windowHandle()
+            if win_handle is not None and win_handle.transientParent() is not main_handle:
+                win_handle.setTransientParent(main_handle)
+        except Exception:       # noqa: BLE001 - offscreen/无句柄平台安全降级
+            pass
+
+    def _schedule_floating_legend_sync(self):
+        if getattr(self, "legend_window", None) is None:
+            return
+        if self._floating_legend_sync_pending:
+            return
+        self._floating_legend_sync_pending = True
+        QtCore.QTimer.singleShot(0, self._sync_floating_legend_deferred)
+
+    def _sync_floating_legend_deferred(self):
+        self._floating_legend_sync_pending = False
+        if getattr(self, "legend_window", None) is None:
+            return
+        self._place_floating_legend()
+
     def show_floating_legend(self):
         """右键菜单重新打开被用户关闭的独立图例窗。"""
         if not getattr(self, "_legend_visible", True):
             return
         self._legend_window_closed = False
         self._place_floating_legend()
+        self._schedule_floating_legend_sync()
 
-    def set_legend_visible(self, visible):
+    def set_legend_visible(self, visible, *, reset_closed=True):
         """全局显示/隐藏图例（Settings -> Show Legends，v3.8.1）。"""
         self._legend_visible = bool(visible)
+        if self._legend_visible and reset_closed:
+            self._legend_window_closed = False
         self._place_legend()
+        if self._legend_visible and getattr(self, "legend_window", None) is not None:
+            self._schedule_floating_legend_sync()
+
+    def _init_sel_entry(self, entry):
+        """Wire commit, blur-revert, double-click, and Esc handling for sel_entry."""
+        entry.setProperty("role", "numeric")
+        entry.setFixedHeight(28)
+        mono = QtGui.QFont()
+        mono.setFamilies(["Cascadia Mono", "Consolas", "monospace"])
+        mono.setStyleHint(QtGui.QFont.Monospace)
+        entry.setFont(mono)
+        entry.setAlignment(QtCore.Qt.AlignRight)
+        entry.returnPressed.connect(self._on_sel_return_pressed)
+        entry.editingFinished.connect(self._on_sel_editing_finished)
+        entry.textEdited.connect(self._on_sel_text_edited)
+        entry.installEventFilter(self)
+        self._fit_entry_width("")
+
+    def _fit_entry_width(self, text):
+        entry = getattr(self, "sel_entry", None)
+        if entry is None:
+            return
+        metrics = entry.fontMetrics()
+        chrome = 14 + 2 + 6         # padding 14 + border 2 + safety margin 6
+        width = metrics.horizontalAdvance(text or self.SEL_DEFAULT_TEXT) + chrome
+        entry.setFixedWidth(max(self.SEL_MIN_WIDTH, min(int(width), self.SEL_MAX_WIDTH)))
+        self._sync_badge_layout()
+
+    def _set_sel_entry_text(self, text):
+        self._synced_sel_text = text
+        self._committed_sel_text = None
+        self.sel_entry.setText(text)
+        self._fit_entry_width(text)
+
+    def _revert_sel_entry(self):
+        self._committed_sel_text = None
+        self.sel_entry.setText(self._synced_sel_text)
+        self._fit_entry_width(self._synced_sel_text)
+
+    def _parse_sel_entry(self):
+        text = self.sel_entry.text().strip()
+        if not text:
+            return None
+        try:
+            value = float(text)
+        except ValueError:
+            return None
+        return float(value) if np.isfinite(value) else None
+
+    def _on_sel_return_pressed(self):
+        text = self.sel_entry.text().strip()
+        value = self._parse_sel_entry()
+        if value is None:
+            self._revert_sel_entry()
+            return
+        self._committed_sel_text = text
+        self.selection_entered.emit(value)
+
+    _emit_entry = _on_sel_return_pressed
+
+    def _on_sel_editing_finished(self):
+        text = self.sel_entry.text().strip()
+        if text == self._synced_sel_text or text == self._committed_sel_text:
+            return
+        value = self._parse_sel_entry()
+        if value is None:
+            self._revert_sel_entry()
+            return
+        self._committed_sel_text = text
+        self.selection_entered.emit(value)
+
+    def _on_sel_text_edited(self, _text):
+        self._committed_sel_text = None
+
+    def _handle_sel_entry_event(self, watched, event):
+        entry = getattr(self, "sel_entry", None)
+        if entry is None or watched is not entry:
+            return False
+        etype = event.type()
+        if etype == QtCore.QEvent.MouseButtonDblClick:
+            self._on_sel_return_pressed()
+            return True
+        if etype == QtCore.QEvent.KeyPress and event.key() == QtCore.Qt.Key_Escape:
+            self._revert_sel_entry()
+            self.plot.setFocus()
+            return True
+        return False
 
     def eventFilter(self, watched, event):
+        if self._handle_sel_entry_event(watched, event):
+            return True
         if (getattr(self, "legend_window", None) is not None
                 and watched is self.legend_window
                 and event.type() == QtCore.QEvent.Close):
@@ -953,9 +1752,11 @@ class ProfilePanel(QtWidgets.QFrame):
         return super().eventFilter(watched, event)
 
     def _place_floating_legend(self):
-        """首次在绘图区外找空位，之后保留用户拖动的位置。"""
+        """首次在绘图区外找空位，之后保留用户拖动的位置并在失效时自愈回屏。"""
         legend = self.legend_widget
         window = self.legend_window
+        if window is None:
+            return
         if not getattr(self, "_legend_visible", True):
             window.hide()
             return
@@ -964,55 +1765,70 @@ class ProfilePanel(QtWidgets.QFrame):
         if legend.row_count() <= 1 or self._legend_window_closed:
             window.hide()
             return
+        main = self.window()
+        if (main is not None and main is not window
+                and (main.isMinimized() or not main.isVisible())):
+            window.hide()
+            return
+        legend.show()
         if legend.layout() is not None:
             legend.layout().activate()
         hint = legend.sizeHint()
-        window.resize(max(int(hint.width()) + 2 * FLOATING_MARGIN, 60),
-                      max(int(hint.height()) + 2 * FLOATING_MARGIN, 40))
-        legend.show()
-        window.show()
-        window.raise_()
-        if self._legend_window_placed:
-            return
-        main = self.window()
-        screen = (QtGui.QGuiApplication.screenAt(
-            main.frameGeometry().center())
-            or QtGui.QGuiApplication.primaryScreen())
+        target_size = QtCore.QSize(
+            max(int(hint.width()) + 2 * FLOATING_MARGIN, 60),
+            max(int(hint.height()) + 2 * FLOATING_MARGIN, 40),
+        )
+        if window.size() != target_size:
+            window.resize(target_size)
+        if window.layout() is not None:
+            window.layout().activate()
+        screens = QtGui.QGuiApplication.screens() or []
+        screen_rects = [s.availableGeometry().getRect() for s in screens]
+        screen = (
+            QtGui.QGuiApplication.screenAt(main.frameGeometry().center())
+            if main is not None else None
+        ) or QtGui.QGuiApplication.primaryScreen()
         avail = (screen.availableGeometry() if screen is not None
                  else QtCore.QRect(0, 0, 1920, 1080))
-        width, height = window.width(), window.height()
-        top = main.mapToGlobal(QtCore.QPoint(0, 40)).y() - FLOATING_MARGIN
-        top = max(avail.top(), min(top, avail.bottom() - height + 1))
-        right_x = (main.mapToGlobal(QtCore.QPoint(main.width(), 0)).x()
-                   + 8 - FLOATING_MARGIN)
-        left_x = (main.mapToGlobal(QtCore.QPoint(0, 0)).x()
-                  - width - 8 + FLOATING_MARGIN)
-        other_panel = getattr(main, "bl_panel" if self._which == "tr"
-                              else "tr_panel", None)
-        occupied = QtCore.QRect()
-        if other_panel is not None and other_panel._legend_window_placed:
-            occupied = other_panel.legend_window.frameGeometry()
-        positions = [QtCore.QPoint(x, top) for x in (right_x, left_x)]
-        if not occupied.isEmpty():
-            positions.extend(QtCore.QPoint(x, occupied.bottom() + 9)
-                             for x in (right_x, left_x))
-        fallback = QtCore.QPoint(
-            max(avail.left(), avail.right() - width - 8), top)
-        positions.append(fallback)
-        if not occupied.isEmpty():
-            positions.extend([
-                QtCore.QPoint(occupied.left() - width - 8, top),
-                QtCore.QPoint(occupied.right() + 9, top),
-                QtCore.QPoint(fallback.x(), occupied.bottom() + 9),
-            ])
-        for pos in positions:
-            rect = QtCore.QRect(pos, window.size())
-            if avail.contains(rect) and not occupied.intersects(rect):
-                break
-        else:
-            pos = fallback
-        window.move(pos)
-        self._legend_window_placed = True
+        main_geom = (main.frameGeometry() if main is not None
+                     else QtCore.QRect(0, 0, 1400, 1000))
+        if not main_geom.isValid() or main_geom.width() <= 0 or main_geom.height() <= 0:
+            main_geom = (QtCore.QRect(main.pos(), main.size())
+                         if main is not None else QtCore.QRect(0, 0, 1400, 1000))
+        other_panel = (
+            getattr(main, "bl_panel" if self._which == "tr" else "tr_panel", None)
+            if main is not None else None
+        )
+        occupied_rect = None
+        if (other_panel is not None
+                and getattr(other_panel, "_legend_window_placed", False)
+                and getattr(other_panel, "legend_window", None) is not None
+                and other_panel.legend_window.isVisible()):
+            occupied_rect = other_panel.legend_window.frameGeometry().getRect()
+        cur_pos = window.pos()
+        new_x, new_y, needs_move, new_placed = resolve_floating_legend_pos(
+            (cur_pos.x(), cur_pos.y(), window.width(), window.height()),
+            (target_size.width(), target_size.height()),
+            bool(self._legend_window_placed),
+            main_geom.getRect(),
+            avail.getRect(),
+            screen_rects,
+            occupied_rect=occupied_rect,
+            margin=FLOATING_MARGIN,
+        )
+        if needs_move:
+            window.move(new_x, new_y)
+        self._legend_window_placed = bool(new_placed)
+        if window.windowState() & QtCore.Qt.WindowMinimized:
+            window.setWindowState(
+                window.windowState() & ~QtCore.Qt.WindowMinimized)
+        self._ensure_floating_legend_owner()
+        if not window.isVisible():
+            window.show()
+        self._ensure_floating_legend_owner()
+        if QtWidgets.QApplication.activeModalWidget() is None:
+            window.raise_()
+        window.update()
 
     def _place_legend(self, defer=True):
         legend = getattr(self, "legend_widget", None)
@@ -1060,10 +1876,12 @@ class ProfilePanel(QtWidgets.QFrame):
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
+        self._sync_badge_layout()
         self._place_axis_buttons()
 
     def showEvent(self, event):
         super().showEvent(event)
+        self._sync_badge_layout()
         self._place_axis_buttons()
 
     # ------------------------------------------------------------------ #
@@ -1092,17 +1910,21 @@ class ProfilePanel(QtWidgets.QFrame):
             self.style_combo.setCurrentIndex(index)
             self.style_combo.blockSignals(False)
         show = view.show_current_tr if self._which == "tr" else view.show_current_bl
+        hidden = self._hidden(state)
+        effective_show = bool(show) and (CURRENT_CURVE_KEY not in hidden)
         if self.show_check is not None:
             self.show_check.blockSignals(True)
-            self.show_check.setChecked(bool(show))
+            self.show_check.setChecked(effective_show)
             self.show_check.blockSignals(False)
 
     def set_tool_state(self, key, active):
         """高亮/熄灭一个坐标轴贴边按钮（v1 _set_tool_state 的 Qt 版）。"""
+        self._tool_states[key] = bool(active)
         button = self._tool_buttons.get(key)
-        if button is None:
-            return
-        button.setChecked(bool(active))
+        if button is not None:
+            button.setChecked(bool(active))
+        if key in ("y_cur", "y_all", "x_cur", "x_all"):
+            self._sync_auto_range_button()
 
     def apply_plot_colors(self, spec):
         """主题切换：刷背景/轴线/图例/标记线颜色（D2）。"""
@@ -1118,10 +1940,13 @@ class ProfilePanel(QtWidgets.QFrame):
             self.legend_widget.set_spec(spec)
         self._apply_avg_band_colors()
         self._apply_avg_preview_colors()
+        self._apply_norm_guide_colors()
         self._refresh_range_icons()
         marker = getattr(self, "linlog_marker", None)
         if marker is not None:
             marker.set_spec(spec)
+        self._sync_auto_range_button()
+        self._sync_badge_layout(force=True)
 
     def retranslate(self, lang):
         self._lang = lang
@@ -1138,6 +1963,37 @@ class ProfilePanel(QtWidgets.QFrame):
             tip_key = tip_keys.get(key)
             if tip_key:
                 button.setToolTip(ui_text(lang, tip_key))
+        avg_btn = getattr(self, "_tool_buttons", {}).get("avg")
+        if avg_btn is not None:
+            avg_text = ui_text(lang, "profile_avg_btn")
+            avg_btn.setText(avg_text)
+            avg_btn.setMinimumWidth(
+                int(avg_btn.fontMetrics().horizontalAdvance(avg_text))
+                + avg_btn.iconSize().width() + 6
+            )
+            avg_btn.updateGeometry()
+        auto_btn = getattr(self, "auto_range_button", None)
+        if auto_btn is not None:
+            auto_btn.setToolTip(ui_text(lang, "auto_range_tip"))
+            self._sync_auto_range_button()
+        retain_btn = getattr(self, "retain_button", None)
+        if retain_btn is not None:
+            retain_btn.setText(ui_text(lang, "profile_retain_btn"))
+            retain_btn.setToolTip(ui_text(
+                lang,
+                "profile_retain_tip_tr" if self._which == "tr"
+                else "profile_retain_tip_bl"))
+        norm_btn = getattr(self, "norm_button", None)
+        if norm_btn is not None:
+            norm_btn.setText(ui_text(lang, "profile_norm_btn"))
+            if not getattr(self, "_norm_active", False):
+                norm_btn.setToolTip(ui_text(
+                    lang,
+                    "range_tip_norm_tr" if self._which == "tr"
+                    else "range_tip_norm_bl"))
+        norm_menu_btn = getattr(self, "norm_menu_button", None)
+        if norm_menu_btn is not None:
+            norm_menu_btn.setToolTip(ui_text(lang, "profile_norm_menu_tip"))
         if hasattr(self, "_avg_from_label"):
             self._avg_from_label.setText(ui_text(lang, "avg_pill_from"))
             self._avg_to_label.setText(ui_text(lang, "avg_pill_to"))
@@ -1154,6 +2010,7 @@ class ProfilePanel(QtWidgets.QFrame):
                 self.legend_window.setWindowTitle(
                     ui_text(lang, "legend_window_%s" % self._which))
                 legend.set_title(ui_text(lang, "legend_title_%s" % self._which))
+        self._sync_badge_layout(force=True)
 
     def set_placeholder(self, text=None):
         """切到空状态：清曲线/图例/标记线/旧刻度，只留提示文本。
@@ -1161,6 +2018,7 @@ class ProfilePanel(QtWidgets.QFrame):
         v1 _draw_placeholders 在无 dataset（Project->New、打开项目缺源失败）时
         会把三张图都清空；Qt 侧此前只有热图切占位，TR/BL 仍残留旧曲线/图例。
         """
+        self._emit_hover_hint("")
         if text is None:
             text = t(self._lang, "open_prompt")
         for item in self._data_items:
@@ -1179,6 +2037,10 @@ class ProfilePanel(QtWidgets.QFrame):
         except Exception:           # noqa: BLE001 - 图例不可用不应阻断空状态
             pass
         self._marker.setVisible(False)
+        for item in (getattr(self, "_norm_line", None),
+                     getattr(self, "_norm_region", None)):
+            if item is not None:
+                item.setVisible(False)
         self.stop_avg_band()
         self.clear_avg_preview()
         for side in ("bottom", "left"):
@@ -1193,6 +2055,7 @@ class ProfilePanel(QtWidgets.QFrame):
             pass
         if getattr(self, "legend_widget", None) is not None:
             self._legend_entries = []
+            self._legend_window_closed = False
             self.legend_widget.clear()
             self.legend_widget.hide()
             self.hide_floating_legend()
@@ -1238,7 +2101,7 @@ class ProfilePanel(QtWidgets.QFrame):
         return str(getattr(dataset, "name", "") or "")
 
     def render(self, x_values, values, retained, state, colors, label,
-               xlim=None, ylim=None):
+               xlim=None, ylim=None, norm_tips=None):
         """全量重绘：保留曲线 + 当前曲线 + 标记线 + 范围/刻度。"""
         self._state = state
         self._spec = colors
@@ -1344,16 +2207,27 @@ class ProfilePanel(QtWidgets.QFrame):
             source_dataset = (getattr(state.data, "tr_dataset", None)
                               or source_dataset)
         current_tip = self._dataset_tip(source_dataset)
+        self._base_current_tip = current_tip
+        norm_tips = norm_tips or {}
         for index, (_rx, _ry, rlabel) in enumerate(retained):
             label_text = str(rlabel)
+            base_tip = str(origins.get(label_text) or label_text)
+            ntip = norm_tips.get(label_text)
+            full_tip = ("%s\n%s" % (base_tip, ntip)) if ntip else base_tip
             self._legend_entries.append(
                 (label_text, label_text, retained_color(index),
                  label_text in hidden, label_text in selected, False,
-                 str(origins.get(label_text) or label_text)))
+                 full_tip))
+        cur_ntip = norm_tips.get(CURRENT_CURVE_KEY)
+        full_current_tip = (
+            "%s\n%s" % (current_tip, cur_ntip)
+            if (current_tip and cur_ntip)
+            else (cur_ntip or current_tip)
+        )
         self._legend_entries.append(
             (CURRENT_CURVE_KEY, str(label),
              colors["tr"] if self._which == "tr" else colors["bl"],
-             not bool(show_current), current_selected, True, current_tip))
+             not bool(show_current), current_selected, True, full_current_tip))
         self.legend_widget.set_spec(colors)
         self.legend_widget.set_entries(self._legend_entries)
         self._apply_ranges(xlim, ylim, state)
@@ -1403,7 +2277,7 @@ class ProfilePanel(QtWidgets.QFrame):
     # ------------------------------------------------------------------ #
     # 增量更新（点选/拖拽时只动当前曲线与标记线）
     # ------------------------------------------------------------------ #
-    def update_current(self, x_values, values, label):
+    def update_current(self, x_values, values, label, *, norm_tip=None):
         """选中坐标变化后更新当前曲线（v1 update_profiles 的增量路径）。
 
         v3.3.5：曲线形状变化时 pyqtgraph 的旧 boundingRect 不一定被 Qt 标脏
@@ -1412,23 +2286,13 @@ class ProfilePanel(QtWidgets.QFrame):
         """
         if self._current_curve is None:
             return
-        old_rect = None
-        try:
-            if self._current_curve.isVisible():
-                old_rect = QtCore.QRectF(self._current_curve.sceneBoundingRect())
-        except Exception:       # noqa: BLE001 - 场景未就绪
-            old_rect = None
+        old_rects = item_scene_rects(self._current_curve)
         x_plot = self._map_x(np.asarray(x_values, dtype=float), self._state)
         values = np.asarray(values, dtype=float)
         mask = self._current_mask(x_plot, values)
         self._current_curve.setData(x_plot[mask], values[mask])
-        new_rect = None
-        try:
-            if self._current_curve.isVisible():
-                new_rect = QtCore.QRectF(self._current_curve.sceneBoundingRect())
-        except Exception:       # noqa: BLE001 - 场景未就绪
-            new_rect = None
-        invalidate_scene_rects(self.plot, [old_rect, new_rect])
+        new_rects = item_scene_rects(self._current_curve)
+        invalidate_scene_rects(self.plot, old_rects + new_rects, margin=6)
         if label is not None:
             try:
                 self._current_curve.opts["name"] = str(label)
@@ -1440,11 +2304,16 @@ class ProfilePanel(QtWidgets.QFrame):
             if getattr(self, "legend_widget", None) is not None and self._legend_entries:
                 entries = list(self._legend_entries)
                 last = entries[-1]
+                base_tip = getattr(self, "_base_current_tip", "")
+                tip = (
+                    "%s\n%s" % (base_tip, norm_tip)
+                    if (base_tip and norm_tip)
+                    else (norm_tip or base_tip or last[-1])
+                )
                 # 只更新当前曲线那一行的显示文案，身份键（last[0]）不变
-                entries[-1] = (last[0], str(label)) + tuple(last[2:])
+                entries[-1] = (last[0], str(label)) + tuple(last[2:-1]) + (tip,)
                 self._legend_entries = entries
                 self.legend_widget.set_entries(entries)
-                self._place_legend()
 
     def update_marker(self, index):
         """把标记线移到第 index 个采样点（越界/非正 log 时隐藏）。"""
@@ -1551,10 +2420,53 @@ class ProfilePanel(QtWidgets.QFrame):
             self._dragging = False
             self.interaction_finished.emit()
 
+    def _on_press_cancelled(self):
+        marker = getattr(self, "linlog_marker", None)
+        if marker is not None and marker.is_dragging() and marker.is_panel_captured():
+            marker.cancel_drag()
+        if self._box_start is not None or self._box_rect is not None:
+            self._clear_box()
+        self._avg_pointer_captured = False
+        was_drag = bool(self._dragging)
+        self._dragging = False
+        if was_drag:
+            self.interaction_finished.emit()
+
     def is_dragging(self):
         return bool(self._dragging)
 
+    def _emit_hover_hint(self, hint):
+        hint = str(hint or "")
+        if hint != self._last_hover_hint:
+            self._last_hover_hint = hint
+            self.hover_hint_changed.emit(hint)
+
+    def clear_hover_hint_cache(self):
+        """Reset cached hover hint so the next hover re-emits cleanly."""
+        self._last_hover_hint = ""
+
+    def _on_legend_hover_hint(self, hint):
+        if hint:
+            self._last_hover_hint = ""
+
+    def _hover_hint_for_pos(self, scene_pos):
+        if self._x_raw.size == 0 or scene_pos is None:
+            return ""
+        marker = getattr(self, "linlog_marker", None)
+        if marker is not None and (marker.is_dragging() or marker.hit_test(scene_pos)):
+            return "hint_linlog_marker"
+        if axis_band_at(self.plot_item, self.view_box, scene_pos) in ("x", "y"):
+            return "hint_axis_band"
+        if self.view_box.sceneBoundingRect().contains(scene_pos):
+            if self._box_armed:
+                return ""
+            if self._avg_active:
+                return "hint_profile_avg"
+            return "hint_profile_plot"
+        return ""
+
     def _on_hovered(self, scene_pos):
+        self._emit_hover_hint(self._hover_hint_for_pos(scene_pos))
         marker = getattr(self, "linlog_marker", None)
         if marker is not None and (marker.is_dragging() or marker.hit_test(scene_pos)):
             self.plot.setCursor(marker.hover_cursor())
@@ -1574,6 +2486,7 @@ class ProfilePanel(QtWidgets.QFrame):
 
     def _on_pointer_left(self):
         self.plot.setCursor(QtCore.Qt.ArrowCursor)
+        self._emit_hover_hint("")
 
     # ------------------------------------------------------------------ #
     # B6 gap-ui：坐标轴双击编辑 / 右键菜单 / 框选缩放 / 滚轮缩放
@@ -1655,6 +2568,8 @@ class ProfilePanel(QtWidgets.QFrame):
     def set_box_zoom(self, armed):
         """Box 开关：开启后左键拖出矩形框选 X/Y 一起缩放（再点退出）。"""
         self._box_armed = bool(armed)
+        if self._box_armed:
+            self._emit_hover_hint("")
         button = self._tool_buttons.get("box")
         if button is not None:
             button.setChecked(self._box_armed)

@@ -235,7 +235,7 @@ QMenuBar {
     border: none;
     border-bottom: 1px solid $HEADER_BORDER;
     padding: 0 8px;
-    min-height: 28px;
+    min-height: 32px;
     font-size: $BODY_PT;
 }
 QMenuBar::item {
@@ -325,19 +325,53 @@ QLabel#status_right {
     color: $MUTED_2;
     font-size: $AUX_PT;
 }
-QToolButton#lang_button {
+QWidget#menubar_corner_bar {
     background: transparent;
+    border: none;
+}
+QToolButton#help_button {
+    background: $CHIP_BG;
     color: $HEADER_FG;
-    border: 1px solid $HEADER_BORDER;
-    border-radius: 11px;
-    padding: 3px 10px;
-    margin: 0 10px 0 4px;
+    border: 1px solid $CHIP_BORDER;
+    border-radius: 8px;
+    min-width: 14px;
+    min-height: 20px;
+    padding: 2px 8px;
+    margin: 0px;
+    font-weight: 700;
+    font-size: $BODY_PT;
+}
+QToolButton#help_button:hover {
+    background: $HEADER_HOVER;
+    color: $TEXT;
+    border-color: $ACCENT;
+}
+QToolButton#help_button:pressed {
+    background: $PRESS_BG;
+}
+QToolButton#help_button:focus {
+    border: 1px solid $FOCUS_BORDER;
+}
+QToolButton#help_button:disabled {
+    color: $MUTED_2;
+    background: $INSET_BG;
+}
+QToolButton#lang_button {
+    background: $CHIP_BG;
+    color: $HEADER_FG;
+    border: 1px solid $CHIP_BORDER;
+    border-radius: 8px;
+    min-width: 22px;
+    min-height: 20px;
+    padding: 2px 10px;
+    margin: 0px;
     font-weight: 600;
     font-size: $BODY_PT;
 }
 QToolButton#lang_button:hover {
     background: $HEADER_HOVER;
     color: $TEXT;
+    border-color: $ACCENT;
 }
 QToolButton#lang_button:pressed {
     background: $PRESS_BG;
@@ -573,6 +607,216 @@ QPushButton#open_csv_button:hover {
 }
 QPushButton#open_csv_button:pressed {
     background: $ACCENT_HOVER;
+}
+QFrame#tr_norm_group, QFrame#bl_norm_group {
+    background: transparent;
+    border: none;
+}
+QToolButton#tr_norm_button, QToolButton#bl_norm_button {
+    background: $SOFT_BG;
+    color: $ACCENT;
+    border: 1px solid $ACCENT;
+    border-top-left-radius: 7px;
+    border-bottom-left-radius: 7px;
+    border-top-right-radius: 0px;
+    border-bottom-right-radius: 0px;
+    padding: 3px 8px;
+    font-weight: 600;
+}
+QToolButton#tr_norm_button:hover, QToolButton#bl_norm_button:hover {
+    background: $CHIP_ACTIVE_BG;
+    border-color: $ACCENT_HOVER;
+    color: $ACCENT_HOVER;
+}
+QToolButton#tr_norm_button:checked, QToolButton#bl_norm_button:checked {
+    background: $ACCENT;
+    color: $PRIMARY_FG;
+    border-color: $ACCENT;
+}
+QToolButton#tr_norm_button:checked:hover, QToolButton#bl_norm_button:checked:hover {
+    background: $ACCENT_HOVER;
+    border-color: $ACCENT_HOVER;
+}
+QToolButton#tr_norm_button:pressed, QToolButton#bl_norm_button:pressed {
+    background: $ACCENT_HOVER;
+    color: $PRIMARY_FG;
+    border-color: $ACCENT_HOVER;
+}
+QToolButton#tr_norm_button:disabled, QToolButton#bl_norm_button:disabled {
+    background: $INSET_BG;
+    color: $MUTED_2;
+    border-color: $DIVIDER;
+}
+QToolButton#tr_norm_menu_button, QToolButton#bl_norm_menu_button {
+    background: $SOFT_BG;
+    color: $ACCENT;
+    border: 1px solid $ACCENT;
+    border-left: none;
+    border-top-left-radius: 0px;
+    border-bottom-left-radius: 0px;
+    border-top-right-radius: 7px;
+    border-bottom-right-radius: 7px;
+    padding: 3px 0px;
+    font-weight: 600;
+}
+QToolButton#tr_norm_menu_button:hover, QToolButton#bl_norm_menu_button:hover {
+    background: $CHIP_ACTIVE_BG;
+    border-color: $ACCENT_HOVER;
+    color: $ACCENT_HOVER;
+}
+QToolButton#tr_norm_menu_button:checked, QToolButton#bl_norm_menu_button:checked {
+    background: $ACCENT;
+    color: $PRIMARY_FG;
+    border-color: $ACCENT;
+    border-left: 1px solid rgba(255, 255, 255, 0.35);
+}
+QToolButton#tr_norm_menu_button:checked:hover, QToolButton#bl_norm_menu_button:checked:hover {
+    background: $ACCENT_HOVER;
+    border-color: $ACCENT_HOVER;
+    border-left: 1px solid rgba(255, 255, 255, 0.45);
+}
+QToolButton#tr_norm_menu_button:pressed, QToolButton#bl_norm_menu_button:pressed {
+    background: $ACCENT_HOVER;
+    color: $PRIMARY_FG;
+    border-color: $ACCENT_HOVER;
+}
+QToolButton#tr_norm_menu_button:disabled, QToolButton#bl_norm_menu_button:disabled {
+    background: $INSET_BG;
+    color: $MUTED_2;
+    border-color: $DIVIDER;
+    border-left: none;
+}
+/* ---- 曲线面板顶栏（统一 9pt 清晰字阶、舒适留白与自适应双行） ---- */
+QToolButton#tr_auto_range_btn, QToolButton#bl_auto_range_btn {
+    background: transparent;
+    color: $TEXT;
+    border: 1px solid transparent;
+    border-radius: 7px;
+    padding: 2px 6px;
+    margin: 0px;
+    font-size: $AUX_PT;
+    font-weight: 600;
+}
+QToolButton#tr_auto_range_btn:hover, QToolButton#bl_auto_range_btn:hover {
+    background: $HEADER_HOVER;
+    border-color: $CHIP_BORDER;
+}
+QToolButton#tr_auto_range_btn:checked, QToolButton#bl_auto_range_btn:checked {
+    background: $CHIP_ACTIVE_BG;
+    color: $ACCENT;
+    border: 1px solid $ACCENT;
+}
+QToolButton#tr_auto_range_btn:pressed, QToolButton#bl_auto_range_btn:pressed {
+    background: $PRESS_BG;
+}
+QToolButton#tr_auto_range_btn:focus, QToolButton#bl_auto_range_btn:focus {
+    border: 1px solid $FOCUS_BORDER;
+}
+QToolButton#tr_auto_range_btn:disabled, QToolButton#bl_auto_range_btn:disabled {
+    color: $MUTED_2;
+    background: transparent;
+}
+QPushButton#tr_avg_btn, QPushButton#bl_avg_btn {
+    font-size: $AUX_PT;
+    font-weight: 600;
+    padding: 2px 6px;
+}
+QFrame#tr_badge QLabel, QFrame#bl_badge QLabel {
+    font-size: $AUX_PT;
+    color: $MUTED;
+}
+QFrame#tr_badge QComboBox, QFrame#bl_badge QComboBox {
+    font-size: $AUX_PT;
+    padding: 3px 4px 3px 7px;
+    min-height: 20px;
+    border-radius: 7px;
+}
+QFrame#tr_badge QComboBox::drop-down, QFrame#bl_badge QComboBox::drop-down {
+    width: 18px;
+}
+QFrame#tr_badge QComboBox::down-arrow, QFrame#bl_badge QComboBox::down-arrow {
+    width: 9px;
+    height: 9px;
+}
+QFrame#tr_badge QLineEdit, QFrame#bl_badge QLineEdit {
+    font-size: $AUX_PT;
+    padding: 3px 7px;
+    min-height: 20px;
+    border-radius: 7px;
+}
+QFrame#tr_badge QCheckBox, QFrame#bl_badge QCheckBox {
+    font-size: $AUX_PT;
+    spacing: 5px;
+}
+QFrame#tr_badge QCheckBox::indicator, QFrame#bl_badge QCheckBox::indicator {
+    width: 14px;
+    height: 14px;
+}
+QPushButton#bl_sync_scale_button {
+    font-size: $AUX_PT;
+    font-weight: 600;
+    padding: 3px 10px;
+    min-height: 20px;
+    border-radius: 7px;
+}
+QToolButton#tr_retain_button, QToolButton#bl_retain_button {
+    background: $SOFT_BG;
+    color: $TEXT;
+    border: 1px solid $CARD_BORDER;
+    border-radius: 7px;
+    padding: 3px 7px;
+    font-size: $AUX_PT;
+    font-weight: 600;
+}
+QToolButton#tr_retain_button:hover, QToolButton#bl_retain_button:hover {
+    background: $HOVER_BG;
+    border-color: $ACCENT;
+    color: $ACCENT;
+}
+QToolButton#tr_retain_button:pressed, QToolButton#bl_retain_button:pressed {
+    background: $PRESS_BG;
+}
+QToolButton#tr_retain_button:focus, QToolButton#bl_retain_button:focus {
+    border: 1px solid $FOCUS_BORDER;
+}
+QToolButton#tr_retain_button:disabled, QToolButton#bl_retain_button:disabled {
+    color: $MUTED_2;
+    background: $INSET_BG;
+    border-color: $DIVIDER;
+}
+QFrame#tr_badge QToolButton#tr_norm_button, QFrame#bl_badge QToolButton#bl_norm_button {
+    font-size: $AUX_PT;
+    padding: 3px 7px;
+}
+QFrame#tr_badge QToolButton#tr_norm_menu_button, QFrame#bl_badge QToolButton#bl_norm_menu_button {
+    font-size: $AUX_PT;
+    padding: 3px 0px;
+}
+QFrame#tr_badge QToolButton#tr_fit_button {
+    font-size: $AUX_PT;
+    padding: 3px 9px;
+}
+QPushButton#chirp_button {
+    background: $SOFT_BG;
+    color: $TEXT;
+    border: 1px solid $CARD_BORDER;
+    border-radius: 10px;
+    font-weight: 600;
+    padding: 4px 12px;
+    min-height: 22px;
+}
+QPushButton#chirp_button:hover {
+    background: $HOVER_BG;
+    border-color: $ACCENT;
+    color: $ACCENT;
+}
+QPushButton#chirp_button:pressed {
+    background: $PRESS_BG;
+}
+QPushButton#chirp_button:disabled {
+    background: $INSET_BG;
+    color: $MUTED_2;
+    border-color: $DIVIDER;
 }
 
 /* ---------------------------- 输入 / 下拉 ---------------------------- */

@@ -1001,6 +1001,58 @@ def ui_axis_label_font():
     return _ui_font(UI_AXIS_LABEL_POINT_SIZE)
 
 
+def item_scene_rects(item):
+    """Collect non-null scene bounding rects for a pyqtgraph item.
+
+    Handles composite items such as ``PlotDataItem`` (whose own
+    ``boundingRect()`` is empty while geometry lives on ``.curve`` and
+    ``.scatter``) and ``LinearRegionItem`` (whose child ``InfiniteLine``
+    handles live in ``.lines``).
+    """
+    if item is None:
+        return []
+    try:
+        if not item.isVisible():
+            return []
+    except Exception:       # noqa: BLE001 - 场景已销毁时不外溢
+        return []
+
+    rects = []
+
+    def _collect(target):
+        if target is None:
+            return
+        try:
+            if not target.isVisible():
+                return
+            rect = QtCore.QRectF(target.sceneBoundingRect())
+        except Exception:   # noqa: BLE001 - 场景未就绪或已销毁
+            return
+        if not rect.isNull():
+            rects.append(rect)
+
+    curve = getattr(item, "curve", None)
+    scatter = getattr(item, "scatter", None)
+    lines = getattr(item, "lines", None)
+    if curve is not None or scatter is not None:
+        _collect(curve)
+        _collect(scatter)
+        if not rects:
+            _collect(item)
+        return rects
+    if lines is not None:
+        _collect(item)
+        try:
+            line_iter = list(lines)
+        except Exception:   # noqa: BLE001
+            line_iter = ()
+        for line in line_iter:
+            _collect(line)
+        return rects
+    _collect(item)
+    return rects
+
+
 def invalidate_scene_rects(view, rects, margin=2):
     """显式重绘若干场景矩形（v3.3.3 十字线/标记线拖动残影修复）。
 

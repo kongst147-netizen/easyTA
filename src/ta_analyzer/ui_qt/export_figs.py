@@ -49,6 +49,7 @@ from matplotlib.ticker import AutoMinorLocator, FuncFormatter, Locator
 import numpy as np
 from numpy import ma
 
+from . import normalization as normalization_mod
 from .i18n import L
 from .normalization import current_spectrum_key, resolve_color_levels
 from .plotting import (
@@ -414,7 +415,8 @@ def _tr_ylabel(state):
     """归一化（非冻结轴模式）时导出 a.u. 归一化坐标。"""
     norm_state = state.kinetics_norm or {}
     if _norm_active(norm_state) and not norm_state.get("keep_axis"):
-        return "Norm. @ %s (a.u.)" % _norm_label(norm_state)
+        return (normalization_mod.format_axis_label(norm_state, "ps")
+                or ("Norm. @ %s (a.u.)" % _norm_label(norm_state)))
     return _signal_ylabel(state.unit_scale)
 
 
@@ -422,7 +424,8 @@ def _bl_ylabel(state):
     """归一化（非冻结轴模式）时导出 a.u. 归一化坐标。"""
     norm_state = state.spectrum_norm or {}
     if _norm_active(norm_state) and not norm_state.get("keep_axis"):
-        return "Norm. @ %s (a.u.)" % _norm_label(norm_state)
+        return (normalization_mod.format_axis_label(norm_state, "nm")
+                or ("Norm. @ %s (a.u.)" % _norm_label(norm_state)))
     return _signal_ylabel(state.unit_scale)
 
 
@@ -459,6 +462,24 @@ def _apply_norm(norm_state, y, label, unit_scale=None):
     if not _norm_active(norm_state):
         return y
     return y * _curve_norm_scale(norm_state, label, unit_scale)
+
+
+def _apply_norm_curve(norm_state, y, x, key, unit_scale=None, *, aliases=()):
+    """Apply live-rule or legacy-frozen normalization to an exported curve."""
+    y_arr = np.asarray(y, dtype=float)
+    if not _norm_active(norm_state):
+        return y_arr
+    if norm_state.get("live", False):
+        scaled, _factor = normalization_mod.apply_curve(
+            norm_state, y_arr, x, key, unit_scale, aliases=())
+        return scaled
+    scaled, factor = normalization_mod.apply_curve(
+        norm_state, y_arr, x, key, unit_scale, aliases=aliases)
+    if factor is not None:
+        return scaled
+    if norm_state.get("factor") is not None:
+        return _apply_norm(norm_state, y_arr, key, unit_scale)
+    return y_arr
 
 
 # --------------------------------------------------------------------------- #
@@ -904,9 +925,14 @@ def render_tr(state):
     theme = _plot_theme_spec(state)
     t = _current_tr_times(state)
     cur_label = _current_tr_label(state)
-    # v1 _apply_tr_norm 在 label=None 时会取当前曲线标签作为归一化 key。
-    y = _apply_norm(state.kinetics_norm, _current_tr_values(state),
-                    cur_label, state.unit_scale)
+    y = _apply_norm_curve(
+        state.kinetics_norm,
+        _current_tr_values(state),
+        t,
+        CURRENT_CURVE_KEY,
+        state.unit_scale,
+        aliases=(cur_label,),
+    )
     tr_scale = normalize_time_scale(state.tr_scale, default="linear")
     log = (tr_scale == "log")
     linlog = (tr_scale == "linlog")
@@ -923,9 +949,13 @@ def render_tr(state):
         if not np.any(m):
             continue
         lw = 2.5 if rlabel in state.tr_selected else 1.0
-        ry_n = _apply_norm(state.kinetics_norm,
-                           np.asarray(ry).ravel() * state.unit_scale,
-                           rlabel, state.unit_scale)
+        ry_n = _apply_norm_curve(
+            state.kinetics_norm,
+            np.asarray(ry).ravel() * state.unit_scale,
+            rt,
+            rlabel,
+            state.unit_scale,
+        )
         line = ax.plot(rt[m], ry_n[m], lw=lw,
                        alpha=0.45, label=rlabel, picker=True,
                        color=theme["palette"][color_idx
@@ -1035,18 +1065,28 @@ def render_bl(state):
     cur_label = _current_bl_label(state)
     current_key = current_spectrum_key(
         state.dataset, state.t_idx, state.heatmap_mode)
-    y = _apply_norm(state.spectrum_norm,
-                    _current_bl_values(state) * state.unit_scale, current_key,
-                    state.unit_scale)
+    cur_aliases = tuple(k for k in (current_key, cur_label) if k)
+    y = _apply_norm_curve(
+        state.spectrum_norm,
+        _current_bl_values(state) * state.unit_scale,
+        wl,
+        CURRENT_CURVE_KEY,
+        state.unit_scale,
+        aliases=cur_aliases,
+    )
 
     # 保留光谱按各自行键查找比例。
     lines = {}
     for color_idx, (rwl, ry, rlabel) in enumerate(state.retained_bl):
         lw = 2.5 if rlabel in state.bl_selected else 1.0
         rwl = np.asarray(rwl)
-        ry_n = _apply_norm(state.spectrum_norm,
-                           np.asarray(ry).ravel() * state.unit_scale,
-                           rlabel, state.unit_scale)
+        ry_n = _apply_norm_curve(
+            state.spectrum_norm,
+            np.asarray(ry).ravel() * state.unit_scale,
+            rwl,
+            rlabel,
+            state.unit_scale,
+        )
         line = ax.plot(rwl, ry_n, lw=lw, alpha=0.45,
                        label=rlabel, picker=True,
                        color=theme["palette"][color_idx

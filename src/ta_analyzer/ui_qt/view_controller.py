@@ -6,6 +6,7 @@ from functools import partial
 import numpy as np
 
 from ..io import prefs as prefs_mod
+from . import normalization as normalization_mod
 from .i18n import L
 from .menus_shortcuts import retranslate_menus
 from .plotting import (
@@ -20,7 +21,8 @@ from .plotting import (
     robust_range,
     sanitize_linlog_threshold,
 )
-from .strings import ui_text
+from .state import CURRENT_CURVE_KEY
+from .strings import STRINGS, ui_text
 from .theme import CMAP_CHOICES, apply_theme, normalize_theme
 
 
@@ -152,9 +154,9 @@ def retranslate(app):
                 pass
     if app.data.dataset is not None:
         app.redraw_all()
+    else:
+        app._sync_toolbars()
     app._resync_avg_band()
-
-
 def sync_dialog_color_attrs(app):
     """Synchronize legacy COLOR_* instance attributes from active theme palette."""
     from . import theme as theme_mod
@@ -215,6 +217,11 @@ def redraw_all(app):
         app.tr_panel._marker.setVisible(False)
         app.bl_panel._marker.setVisible(False)
         app.bl_panel.set_sync_scale_enabled(not app._norm_active("bl"))
+        for panel in (app.tr_panel, app.bl_panel):
+            if hasattr(panel, "set_can_reset_zoom"):
+                panel.set_can_reset_zoom(False)
+            if hasattr(panel, "set_retain_enabled"):
+                panel.set_retain_enabled(False)
         app._sync_kinetics_fit_actions()
         app._sync_kinetics_fit_history()
         app._sync_global_kinetics_fit()
@@ -279,14 +286,42 @@ def retained_tr_for_plot(app):
     return result
 
 
+def _visible_y_slice(axis, values, x_range=None, *, log_x=False):
+    """Filter Y values to points inside the visible X range (fallback: all finite)."""
+    x = np.asarray(axis, dtype=float).ravel()
+    y = np.asarray(values, dtype=float).ravel()
+    if x.size != y.size or not x.size:
+        return y[np.isfinite(y)]
+    mask = np.isfinite(x) & np.isfinite(y)
+    if log_x:
+        mask = mask & (x > 0.0)
+    if x_range is not None and len(x_range) == 2:
+        try:
+            lo, hi = sorted((float(x_range[0]), float(x_range[1])))
+        except (TypeError, ValueError):
+            lo, hi = None, None
+        if lo is not None and np.isfinite(lo) and np.isfinite(hi):
+            tol = max(1e-12, abs(hi - lo) * 1e-12)
+            in_win = mask & (x >= lo - tol) & (x <= hi + tol)
+            if np.any(in_win):
+                return y[in_win]
+    return y[mask]
+
+
 def retained_bl_for_plot(app):
     """Scale and normalize retained spectra for display."""
-    return [(np.asarray(wavelengths, dtype=float),
-             app._apply_bl_norm(
-                 np.asarray(values, dtype=float) * app.view.unit_scale,
-                 label=label),
-             str(label))
-            for wavelengths, values, label in app.retained.spectra]
+    scale = app.view.unit_scale
+    active = app._norm_active("bl")
+    result = []
+    for wavelengths, values, label in app.retained.spectra:
+        wavelengths = np.asarray(wavelengths, dtype=float)
+        values = np.asarray(values, dtype=float) * scale
+        label = str(label)
+        if active:
+            values = values * float(
+                app._curve_norm_scale("bl", values, wavelengths, label))
+        result.append((wavelengths, values, label))
+    return result
 
 
 def tr_target_ylim(app):
@@ -294,16 +329,25 @@ def tr_target_ylim(app):
     if not (app.ranges.auto_lock_tr or app.ranges.lock_all_tr):
         return None
     times = app._current_tr_times()
-    values = app._apply_tr_norm(app._current_tr_values(), times)
+    values = app._apply_tr_norm(
+        app._current_tr_values(), times, CURRENT_CURVE_KEY)
+    norm_active = app._norm_active("tr")
+    xlim = app._tr_xlim() if norm_active else None
+    log_x = (getattr(app.view, "tr_scale", "linear") == "log")
     parts = []
-    if not app._current_curve_hidden("tr"):
-        parts.append(values)
+    if app.view.show_current_tr and not app._current_curve_hidden("tr"):
+        parts.append(
+            _visible_y_slice(times, values, xlim, log_x=log_x)
+            if norm_active else values)
     if app.ranges.auto_lock_tr:
         return full_range(parts[0]) if parts else None
-    for _times, retained_values, label in app._retained_tr_for_plot():
+    for ret_times, retained_values, label in app._retained_tr_for_plot():
         if str(label) in app.retained.tr_hidden:
             continue
-        parts.append(np.asarray(retained_values, dtype=float))
+        arr = np.asarray(retained_values, dtype=float)
+        parts.append(
+            _visible_y_slice(ret_times, arr, xlim, log_x=log_x)
+            if norm_active else arr)
     if not parts:
         return None
     return full_range(np.concatenate(parts))
@@ -313,16 +357,27 @@ def bl_target_ylim(app):
     """Compute auto Y-axis range for spectrum plot, or None if unlocked."""
     if not (app.ranges.auto_lock_bl or app.ranges.lock_all_bl):
         return None
+    wavelengths = np.asarray(app.data.dataset.wavelengths, dtype=float)
+    norm_active = app._norm_active("bl")
+    xlim = app._bl_xlim() if norm_active else None
     parts = []
     if app.view.show_current_bl and not app._current_curve_hidden("bl"):
-        parts.append(app._apply_bl_norm(
-            app._current_bl_values() * app.view.unit_scale))
+        cur_vals = app._current_bl_values() * app.view.unit_scale
+        if norm_active:
+            cur_vals = cur_vals * float(
+                app._curve_norm_scale(
+                    "bl", cur_vals, wavelengths, CURRENT_CURVE_KEY))
+            parts.append(_visible_y_slice(wavelengths, cur_vals, xlim))
+        else:
+            parts.append(cur_vals)
     if app.ranges.auto_lock_bl:
         return full_range(parts[0]) if parts else None
-    for _wavelengths, retained_values, label in app._retained_bl_for_plot():
+    for ret_wl, retained_values, label in app._retained_bl_for_plot():
         if str(label) in app.retained.bl_hidden:
             continue
-        parts.append(np.asarray(retained_values, dtype=float))
+        arr = np.asarray(retained_values, dtype=float)
+        parts.append(
+            _visible_y_slice(ret_wl, arr, xlim) if norm_active else arr)
     if not parts:
         return None
     return full_range(np.concatenate(parts))
@@ -333,16 +388,24 @@ def redraw_tr(app):
     if app.data.dataset is None:
         return
     times = app._current_tr_times()
-    values = app._apply_tr_norm(app._current_tr_values(), times)
+    values = app._apply_tr_norm(
+        app._current_tr_values(), times, CURRENT_CURVE_KEY)
     label = app._current_tr_label()
     ylim = app._tr_target_ylim()
     if ylim is not None:
         app.ranges.tr_ylim = ylim
     spec = app._plot_spec()
     app.tr_panel.ylabel_override = app._tr_ylabel()
+    norm_tips = (app._curve_norm_tips("tr")
+                 if (app._norm_active("tr") and hasattr(app, "_curve_norm_tips"))
+                 else None)
+    render_kwargs = {"xlim": app._tr_xlim(), "ylim": app.ranges.tr_ylim}
+    if norm_tips:
+        render_kwargs["norm_tips"] = norm_tips
     app.tr_panel.render(times, values, app._retained_tr_for_plot(),
-                        app.state, spec, label,
-                        xlim=app._tr_xlim(), ylim=app.ranges.tr_ylim)
+                        app.state, spec, label, **render_kwargs)
+    if hasattr(app.tr_panel, "set_norm_guide"):
+        app.tr_panel.set_norm_guide(app._norm_state("tr"), app.state)
     app.tr_panel.set_current_source(app._tr_view_dataset(), label)
     app.tr_panel.update_marker(
         app.data.tr_t_idx if app.data.tr_dataset is not None
@@ -357,17 +420,28 @@ def redraw_bl(app):
     if app.data.dataset is None:
         return
     wavelengths = np.asarray(app.data.dataset.wavelengths, dtype=float)
-    values = app._apply_bl_norm(
-        app._current_bl_values() * app.view.unit_scale)
+    cur_vals = app._current_bl_values() * app.view.unit_scale
+    if app._norm_active("bl"):
+        cur_vals = cur_vals * float(
+            app._curve_norm_scale(
+                "bl", cur_vals, wavelengths, CURRENT_CURVE_KEY))
+    values = cur_vals
     label = app._current_bl_label()
     ylim = app._bl_target_ylim()
     if ylim is not None:
         app.ranges.bl_ylim = ylim
     spec = app._plot_spec()
     app.bl_panel.ylabel_override = app._bl_ylabel()
+    norm_tips = (app._curve_norm_tips("bl")
+                 if (app._norm_active("bl") and hasattr(app, "_curve_norm_tips"))
+                 else None)
+    render_kwargs = {"xlim": app._bl_xlim(), "ylim": app.ranges.bl_ylim}
+    if norm_tips:
+        render_kwargs["norm_tips"] = norm_tips
     app.bl_panel.render(wavelengths, values, app._retained_bl_for_plot(),
-                        app.state, spec, label,
-                        xlim=app._bl_xlim(), ylim=app.ranges.bl_ylim)
+                        app.state, spec, label, **render_kwargs)
+    if hasattr(app.bl_panel, "set_norm_guide"):
+        app.bl_panel.set_norm_guide(app._norm_state("bl"), app.state)
     app.bl_panel.update_marker(app.data.wl_idx)
     app._sync_toolbars()
 
@@ -386,7 +460,34 @@ def sync_toolbars(app):
     app.bl_panel.set_tool_state("x_all", app.ranges.lock_all_x_bl)
     app.tr_panel.set_tool_state("avg", app.is_avg_band_active("tr"))
     app.bl_panel.set_tool_state("avg", app.is_avg_band_active("bl"))
+    lang = getattr(app, "lang", "EN")
+    has_data = app.data.dataset is not None
+    for which, panel, unit in (("tr", app.tr_panel, "ps"),
+                               ("bl", app.bl_panel, "nm")):
+        if hasattr(panel, "set_norm_state"):
+            active = app._norm_active(which)
+            if active:
+                summary = normalization_mod.format_state_summary(
+                    app._norm_state(which), lang=lang, unit_suffix=unit)
+                tip = ui_text(lang, "range_tip_norm_active").format(
+                    summary=summary)
+            else:
+                idle_fn = getattr(app, "_norm_idle_tooltip", None)
+                tip = idle_fn(which) if callable(idle_fn) else None
+            try:
+                panel.set_norm_state(
+                    active, tooltip=tip, enabled=(has_data or active))
+            except TypeError:
+                panel.set_norm_state(active, tooltip=tip)
     app.bl_panel.set_sync_scale_enabled(not app._norm_active("bl"))
+    can_reset_fn = getattr(app, "can_reset_profile_zoom", None)
+    for which, panel in (("tr", app.tr_panel), ("bl", app.bl_panel)):
+        if hasattr(panel, "set_can_reset_zoom"):
+            can_reset = (can_reset_fn(which) if callable(can_reset_fn)
+                         else can_reset_profile_zoom(app, which))
+            panel.set_can_reset_zoom(bool(can_reset))
+        if hasattr(panel, "set_retain_enabled"):
+            panel.set_retain_enabled(has_data)
     app.controls_panel.set_cmap(app.view.cmap_name)
     app._sync_kinetics_fit_actions()
     app._global_kinetics_fit_action.setEnabled(app._global_kinetics_fit_enabled())
@@ -423,12 +524,18 @@ def on_unit_action(app, unit_label, _checked=False):
         ranges.vmin *= ratio
     if ranges.vmax is not None:
         ranges.vmax *= ratio
-    if ranges.tr_ylim is not None:
+    if ranges.tr_ylim is not None and not app._norm_active("tr"):
         ranges.tr_ylim = (ranges.tr_ylim[0] * ratio,
                           ranges.tr_ylim[1] * ratio)
     if ranges.bl_ylim is not None and not app._norm_active("bl"):
         ranges.bl_ylim = (ranges.bl_ylim[0] * ratio,
                           ranges.bl_ylim[1] * ratio)
+    pre_norm = getattr(app, "_pre_norm_view", None)
+    if isinstance(pre_norm, dict):
+        for entry in pre_norm.values():
+            if isinstance(entry, dict) and entry.get("ylim") is not None:
+                ylo, yhi = entry["ylim"]
+                entry["ylim"] = (float(ylo) * ratio, float(yhi) * ratio)
     app._sync_unit_actions()
     app.redraw_all()
     app._resync_avg_band()
@@ -503,7 +610,12 @@ def on_tr_style_changed(app, style):
 
 def on_show_tr_changed(app, visible):
     """Toggle visibility of the current TR kinetics curve."""
-    app.view.show_current_tr = bool(visible)
+    visible = bool(visible)
+    app.view.show_current_tr = visible
+    if visible:
+        app.retained.tr_hidden.discard(CURRENT_CURVE_KEY)
+    else:
+        app.retained.tr_hidden.add(CURRENT_CURVE_KEY)
     if app.data.dataset is not None:
         app.redraw_tr()
     app._update_window_title()
@@ -511,7 +623,12 @@ def on_show_tr_changed(app, visible):
 
 def on_show_bl_changed(app, visible):
     """Toggle visibility of the current BL spectrum curve."""
-    app.view.show_current_bl = bool(visible)
+    visible = bool(visible)
+    app.view.show_current_bl = visible
+    if visible:
+        app.retained.bl_hidden.discard(CURRENT_CURVE_KEY)
+    else:
+        app.retained.bl_hidden.add(CURRENT_CURVE_KEY)
     if app.data.dataset is not None:
         app.redraw_bl()
     app._update_window_title()
@@ -626,10 +743,14 @@ def edit_linlog_range(app, source=None):
 
 def sync_heatmap_actions(app):
     """Sync heatmap mode/time-scale radio actions and HeatPanel flags."""
+    indiv_fn = getattr(app, "_individual_times_available", None)
+    indiv_avail = bool(indiv_fn()) if callable(indiv_fn) else False
     for action, mode in zip(app._heatmap_mode_actions,
                             ("common", "per_wavelength")):
         action.setChecked(
             (app.view.heatmap_mode == "individual") == (mode == "per_wavelength"))
+        if mode == "per_wavelength":
+            action.setEnabled(indiv_avail)
     for action, scale in zip(app._heatmap_scale_actions,
                              ("log", "linear", "linlog")):
         action.setChecked(app.view.heatmap_time_scale == scale)
@@ -785,12 +906,14 @@ def auto_tr_y(app):
     if app.data.dataset is None:
         return
     parts = []
-    if not app._current_curve_hidden("tr"):
-        parts.append(app._current_tr_values())
-    for _times, values, label in app.retained.curves:
+    if app.view.show_current_tr and not app._current_curve_hidden("tr"):
+        times = app._current_tr_times()
+        parts.append(app._apply_tr_norm(
+            app._current_tr_values(), times, CURRENT_CURVE_KEY))
+    for _times, values, label in app._retained_tr_for_plot():
         if str(label) in app.retained.tr_hidden:
             continue
-        parts.append(np.asarray(values, dtype=float) * app.view.unit_scale)
+        parts.append(np.asarray(values, dtype=float))
     if not parts:
         return
     app.ranges.tr_ylim = full_range(np.concatenate(parts))
@@ -939,12 +1062,9 @@ def reset_colorbar_auto(app):
     return app.heat_panel.levels()
 
 
-def build_colorbar_menu(app):
-    """Build the heatmap colorbar context menu."""
-    from PySide6 import QtWidgets
-
-    menu = QtWidgets.QMenu(app)
-    menu.setObjectName("colorbar_menu")
+def populate_colorbar_menu(app, menu):
+    """Populate a QMenu with heatmap colorbar presets, center-0 toggle, and colormaps."""
+    menu.clear()
     has_data = app.data.dataset is not None
     act_sym = menu.addAction(
         ui_text(app.lang, "cbar_sym_max"), app.set_colorbar_symmetric)
@@ -975,6 +1095,15 @@ def build_colorbar_menu(app):
     for action in (act_sym, act_sym_r, act_rob, act_rst, act_edit):
         action.setEnabled(has_data)
     return menu
+
+
+def build_colorbar_menu(app):
+    """Build the heatmap colorbar context menu."""
+    from PySide6 import QtWidgets
+
+    menu = QtWidgets.QMenu(app)
+    menu.setObjectName("colorbar_menu")
+    return populate_colorbar_menu(app, menu)
 
 
 def show_colorbar_context_menu(app, global_pos):

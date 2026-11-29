@@ -39,7 +39,7 @@ from .plotting import (
     signal_label,
     wl_axis_label,
 )
-from .state import AppState
+from .state import CURRENT_CURVE_KEY, AppState
 from .strings import ui_text
 from .theme import normalize_theme
 
@@ -54,10 +54,10 @@ class QtApp(QtWidgets.QMainWindow):
 
     OBJECT_NAME = "TAQtMainWindow"
     CENTRAL_NAME = "central"
-    BASE_WINDOW = (1400, 1000)
+    BASE_WINDOW = (1700, 960)
     MIN_WINDOW_WIDTH = 1040
     MIN_WINDOW_HEIGHT = 743
-    GRID_SPACING = 7
+    GRID_SPACING = 8
     MENU_ORDER = ("file", "project", "pipeline", "analysis", "retain", "settings")
     MENU_TITLES = {
         "file": "File",
@@ -147,6 +147,14 @@ class QtApp(QtWidgets.QMainWindow):
         self._plot_style_actions = {}
         self.kinetics_norm = normalization_mod.empty_state()
         self.spectrum_norm = normalization_mod.empty_state()
+        self._pre_norm_view = {"tr": None, "bl": None}
+        self._norm_flip_pref = {"tr": False, "bl": False}
+        self._norm_mode_pref = {
+            "tr": normalization_mod.MODE_TIME,
+            "bl": normalization_mod.MODE_TIME,
+        }
+        self._norm_range_pref = {"tr": None, "bl": None}
+        self._last_norm_menu = None
         self._undo_stack = []
         self._redo_stack = []
         self._restoring_undo = False
@@ -188,6 +196,7 @@ class QtApp(QtWidgets.QMainWindow):
         self._sync_wl_actions()
         self._sync_plot_style_actions()
         self._sync_language_actions()
+        self._sync_heatmap_actions()
         self.set_legends_visible(self._legend_visible, persist=False)
         self._retranslate()
         self.redraw_all()
@@ -221,7 +230,7 @@ class QtApp(QtWidgets.QMainWindow):
         central.setObjectName(self.CENTRAL_NAME)
         central.setAttribute(QtCore.Qt.WA_StyledBackground, True)
         grid = QtWidgets.QGridLayout(central)
-        grid.setContentsMargins(0, 0, 0, 0)
+        grid.setContentsMargins(8, 8, 8, 8)
         grid.setSpacing(self.GRID_SPACING)
         self.heat_panel = HeatPanel(central, self.lang)
         self.tr_panel = KineticsPanel(central, self.lang)
@@ -320,11 +329,15 @@ class QtApp(QtWidgets.QMainWindow):
         avail = screen.availableGeometry()
         if (avail.width() >= cls.MIN_WINDOW_WIDTH
                 and avail.height() >= cls.MIN_WINDOW_HEIGHT):
-            scale = min(1.0,
-                        avail.width() / float(cls.BASE_WINDOW[0]),
-                        avail.height() / float(cls.BASE_WINDOW[1]))
-            width = max(cls.MIN_WINDOW_WIDTH, int(cls.BASE_WINDOW[0] * scale))
-            return width, cls._ratio_height(width)
+            width = max(
+                cls.MIN_WINDOW_WIDTH,
+                min(cls.BASE_WINDOW[0], int(avail.width() * 0.96)),
+            )
+            height = max(
+                cls.MIN_WINDOW_HEIGHT,
+                min(cls.BASE_WINDOW[1], int(avail.height() * 0.94)),
+            )
+            return width, height
         return cls.MIN_WINDOW_WIDTH, cls.MIN_WINDOW_HEIGHT
 
     def _apply_initial_geometry(self):
@@ -521,6 +534,7 @@ class QtApp(QtWidgets.QMainWindow):
         self.tr_panel.style_changed.connect(self._on_tr_style_changed)
         self.tr_panel.fit_requested.connect(self.open_kinetics_fit_dialog)
         self.tr_panel.show_changed.connect(self._on_show_tr_changed)
+        self.tr_panel.retain_requested.connect(self.retain_kinetics)
         self.tr_panel.selection_entered.connect(self._select_wavelength)
         self.tr_panel.auto_y_current.connect(self._toggle_tr_lock)
         self.tr_panel.auto_y_all.connect(self._toggle_tr_all)
@@ -543,6 +557,10 @@ class QtApp(QtWidgets.QMainWindow):
             lambda lo, hi: self._on_avg_band_changed("tr", lo, hi))
         self.tr_panel.avg_band_retain_requested.connect(self.retain_avg_band)
         self.tr_panel.avg_band_cancel_requested.connect(self.cancel_avg_band)
+        self.tr_panel.norm_quick_requested.connect(
+            lambda: self.quick_toggle_normalization("tr"))
+        self.tr_panel.norm_menu_requested.connect(
+            lambda pos: self._show_norm_menu("tr", pos))
         self.tr_panel.legend_hidden_changed.connect(
             lambda label, hidden: self._on_legend_hidden("tr", label, hidden))
         self.tr_panel.legend_selected_changed.connect(
@@ -564,6 +582,7 @@ class QtApp(QtWidgets.QMainWindow):
         self.bl_panel.wheel_zoom_requested.connect(
             lambda xlim, ylim: self._apply_wheel_zoom("bl", xlim, ylim))
         self.bl_panel.show_changed.connect(self._on_show_bl_changed)
+        self.bl_panel.retain_requested.connect(self.retain_spectrum)
         self.bl_panel.selection_entered.connect(self._select_time)
         self.bl_panel.auto_y_current.connect(self._toggle_bl_lock)
         self.bl_panel.auto_y_all.connect(self._toggle_bl_all)
@@ -587,6 +606,10 @@ class QtApp(QtWidgets.QMainWindow):
             lambda lo, hi: self._on_avg_band_changed("bl", lo, hi))
         self.bl_panel.avg_band_retain_requested.connect(self.retain_avg_band)
         self.bl_panel.avg_band_cancel_requested.connect(self.cancel_avg_band)
+        self.bl_panel.norm_quick_requested.connect(
+            lambda: self.quick_toggle_normalization("bl"))
+        self.bl_panel.norm_menu_requested.connect(
+            lambda pos: self._show_norm_menu("bl", pos))
         self.bl_panel.legend_hidden_changed.connect(
             lambda label, hidden: self._on_legend_hidden("bl", label, hidden))
         self.bl_panel.legend_selected_changed.connect(
@@ -850,16 +873,14 @@ class QtApp(QtWidgets.QMainWindow):
         return "%.3f ps" % self._current_crosshair_time()
 
     def _tr_ylabel(self):
-        state = self._norm_state("tr")
-        if normalization_mod.is_active(state):
-            return "Norm. @ %s (a.u.)" % (
-                state.get("label") or self._norm_reference_text("tr"))
-        return signal_label(self.view.unit_scale)
+        label = normalization_mod.format_axis_label(
+            self._norm_state("tr"), "ps")
+        return label or signal_label(self.view.unit_scale)
 
     def _bl_ylabel(self):
-        if self._norm_active("bl"):
-            return "Norm. @ %s (a.u.)" % self._norm_reference_text("bl")
-        return signal_label(self.view.unit_scale)
+        label = normalization_mod.format_axis_label(
+            self._norm_state("bl"), "nm")
+        return label or signal_label(self.view.unit_scale)
 
     def _wl_axis_label(self):
         return wl_axis_label(self.view.wl_mode)
@@ -962,15 +983,28 @@ class QtApp(QtWidgets.QMainWindow):
         tr_times = self._current_tr_times()
         tr_label = self._current_tr_label()
         tr_values = self._apply_tr_norm(self._current_tr_values(),
-                                        tr_times, tr_label)
-        self.tr_panel.update_current(tr_times, tr_values, tr_label)
+                                        tr_times, CURRENT_CURVE_KEY)
+        tr_tip = (self._curve_norm_tips("tr").get(CURRENT_CURVE_KEY)
+                  if self._norm_active("tr") else None)
+        if tr_tip is not None:
+            self.tr_panel.update_current(
+                tr_times, tr_values, tr_label, norm_tip=tr_tip)
+        else:
+            self.tr_panel.update_current(tr_times, tr_values, tr_label)
         self.tr_panel.set_current_source(self._tr_view_dataset(), tr_label)
         self._render_kinetics_fit_overlays(self._plot_spec())
         wavelengths = np.asarray(self.data.dataset.wavelengths, dtype=float)
         bl_label = self._current_bl_label()
         bl_values = self._apply_bl_norm(
-            self._current_bl_values() * self.view.unit_scale)
-        self.bl_panel.update_current(wavelengths, bl_values, bl_label)
+            self._current_bl_values() * self.view.unit_scale,
+            CURRENT_CURVE_KEY, x=wavelengths)
+        bl_tip = (self._curve_norm_tips("bl").get(CURRENT_CURVE_KEY)
+                  if self._norm_active("bl") else None)
+        if bl_tip is not None:
+            self.bl_panel.update_current(
+                wavelengths, bl_values, bl_label, norm_tip=bl_tip)
+        else:
+            self.bl_panel.update_current(wavelengths, bl_values, bl_label)
         ylim_tr = self._tr_target_ylim()
         if ylim_tr is not None:
             self.ranges.tr_ylim = ylim_tr
@@ -1013,12 +1047,6 @@ class QtApp(QtWidgets.QMainWindow):
             value = float(data[self.data.wl_idx, self.data.t_idx]) \
                 * self.view.unit_scale
             unit_label = signal_label(self.view.unit_scale)
-            if self._norm_active("tr"):
-                factor = self._curve_norm_scale(
-                    "tr", np.asarray([value], dtype=float),
-                    np.asarray([delay], dtype=float), None)
-                value *= float(factor)
-                unit_label = "a.u."
         except Exception:               # noqa: BLE001
             return table["status_ready"]
         return table["status_pos"].format(
@@ -1140,6 +1168,14 @@ class QtApp(QtWidgets.QMainWindow):
         self.pipeline = []
         self.kinetics_norm = normalization_mod.empty_state()
         self.spectrum_norm = normalization_mod.empty_state()
+        self._pre_norm_view = {"tr": None, "bl": None}
+        self._norm_flip_pref = {"tr": False, "bl": False}
+        self._norm_mode_pref = {
+            "tr": normalization_mod.MODE_TIME,
+            "bl": normalization_mod.MODE_TIME,
+        }
+        self._norm_range_pref = {"tr": None, "bl": None}
+        self._last_norm_menu = None
         self._node_ids = set()
         self._node_seq = {"s": 0, "n": 0, "v": 0}
         self._refresh_pipeline_panel()
@@ -1277,6 +1313,7 @@ class QtApp(QtWidgets.QMainWindow):
     def set_colorbar_symmetric_robust(self): return view_controller.set_colorbar_symmetric_robust(self)
     def set_colorbar_robust(self): return view_controller.set_colorbar_robust(self)
     def reset_colorbar_auto(self): return view_controller.reset_colorbar_auto(self)
+    def _populate_colorbar_menu(self, menu): return view_controller.populate_colorbar_menu(self, menu)
     def _build_colorbar_menu(self): return view_controller.build_colorbar_menu(self)
     def _show_colorbar_context_menu(self, global_pos): return view_controller.show_colorbar_context_menu(self, global_pos)
     def _toggle_bl_scale_sync(self): return view_controller.toggle_bl_scale_sync(self)
@@ -1437,15 +1474,23 @@ class QtApp(QtWidgets.QMainWindow):
     def _individual_times_available_for(dataset): return plot_actions.individual_times_available_for(dataset)
     def _individual_times_available(self): return plot_actions.individual_times_available(self)
     def _curve_norm_scale(self, which, y, x, label): return plot_actions.curve_norm_scale(self, which, y, x, label)
-    def _curve_norm_factor(self, which, label): return plot_actions.curve_norm_factor(self, which, label)
+    def _curve_norm_eval(self, which, y, x, label): return plot_actions.curve_norm_eval(self, which, y, x, label)
+    def _curve_norm_factor(self, which, label, y=None, x=None): return plot_actions.curve_norm_factor(self, which, label, y=y, x=x)
+    def _curve_norm_tips(self, which): return plot_actions.curve_norm_tips(self, which)
     def _apply_tr_norm(self, y, t=None, label=None): return plot_actions.apply_tr_norm(self, y, t=t, label=label)
     def _current_spectrum_key(self): return plot_actions.current_spectrum_key(self)
-    def _spectrum_norm_factor(self, label=None): return plot_actions.spectrum_norm_factor(self, label=label)
-    def _apply_bl_norm(self, y, label=None): return plot_actions.apply_bl_norm(self, y, label=label)
+    def _spectrum_norm_factor(self, label=None, y=None, x=None): return plot_actions.spectrum_norm_factor(self, label=label, y=y, x=x)
+    def _apply_bl_norm(self, y, label=None, x=None): return plot_actions.apply_bl_norm(self, y, label=label, x=x)
     def _normalize_targets(self, which): return plot_actions.normalize_targets(self, which)
     def _freeze_kinetics_view(self): return plot_actions.freeze_kinetics_view(self)
     def normalize_kinetics_at_selection(self): return plot_actions.normalize_kinetics_at_selection(self)
     def normalize_spectrum_at_selection(self): return plot_actions.normalize_spectrum_at_selection(self)
+    def normalize_peak_visible(self, which): return plot_actions.normalize_peak_visible(self, which)
+    def normalize_peak_full(self, which): return plot_actions.normalize_peak_full(self, which)
+    def toggle_norm_flip_sign(self, which): return plot_actions.toggle_norm_flip_sign(self, which)
+    def open_normalization_window_dialog(self, which): return plot_actions.open_normalization_window_dialog(self, which)
+    def quick_toggle_normalization(self, which): return plot_actions.quick_toggle_normalization(self, which)
+    def _norm_idle_tooltip(self, which): return plot_actions.norm_idle_tooltip(self, which)
     def _freeze_spectrum_view(self): return plot_actions.freeze_spectrum_view(self)
     def _normalize_profile_at_selection(self, which): return plot_actions.normalize_profile_at_selection(self, which)
     def _show_normalization_skips(self, which, summary, skipped): return plot_actions.show_normalization_skips(self, which, summary, skipped)
@@ -1465,7 +1510,9 @@ class QtApp(QtWidgets.QMainWindow):
     def _copy_selection(self): return plot_actions.copy_selection(self)
     def _build_plot_menu(self, which): return plot_actions.build_plot_menu(self, which)
     def _add_plot_image_actions(self, menu, plot_key): return plot_actions.add_plot_image_actions(self, menu, plot_key)
+    def _populate_normalization_menu(self, menu, which): return plot_actions.populate_normalization_menu(self, menu, which)
     def _add_normalization_menu(self, menu, which): return plot_actions.add_normalization_menu(self, menu, which)
+    def _show_norm_menu(self, which, global_pos): return plot_actions.show_norm_menu(self, which, global_pos)
     def _show_plot_context_menu(self, which, global_pos): return plot_actions.show_plot_context_menu(self, which, global_pos)
     def open_background_dialog(self, on_applied=None): return plot_actions.open_background_dialog(self, on_applied=on_applied)
     def open_smooth_dialog(self, profile=None): return plot_actions.open_smooth_dialog(self, profile=profile)

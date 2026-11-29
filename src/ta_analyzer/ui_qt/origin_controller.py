@@ -15,6 +15,7 @@ import traceback
 import numpy as np
 
 from . import origin_export
+from .state import CURRENT_CURVE_KEY
 from .strings import ui_text
 
 ORIGIN_HELPER_TIMEOUT = 180.0
@@ -92,44 +93,73 @@ def prepare_origin_export(app, plot_key):
         axes = ["x"] + ["y"] * times.size
         title = "%s_Heatmap" % stem
     elif plot_key == "kinetics":
-        unit = ("a.u." if app._norm_active("tr")
-                else app._signal_ylabel())
+        raw_unit = app._signal_ylabel()
         curves = []
         for x, y, label in app.retained.curves:
             if label not in app.retained.tr_hidden:
+                y_scaled = np.asarray(y).copy() * app.view.unit_scale
+                x_copy = np.asarray(x).copy()
+                is_norm = (
+                    app._curve_norm_factor("tr", label, y=y_scaled, x=x_copy)
+                    is not None
+                )
                 curves.append((
-                    np.asarray(x).copy(),
-                    app._apply_tr_norm(
-                        np.asarray(y).copy() * app.view.unit_scale,
-                        np.asarray(x).copy(), label),
-                    label, unit))
+                    x_copy,
+                    app._apply_tr_norm(y_scaled, x_copy, label),
+                    label,
+                    "a.u." if is_norm else raw_unit,
+                ))
         current_label = app._current_tr_label()
         if (app.view.show_current_tr
                 and not app._current_curve_hidden("tr")):
             current_times = app._current_tr_times().copy()
+            current_vals = app._current_tr_values().copy()
+            is_norm = (
+                app._curve_norm_factor(
+                    "tr", CURRENT_CURVE_KEY, y=current_vals, x=current_times)
+                is not None
+            )
             curves.append((
                 current_times,
-                app._apply_tr_norm(app._current_tr_values().copy(),
-                                   current_times),
-                current_label, unit))
+                app._apply_tr_norm(
+                    current_vals, current_times, CURRENT_CURVE_KEY),
+                current_label,
+                "a.u." if is_norm else raw_unit,
+            ))
         columns, names, units, axes = app._origin_curve_columns(curves, "Time")
         title = "%s_Kinetics" % stem
     elif plot_key == "spectrum":
-        curves = [(x.copy(), y, label,
-                   "a.u." if app._spectrum_norm_factor(label) is not None else unit)
-                  for x, y, label in app._retained_bl_for_plot()
-                  if label not in app.retained.bl_hidden]
+        curves = []
+        for x, y, label in app._retained_bl_for_plot():
+            if label not in app.retained.bl_hidden:
+                x_copy = x.copy()
+                is_norm = (
+                    app._spectrum_norm_factor(label, y=y, x=x_copy) is not None
+                )
+                curves.append((
+                    x_copy,
+                    y,
+                    label,
+                    "a.u." if is_norm else unit,
+                ))
         current_label = app._current_bl_label()
         if (app.view.show_current_bl
                 and not app._current_curve_hidden("bl")):
             current_wl = np.asarray(
                 app.data.dataset.wavelengths).copy()
+            current_vals = app._current_bl_values() * app.view.unit_scale
+            is_norm = (
+                app._spectrum_norm_factor(
+                    CURRENT_CURVE_KEY, y=current_vals, x=current_wl)
+                is not None
+            )
             curves.append((
                 current_wl,
                 app._apply_bl_norm(
-                    app._current_bl_values() * app.view.unit_scale),
+                    current_vals, CURRENT_CURVE_KEY, x=current_wl),
                 current_label,
-                "a.u." if app._spectrum_norm_factor() is not None else unit))
+                "a.u." if is_norm else unit,
+            ))
         columns, names, units, axes = app._origin_curve_columns(
             curves, "Wavelength")
         title = "%s_Spectrum" % stem

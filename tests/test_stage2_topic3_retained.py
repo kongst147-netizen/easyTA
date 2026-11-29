@@ -642,6 +642,359 @@ class OffscreenTopic3QtTests(unittest.TestCase):
         self.qt_app.processEvents()
         self.assertFalse(win.is_avg_band_active())
 
+    def _settle_events(self, wait_ms=25):
+        from PySide6 import QtTest
+
+        QtTest.QTest.qWait(int(wait_ms))
+        self.qt_app.processEvents()
+        self.qt_app.processEvents()
+
+    def _backing_store_viewport_image(self, win, viewport):
+        """Sample live offscreen backing-store pixels for ``viewport`` without forcing a fresh render."""
+        bs = win.backingStore()
+        self.assertIsNotNone(bs)
+        dev = bs.paintDevice()
+        self.assertIsInstance(dev, QtGui.QImage)
+        full_img = dev.convertToFormat(QtGui.QImage.Format.Format_ARGB32)
+        dpr = float(
+            dev.devicePixelRatio() or viewport.devicePixelRatioF() or 1.0
+        )
+        top_left = viewport.mapTo(win, QtCore.QPoint(0, 0))
+        crop = QtCore.QRect(
+            int(round(top_left.x() * dpr)),
+            int(round(top_left.y() * dpr)),
+            int(round(viewport.width() * dpr)),
+            int(round(viewport.height() * dpr)),
+        )
+        self.assertTrue(
+            full_img.rect().contains(crop),
+            f"Viewport crop {crop} outside backing store {full_img.rect()}",
+        )
+        img = full_img.copy(crop)
+        img.setDevicePixelRatio(dpr)
+        return img
+
+    @staticmethod
+    def _fresh_viewport_image(viewport):
+        """Force a fresh full render of ``viewport`` as the ground-truth reference."""
+        return viewport.grab().toImage().convertToFormat(
+            QtGui.QImage.Format.Format_ARGB32
+        )
+
+    def _assert_backing_matches_fresh(self, win, viewport, label=""):
+        """Verify live offscreen backing store matches a fresh render (sampled backing store first)."""
+        backing = self._backing_store_viewport_image(win, viewport)
+        fresh = self._fresh_viewport_image(viewport)
+        self.assertEqual(backing.size(), fresh.size(), label)
+        backing.setDevicePixelRatio(fresh.devicePixelRatio())
+        self.assertEqual(backing, fresh, label)
+        return backing
+
+    def test_item_scene_rects_and_viewport_update_mode_contract(self):
+        import pyqtgraph as pg
+        from ta_analyzer.ui_qt import plotting
+
+        win = self.win
+        full_mode = QtWidgets.QGraphicsView.ViewportUpdateMode.FullViewportUpdate
+        min_mode = QtWidgets.QGraphicsView.ViewportUpdateMode.MinimalViewportUpdate
+
+        self.assertEqual(plotting.item_scene_rects(None), [])
+
+        # Outside averaging mode, all three plots stay on MinimalViewportUpdate
+        self.assertEqual(win.bl_panel.plot.viewportUpdateMode(), min_mode)
+        self.assertEqual(win.tr_panel.plot.viewportUpdateMode(), min_mode)
+        self.assertEqual(win.heat_panel.plot.viewportUpdateMode(), min_mode)
+
+        # PlotDataItem.sceneBoundingRect() is null, but item_scene_rects collects child curve/scatter rects
+        cur = win.bl_panel._current_curve
+        self.assertIsInstance(cur, pg.PlotDataItem)
+        self.assertTrue(cur.sceneBoundingRect().isNull())
+        cur_rects = plotting.item_scene_rects(cur)
+        self.assertTrue(cur_rects)
+        self.assertTrue(all(not r.isNull() for r in cur_rects))
+
+        # Hidden PlotDataItem returns []
+        cur.setVisible(False)
+        try:
+            self.assertEqual(plotting.item_scene_rects(cur), [])
+        finally:
+            cur.setVisible(True)
+
+        # LinearRegionItem returns non-null rects when visible, [] when hidden;
+        # FullViewportUpdate is scoped strictly to the active avg band & preview lifecycle
+        self.assertEqual(plotting.item_scene_rects(win.bl_panel._avg_region), [])
+        self.assertTrue(win.start_avg_band("bl", focus_input=False))
+        self.qt_app.processEvents()
+        reg_rects = plotting.item_scene_rects(win.bl_panel._avg_region)
+        self.assertTrue(reg_rects)
+        self.assertTrue(all(not r.isNull() for r in reg_rects))
+        self.assertEqual(win.bl_panel.plot.viewportUpdateMode(), full_mode)
+        self.assertEqual(win.tr_panel.plot.viewportUpdateMode(), full_mode)
+        self.assertEqual(win.heat_panel.plot.viewportUpdateMode(), min_mode)
+
+        # Clearing TR preview restores TR to MinimalViewportUpdate while BL band stays FullViewportUpdate
+        win.tr_panel.clear_avg_preview()
+        self.qt_app.processEvents()
+        self.assertEqual(win.bl_panel.plot.viewportUpdateMode(), full_mode)
+        self.assertEqual(win.tr_panel.plot.viewportUpdateMode(), min_mode)
+
+        # Cancelling avg band restores both ProfilePanels to MinimalViewportUpdate
+        win.cancel_avg_band()
+        self.qt_app.processEvents()
+        self.assertEqual(plotting.item_scene_rects(win.bl_panel._avg_region), [])
+        self.assertEqual(win.bl_panel.plot.viewportUpdateMode(), min_mode)
+        self.assertEqual(win.tr_panel.plot.viewportUpdateMode(), min_mode)
+        self.assertEqual(win.heat_panel.plot.viewportUpdateMode(), min_mode)
+
+    def test_avg_band_invalidation_and_last_rects_lifecycle(self):
+        from ta_analyzer.ui_qt import plotting
+        from ta_analyzer.ui_qt.panels import profile as profile_mod
+
+        win = self.win
+        with mock.patch.object(
+            profile_mod,
+            "invalidate_scene_rects",
+            wraps=plotting.invalidate_scene_rects,
+        ) as inv_spy:
+            self.assertTrue(win.start_avg_band("bl", focus_input=False))
+            self.qt_app.processEvents()
+            self.assertTrue(win.bl_panel._avg_region_last_rects)
+            start_calls = [
+                c for c in inv_spy.call_args_list if c.args[0] is win.bl_panel.plot
+            ]
+            self.assertTrue(start_calls)
+            self.assertTrue(any(not r.isNull() for r in start_calls[-1].args[1]))
+
+            # Move/shrink region -> invalidates both previous and new region rects
+            prev_rects = list(win.bl_panel._avg_region_last_rects)
+            inv_spy.reset_mock()
+            win.bl_panel._avg_region.setRegion((530.0, 560.0))
+            win.bl_panel._on_avg_region_finished()
+            self.qt_app.processEvents()
+            move_calls = [
+                c for c in inv_spy.call_args_list if c.args[0] is win.bl_panel.plot
+            ]
+            self.assertTrue(move_calls)
+            invalidated = move_calls[-1].args[1]
+            self.assertGreaterEqual(len(invalidated), len(prev_rects) + 1)
+            self.assertTrue(all(r is not None and not r.isNull() for r in invalidated))
+
+            # Commit edited bounds -> invalidates previous and new region rects
+            inv_spy.reset_mock()
+            win.bl_panel._avg_from_edit.setText("540")
+            win.bl_panel._avg_to_edit.setText("550")
+            self.assertTrue(win.bl_panel.commit_avg_inputs())
+            self.qt_app.processEvents()
+            commit_calls = [
+                c for c in inv_spy.call_args_list if c.args[0] is win.bl_panel.plot
+            ]
+            self.assertTrue(commit_calls)
+            self.assertTrue(any(not r.isNull() for r in commit_calls[-1].args[1]))
+
+            # Cancel clears _avg_region_last_rects and invalidates last rects
+            last_before_cancel = list(win.bl_panel._avg_region_last_rects)
+            self.assertTrue(last_before_cancel)
+            inv_spy.reset_mock()
+            win.cancel_avg_band()
+            self.qt_app.processEvents()
+            self.assertEqual(win.bl_panel._avg_region_last_rects, [])
+            cancel_calls = [
+                c for c in inv_spy.call_args_list if c.args[0] is win.bl_panel.plot
+            ]
+            self.assertTrue(cancel_calls)
+            self.assertTrue(any(not r.isNull() for r in cancel_calls[-1].args[1]))
+
+    def test_many_retained_curves_avg_preview_and_update_current_no_residue(self):
+        from PySide6 import QtTest
+        from ta_analyzer.ui_qt import plotting
+        from ta_analyzer.ui_qt.panels import profile as profile_mod
+
+        win = self.win
+        min_mode = QtWidgets.QGraphicsView.ViewportUpdateMode.MinimalViewportUpdate
+        win.resize(1100, 760)
+        QtTest.QTest.qWaitForWindowExposed(win)
+        self.qt_app.processEvents()
+
+        # Retain >= 10 spectra and >= 10 kinetics and fit Y All so Y range stays wide/stable
+        ds = win.data.dataset
+        for idx in range(10):
+            win.data.wl_idx = idx % ds.wavelengths.size
+            win.data.t_idx = idx % ds.times.size
+            win.retain_kinetics()
+            win.retain_spectrum()
+        self.assertGreaterEqual(len(win.retained.curves), 10)
+        self.assertGreaterEqual(len(win.retained.spectra), 10)
+
+        win.findChild(QtWidgets.QAbstractButton, "tr_auto_btn").click()
+        win.findChild(QtWidgets.QAbstractButton, "bl_auto_btn").click()
+        self._settle_events(40)
+
+        bl_vp = win.bl_panel.plot.viewport()
+        tr_vp = win.tr_panel.plot.viewport()
+        bl_clean = self._assert_backing_matches_fresh(win, bl_vp, "bl baseline")
+        tr_clean = self._assert_backing_matches_fresh(win, tr_vp, "tr baseline")
+
+        def _bl_vp_point(wl_val, y_frac=0.65):
+            vb_rect = win.bl_panel.view_box.sceneBoundingRect()
+            y_scene = vb_rect.top() + y_frac * vb_rect.height()
+            x_scene = win.bl_panel.view_box.mapViewToScene(
+                QtCore.QPointF(float(wl_val), 0.0)
+            ).x()
+            return win.bl_panel.plot.mapFromScene(QtCore.QPointF(x_scene, y_scene))
+
+        def _sample_strip_pixels(img, wl_lo, wl_hi, y_frac=0.65):
+            dpr = float(img.devicePixelRatio() or bl_vp.devicePixelRatioF() or 1.0)
+            pt_lo = _bl_vp_point(wl_lo, y_frac=y_frac)
+            pt_hi = _bl_vp_point(wl_hi, y_frac=y_frac)
+            vx0 = max(0, int(round(min(pt_lo.x(), pt_hi.x()) * dpr)))
+            vx1 = min(img.width() - 1, int(round(max(pt_lo.x(), pt_hi.x()) * dpr)))
+            vy = max(0, min(img.height() - 1, int(round(pt_lo.y() * dpr))))
+            self.assertGreater(vx1, vx0 + int(round(5 * dpr)))
+            step = max(1, int(round(2 * dpr)))
+            return [img.pixelColor(vx, vy) for vx in range(vx0, vx1 + 1, step)]
+
+        with mock.patch.object(
+            profile_mod,
+            "invalidate_scene_rects",
+            wraps=plotting.invalidate_scene_rects,
+        ) as inv_spy:
+            # Start in-range BL avg band [510..680] nm -> updates TR preview and invalidates both plots
+            self.assertTrue(win.start_avg_band("bl", focus_input=False))
+            win.bl_panel._avg_from_edit.setText("510")
+            win.bl_panel._avg_to_edit.setText("680")
+            self.assertTrue(win.bl_panel.commit_avg_inputs())
+            self._settle_events(30)
+            self.assertIsNotNone(win.tr_panel.avg_preview_data())
+
+            bl_wide = self._assert_backing_matches_fresh(win, bl_vp, "bl wide band")
+            tr_with_preview = self._assert_backing_matches_fresh(
+                win, tr_vp, "tr wide preview"
+            )
+            self.assertNotEqual(tr_with_preview, tr_clean)
+            # Confirm the [520..550] nm strip is actually covered by the initial blue band
+            clean_strip = _sample_strip_pixels(bl_clean, 520.0, 550.0)
+            wide_strip = _sample_strip_pixels(bl_wide, 520.0, 550.0)
+            self.assertNotEqual(wide_strip, clean_strip)
+
+            bl_rects = [
+                r
+                for c in inv_spy.call_args_list
+                if c.args[0] is win.bl_panel.plot
+                for r in (c.args[1] or [])
+                if r is not None and not r.isNull()
+            ]
+            tr_rects = [
+                r
+                for c in inv_spy.call_args_list
+                if c.args[0] is win.tr_panel.plot
+                for r in (c.args[1] or [])
+                if r is not None and not r.isNull()
+            ]
+            self.assertTrue(bl_rects)
+            self.assertTrue(tr_rects)
+
+            # Drive a real QTest drag via QWindow overload on the in-range left edge (510 -> 570 -> 610 nm)
+            inv_spy.reset_mock()
+            win_handle = win.windowHandle()
+            self.assertIsNotNone(win_handle)
+            wl_before_drag = win.data.wl_idx
+            win_start = bl_vp.mapTo(win, _bl_vp_point(510.0, y_frac=0.65))
+            win_step1 = bl_vp.mapTo(win, _bl_vp_point(570.0, y_frac=0.65))
+            win_step2 = bl_vp.mapTo(win, _bl_vp_point(610.0, y_frac=0.65))
+
+            QtTest.QTest.mouseMove(win_handle, pos=win_start)
+            QtTest.QTest.mousePress(win_handle, QtCore.Qt.LeftButton, pos=win_start)
+            self.qt_app.processEvents()
+
+            QtTest.QTest.mouseMove(win_handle, pos=win_step1)
+            self._settle_events(35)
+            r_lo_1, _r_hi_1 = win.bl_panel._avg_region.getRegion()
+            self.assertGreater(r_lo_1, 555.0)
+            self.assertEqual(win.data.wl_idx, wl_before_drag)
+            bl_drag_1 = self._assert_backing_matches_fresh(
+                win, bl_vp, "bl drag frame 1"
+            )
+            self._assert_backing_matches_fresh(win, tr_vp, "tr drag frame 1")
+            self.assertEqual(
+                _sample_strip_pixels(bl_drag_1, 520.0, 550.0), clean_strip
+            )
+
+            QtTest.QTest.mouseMove(win_handle, pos=win_step2)
+            self._settle_events(35)
+            r_lo_2, _r_hi_2 = win.bl_panel._avg_region.getRegion()
+            self.assertGreater(r_lo_2, r_lo_1 + 20.0)
+            self.assertEqual(win.data.wl_idx, wl_before_drag)
+            bl_drag_2 = self._assert_backing_matches_fresh(
+                win, bl_vp, "bl drag frame 2"
+            )
+            self._assert_backing_matches_fresh(win, tr_vp, "tr drag frame 2")
+            self.assertEqual(
+                _sample_strip_pixels(bl_drag_2, 520.0, 585.0),
+                _sample_strip_pixels(bl_clean, 520.0, 585.0),
+            )
+
+            QtTest.QTest.mouseRelease(win_handle, QtCore.Qt.LeftButton, pos=win_step2)
+            self._settle_events(25)
+            self.assertEqual(win.data.wl_idx, wl_before_drag)
+            self._assert_backing_matches_fresh(win, bl_vp, "bl drag release")
+            self._assert_backing_matches_fresh(win, tr_vp, "tr drag release")
+
+            # Clear TR preview -> returns to MinimalViewportUpdate and leaves zero backing-store residue
+            inv_spy.reset_mock()
+            win.tr_panel.clear_avg_preview()
+            self._settle_events(25)
+            clear_tr_rects = [
+                r
+                for c in inv_spy.call_args_list
+                if c.args[0] is win.tr_panel.plot
+                for r in (c.args[1] or [])
+                if r is not None and not r.isNull()
+            ]
+            self.assertTrue(clear_tr_rects)
+            self.assertEqual(win.tr_panel.plot.viewportUpdateMode(), min_mode)
+            tr_cleared = self._assert_backing_matches_fresh(
+                win, tr_vp, "tr after clear_avg_preview"
+            )
+            self.assertEqual(tr_cleared, tr_clean)
+
+        # Cancel BL avg band -> both panels return to MinimalViewportUpdate with zero backing-store residue
+        win.cancel_avg_band()
+        self._settle_events(25)
+        self.assertEqual(win.bl_panel.plot.viewportUpdateMode(), min_mode)
+        self.assertEqual(win.tr_panel.plot.viewportUpdateMode(), min_mode)
+        bl_cancelled = self._assert_backing_matches_fresh(
+            win, bl_vp, "bl after cancel_avg_band"
+        )
+        self.assertEqual(bl_cancelled, bl_clean)
+
+        # Ordinary update_current() under MinimalViewportUpdate with many retained curves ->
+        # invalidates non-null rects and leaves zero backing-store ghosting across multiple wavelengths
+        with mock.patch.object(
+            profile_mod,
+            "invalidate_scene_rects",
+            wraps=plotting.invalidate_scene_rects,
+        ) as inv_spy:
+            for step in (3, 7, 11, 2):
+                inv_spy.reset_mock()
+                other_wl_idx = (win.data.wl_idx + step) % ds.wavelengths.size
+                win.tr_panel.update_current(
+                    ds.times,
+                    ds.data[other_wl_idx] * win.view.unit_scale,
+                    "%.2f nm" % float(ds.wavelengths[other_wl_idx]),
+                )
+                self._settle_events(20)
+                cur_tr_rects = [
+                    r
+                    for c in inv_spy.call_args_list
+                    if c.args[0] is win.tr_panel.plot
+                    for r in (c.args[1] or [])
+                    if r is not None and not r.isNull()
+                ]
+                self.assertTrue(cur_tr_rects)
+                self._assert_backing_matches_fresh(
+                    win, tr_vp, f"tr update_current step={step}"
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -98,6 +98,10 @@ def kinetics_fit_candidates(app, curve_key):
             "normalization_factor": 1.0 if factor is None else factor,
             "normalization_reference_ps": app.kinetics_norm.get("coordinate")
             if factor is not None else None,
+            "normalization_mode": app.kinetics_norm.get("mode")
+            if factor is not None else None,
+            "normalization_sign": app.kinetics_norm.get("sign_mode")
+            if factor is not None else None,
             "processing": app._fit_processing_steps(node),
         }
         candidates.append({

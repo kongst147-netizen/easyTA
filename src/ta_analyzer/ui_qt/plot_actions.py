@@ -11,7 +11,7 @@ from ..core.kernel import (
     json_safe,
 )
 from . import normalization as normalization_mod
-from .plotting import plot_to_data_y
+from .plotting import full_range, plot_to_data_y
 from .state import CURRENT_CURVE_KEY
 from .strings import ui_text
 
@@ -29,7 +29,15 @@ def norm_active(app, which):
 def norm_reference_text(app, which):
     """Format the reference coordinate label for active normalization."""
     state = app._norm_state(which)
-    return state.get("label") or str(state.get("coordinate"))
+    if state.get("label"):
+        return str(state["label"])
+    if state.get("x_range") is not None:
+        unit = "ps" if which == "tr" else "nm"
+        return normalization_mod.format_range_label(
+            state["x_range"][0], state["x_range"][1], unit)
+    if state.get("coordinate") is not None:
+        return str(state["coordinate"])
+    return ""
 
 
 def normalization_time(app):
@@ -65,33 +73,124 @@ def individual_times_available(app):
     return app._individual_times_available_for(app.data.dataset)
 
 
-def curve_norm_scale(app, which, y, x, label):
-    """Return frozen normalization multiplier for one curve (1.0 when unnormalized)."""
-    factor = app._curve_norm_factor(which, label)
-    return 1.0 if factor is None else factor
+def current_spectrum_key(app):
+    """Return canonical key identifying the active spectrum trace."""
+    return normalization_mod.current_spectrum_key(
+        app.data.dataset, app.data.t_idx, app.view.heatmap_mode)
 
 
-def curve_norm_factor(app, which, label):
-    """Look up stored normalization scale factor for ``which`` and ``label``."""
-    state = app._norm_state(which)
-    if not normalization_mod.is_active(state):
-        return None
-    unit_scale = app.view.unit_scale
-    keys = []
+def _resolve_curve_data(app, which, label, y=None, x=None):
+    """Resolve (key, aliases, display_y, axis_x) for current or retained curves."""
+    unit_scale = float(app.view.unit_scale)
     if which == "tr":
         current_label = (None if app.data.dataset is None
                          else app._current_tr_label())
-        if label is None or (current_label is not None
-                             and str(label) == str(current_label)):
-            keys.append(CURRENT_CURVE_KEY)
-    if label is not None:
-        keys.append(str(label))
-    keys.append("__unnamed__")
-    for key in keys:
-        scale = normalization_mod.factor_for(state, key, unit_scale)
-        if scale is not None:
-            return float(scale)
-    return None
+        is_current = (label is None or str(label) == CURRENT_CURVE_KEY)
+        retained = list(app.retained.curves)
+        if not is_current:
+            key = str(label)
+            matched = next((item for item in retained if str(item[2]) == key), None)
+            if matched is not None:
+                rx, ry, _rlabel = matched
+                y_arr = (np.asarray(ry, dtype=float) * unit_scale
+                         if y is None else np.asarray(y, dtype=float))
+                x_arr = np.asarray(rx, dtype=float) if x is None else np.asarray(x, dtype=float)
+                aliases = ((CURRENT_CURVE_KEY,)
+                           if (current_label is not None
+                               and key == str(current_label)
+                               and not app._norm_state("tr").get("live", False))
+                           else ())
+                return key, aliases, y_arr, x_arr
+            if current_label is not None and key == str(current_label):
+                is_current = True
+            else:
+                y_arr = None if y is None else np.asarray(y, dtype=float)
+                x_arr = None if x is None else np.asarray(x, dtype=float)
+                return key, (), y_arr, x_arr
+        key = CURRENT_CURVE_KEY
+        aliases = (() if app._norm_state("tr").get("live", False)
+                   else ((str(current_label),) if current_label else ()))
+        y_arr = (app._current_tr_values() if (y is None and app.data.dataset is not None)
+                 else (None if y is None else np.asarray(y, dtype=float)))
+        x_arr = (app._current_tr_times() if (x is None and app.data.dataset is not None)
+                 else (None if x is None else np.asarray(x, dtype=float)))
+        return key, aliases, y_arr, x_arr
+
+    spec_key = app._current_spectrum_key()
+    current_label = (None if app.data.dataset is None
+                     else app._current_bl_label())
+    is_current = (label is None
+                  or str(label) == CURRENT_CURVE_KEY
+                  or (spec_key is not None and str(label) == str(spec_key)))
+    if not is_current:
+        key = str(label)
+        retained = list(app.retained.spectra)
+        matched = next((item for item in retained if str(item[2]) == key), None)
+        if matched is not None:
+            rx, ry, _rlabel = matched
+            y_arr = (np.asarray(ry, dtype=float) * unit_scale
+                     if y is None else np.asarray(y, dtype=float))
+            x_arr = np.asarray(rx, dtype=float) if x is None else np.asarray(x, dtype=float)
+            return key, (), y_arr, x_arr
+        if current_label is not None and key == str(current_label):
+            is_current = True
+        else:
+            y_arr = None if y is None else np.asarray(y, dtype=float)
+            x_arr = None if x is None else np.asarray(x, dtype=float)
+            return key, (), y_arr, x_arr
+    key = CURRENT_CURVE_KEY
+    aliases = (() if app._norm_state("bl").get("live", False)
+               else tuple(str(k) for k in (spec_key, current_label) if k))
+    y_arr = ((app._current_bl_values() * unit_scale)
+             if (y is None and app.data.dataset is not None)
+             else (None if y is None else np.asarray(y, dtype=float)))
+    x_arr = (np.asarray(app.data.dataset.wavelengths, dtype=float)
+             if (x is None and app.data.dataset is not None)
+             else (None if x is None else np.asarray(x, dtype=float)))
+    return key, aliases, y_arr, x_arr
+
+
+def curve_norm_eval(app, which, y, x, label):
+    """Evaluate active normalization factor & provenance dict for one curve."""
+    state = app._norm_state(which)
+    if not normalization_mod.is_active(state):
+        return {
+            "active": False,
+            "eligible": False,
+            "factor": None,
+            "ref_value": None,
+            "reason": None,
+        }
+    key, aliases, y_arr, x_arr = _resolve_curve_data(app, which, label, y=y, x=x)
+    if state.get("live", False) and (y_arr is None or x_arr is None):
+        return {
+            "active": True,
+            "eligible": False,
+            "factor": None,
+            "ref_value": None,
+            "reason": "invalid_ref",
+        }
+    return normalization_mod.evaluate_curve(
+        state,
+        np.array([], dtype=float) if y_arr is None else y_arr,
+        np.array([], dtype=float) if x_arr is None else x_arr,
+        key,
+        app.view.unit_scale,
+        aliases=aliases,
+    )
+
+
+def curve_norm_scale(app, which, y, x, label):
+    """Return normalization multiplier for one curve (1.0 when unnormalized/skipped)."""
+    info = curve_norm_eval(app, which, y, x, label)
+    factor = info.get("factor")
+    return 1.0 if factor is None else float(factor)
+
+
+def curve_norm_factor(app, which, label, y=None, x=None):
+    """Look up active normalization scale factor for ``which`` and ``label``."""
+    info = curve_norm_eval(app, which, y, x, label)
+    return info.get("factor")
 
 
 def apply_tr_norm(app, y, t=None, label=None):
@@ -101,31 +200,51 @@ def apply_tr_norm(app, y, t=None, label=None):
     y = np.asarray(y, dtype=float)
     if not app._norm_active("tr"):
         return y
-    if label is None and app.data.dataset is not None:
-        label = app._current_tr_label()
     return y * app._curve_norm_scale("tr", y, t, label)
 
 
-def current_spectrum_key(app):
-    """Return canonical key identifying the active spectrum trace."""
-    return normalization_mod.current_spectrum_key(
-        app.data.dataset, app.data.t_idx, app.view.heatmap_mode)
-
-
-def spectrum_norm_factor(app, label=None):
+def spectrum_norm_factor(app, label=None, y=None, x=None):
     """Look up active spectrum normalization factor for ``label`` or current."""
     if not app._norm_active("bl"):
         return None
-    key = app._current_spectrum_key() if label is None else str(label)
-    return normalization_mod.factor_for(
-        app.spectrum_norm, key, app.view.unit_scale)
+    return curve_norm_factor(app, "bl", label, y=y, x=x)
 
 
-def apply_bl_norm(app, y, label=None):
+def apply_bl_norm(app, y, label=None, x=None):
     """Apply active spectrum normalization multiplier to ``y``."""
     y = np.asarray(y, dtype=float)
-    factor = app._spectrum_norm_factor(label)
-    return y if factor is None else y * factor
+    if not app._norm_active("bl"):
+        return y
+    return y * app._curve_norm_scale("bl", y, x, label)
+
+
+def curve_norm_tips(app, which):
+    """Return {legend_key: tip_line} describing normalization for each curve."""
+    state = app._norm_state(which)
+    if not normalization_mod.is_active(state):
+        return {}
+    lang = getattr(app, "lang", "EN")
+    unit_label = "mOD" if float(app.view.unit_scale) == 1000.0 else "ΔA"
+    sign_mode = state.get("sign_mode", normalization_mod.SIGN_PRESERVE)
+    tips = {}
+    if app.data.dataset is not None:
+        info = curve_norm_eval(app, which, None, None, CURRENT_CURVE_KEY)
+        tip = normalization_mod.format_curve_tip(info, unit_label, sign_mode, lang=lang)
+        if tip:
+            tips[CURRENT_CURVE_KEY] = tip
+    retained = app.retained.curves if which == "tr" else app.retained.spectra
+    for axis, values, label in retained:
+        key = str(label)
+        info = curve_norm_eval(
+            app, which,
+            np.asarray(values, dtype=float) * float(app.view.unit_scale),
+            np.asarray(axis, dtype=float),
+            key,
+        )
+        tip = normalization_mod.format_curve_tip(info, unit_label, sign_mode, lang=lang)
+        if tip:
+            tips[key] = tip
+    return tips
 
 
 def normalize_targets(app, which):
@@ -134,29 +253,88 @@ def normalize_targets(app, which):
         selected, hidden = app.retained.tr_selected, app.retained.tr_hidden
         retained = app.retained.curves
         current_visible = app.view.show_current_tr
-        current_selected = app._current_tr_label() in selected
+        retained_labels = {str(lbl) for _ax, _v, lbl in retained}
+        cur_lbl = (str(app._current_tr_label())
+                   if app.data.dataset is not None else None)
+        current_selected = (
+            cur_lbl is not None and cur_lbl in selected
+            and cur_lbl not in retained_labels
+        )
     else:
         selected, hidden = app.retained.bl_selected, app.retained.bl_hidden
         retained = app.retained.spectra
         current_visible = app.view.show_current_bl
-        current_selected = False
+        retained_labels = {str(lbl) for _ax, _v, lbl in retained}
+        cur_lbl = (str(app._current_bl_label())
+                   if app.data.dataset is not None else None)
+        current_selected = (
+            cur_lbl is not None and cur_lbl in selected
+            and cur_lbl not in retained_labels
+        )
     targets = []
-    if (current_visible and not app._current_curve_hidden(which)
+    if (app.data.dataset is not None
+            and current_visible and not app._current_curve_hidden(which)
             and (not selected or CURRENT_CURVE_KEY in selected
                  or current_selected)):
         if which == "tr":
             axis = app._current_tr_times()
             values = app._current_tr_values()
         else:
-            axis = app.data.dataset.wavelengths
+            axis = np.asarray(app.data.dataset.wavelengths, dtype=float)
             values = app._current_bl_values() * app.view.unit_scale
         targets.append((CURRENT_CURVE_KEY, axis, values))
     for axis, values, label in retained:
         key = str(label)
         if key not in hidden and (not selected or key in selected):
-            targets.append((key, axis, np.asarray(values, dtype=float)
-                            * app.view.unit_scale))
+            targets.append((key, np.asarray(axis, dtype=float),
+                            np.asarray(values, dtype=float) * app.view.unit_scale))
     return targets
+
+
+def _visible_x_range(app, which):
+    """Return currently visible physical X range (lo, hi) for 'tr' or 'bl'."""
+    if app.data.dataset is None:
+        return None
+    panel = getattr(app, "%s_panel" % which, None)
+    plot_item = getattr(panel, "plot_item", None) if panel is not None else None
+    has_rendered = (panel is not None
+                    and getattr(panel, "_x_raw", np.array([])).size > 0)
+    if plot_item is not None and has_rendered and hasattr(plot_item, "viewRange"):
+        try:
+            x_raw = plot_item.viewRange()[0]
+            if which == "tr":
+                t_lin = float(getattr(app.view, "linlog_threshold_ps", 1.0))
+                x_vals = plot_to_data_y(
+                    x_raw, getattr(app.view, "tr_scale", "linear"),
+                    linlog_threshold_ps=t_lin)
+                lo, hi = sorted((float(x_vals[0]), float(x_vals[1])))
+            else:
+                lo, hi = sorted((float(x_raw[0]), float(x_raw[1])))
+            if np.isfinite(lo) and np.isfinite(hi) and hi > lo:
+                return (lo, hi)
+        except Exception:               # noqa: BLE001
+            pass
+    if which == "tr":
+        bounds = app.ranges.tr_xlim or app._current_tr_xlim_default()
+    else:
+        bounds = app.ranges.bl_xlim or app._bl_xlim()
+    if bounds is not None and len(bounds) == 2:
+        lo, hi = sorted((float(bounds[0]), float(bounds[1])))
+        if np.isfinite(lo) and np.isfinite(hi) and hi > lo:
+            return (lo, hi)
+    return None
+
+
+def _axis_data_bounds(app, which):
+    """Return full finite data bounds (lo, hi) along X for 'tr' or 'bl'."""
+    if app.data.dataset is None:
+        return None
+    axis = (app._current_tr_times() if which == "tr"
+            else np.asarray(app.data.dataset.wavelengths, dtype=float))
+    finite = axis[np.isfinite(axis)]
+    if not finite.size:
+        return None
+    return (float(finite.min()), float(finite.max()))
 
 
 def freeze_kinetics_view(app):
@@ -175,16 +353,6 @@ def freeze_kinetics_view(app):
     app.ranges.lock_all_tr = False
 
 
-def normalize_kinetics_at_selection(app):
-    """Normalize selected/visible kinetics curves to 1 at current delay time."""
-    app._normalize_profile_at_selection("tr")
-
-
-def normalize_spectrum_at_selection(app):
-    """Normalize selected/visible spectra to 1 at current wavelength."""
-    app._normalize_profile_at_selection("bl")
-
-
 def freeze_spectrum_view(app):
     """Freeze current BL X/Y limits and disable auto-locks during normalization."""
     xlim, ylim = app.bl_panel.plot_item.viewRange()
@@ -194,76 +362,543 @@ def freeze_spectrum_view(app):
     app.ranges.auto_lock_bl = app.ranges.lock_all_bl = False
 
 
-def normalize_profile_at_selection(app, which):
-    """Normalize target kinetics or spectrum curves at the selected coordinate."""
+def _save_pre_norm_view(app, which):
+    """Capture Y range & lock state before enabling normalization."""
+    pre_map = getattr(app, "_pre_norm_view", None)
+    if not isinstance(pre_map, dict):
+        pre_map = {"tr": None, "bl": None}
+        app._pre_norm_view = pre_map
+    if pre_map.get(which) is not None:
+        return
+    if which == "tr":
+        pre_map["tr"] = {
+            "ylim": (tuple(float(v) for v in app.ranges.tr_ylim)
+                     if app.ranges.tr_ylim is not None else None),
+            "auto_lock": bool(app.ranges.auto_lock_tr),
+            "lock_all": bool(app.ranges.lock_all_tr),
+        }
+    else:
+        pre_map["bl"] = {
+            "ylim": (tuple(float(v) for v in app.ranges.bl_ylim)
+                     if app.ranges.bl_ylim is not None else None),
+            "auto_lock": bool(app.ranges.auto_lock_bl),
+            "lock_all": bool(app.ranges.lock_all_bl),
+        }
+
+
+def _has_visible_retained(app, which):
+    if which == "tr":
+        return any(str(lbl) not in app.retained.tr_hidden
+                   for _x, _y, lbl in app.retained.curves)
+    return any(str(lbl) not in app.retained.bl_hidden
+               for _x, _y, lbl in app.retained.spectra)
+
+
+def _visible_y_values(axis, values, x_range=None, *, log_x=False):
+    x = np.asarray(axis, dtype=float).ravel()
+    y = np.asarray(values, dtype=float).ravel()
+    if x.size != y.size or not x.size:
+        return np.array([], dtype=float)
+    mask = np.isfinite(x) & np.isfinite(y)
+    if log_x:
+        mask = mask & (x > 0.0)
+    if x_range is not None:
+        lo, hi = sorted((float(x_range[0]), float(x_range[1])))
+        tol = max(1e-12, abs(hi - lo) * 1e-12)
+        in_win = mask & (x >= lo - tol) & (x <= hi + tol)
+        if np.any(in_win):
+            return y[in_win]
+    return y[mask]
+
+
+def _fit_y_after_norm(app, which, state):
+    """Auto-fit Y range to normalized curves without altering current X limits."""
+    vis_x = _visible_x_range(app, which)
+    log_x = (which == "tr" and getattr(app.view, "tr_scale", "linear") == "log")
+    if state.get("scope", normalization_mod.SCOPE_ALL) == normalization_mod.SCOPE_ALL:
+        has_ret = _has_visible_retained(app, which)
+        if which == "tr":
+            app.ranges.lock_all_tr = has_ret
+            app.ranges.auto_lock_tr = not has_ret
+        else:
+            app.ranges.lock_all_bl = has_ret
+            app.ranges.auto_lock_bl = not has_ret
+        return
+
+    parts = []
+    if (app.data.dataset is not None
+            and (app.view.show_current_tr if which == "tr" else app.view.show_current_bl)
+            and not app._current_curve_hidden(which)):
+        axis = (app._current_tr_times() if which == "tr"
+                else np.asarray(app.data.dataset.wavelengths, dtype=float))
+        vals = (app._current_tr_values() if which == "tr"
+                else app._current_bl_values() * app.view.unit_scale)
+        cur_lbl = app._current_tr_label() if which == "tr" else app._current_bl_label()
+        if state.get("live", False):
+            aliases = ()
+        else:
+            aliases = ((str(cur_lbl),) if which == "tr"
+                       else tuple(str(k) for k in (app._current_spectrum_key(), cur_lbl) if k))
+        scaled, factor = normalization_mod.apply_curve(
+            state, vals, axis, CURRENT_CURVE_KEY, app.view.unit_scale, aliases=aliases)
+        if factor is not None:
+            parts.append(_visible_y_values(axis, scaled, vis_x, log_x=log_x))
+    retained = app.retained.curves if which == "tr" else app.retained.spectra
+    hidden = app.retained.tr_hidden if which == "tr" else app.retained.bl_hidden
+    for axis, vals, label in retained:
+        key = str(label)
+        if key in hidden:
+            continue
+        scaled, factor = normalization_mod.apply_curve(
+            state,
+            np.asarray(vals, dtype=float) * float(app.view.unit_scale),
+            np.asarray(axis, dtype=float),
+            key,
+            app.view.unit_scale,
+        )
+        if factor is not None:
+            parts.append(_visible_y_values(axis, scaled, vis_x, log_x=log_x))
+    nonempty = [p for p in parts if p.size]
+    if which == "tr":
+        app.ranges.auto_lock_tr = False
+        app.ranges.lock_all_tr = False
+        if nonempty:
+            app.ranges.tr_ylim = full_range(np.concatenate(nonempty))
+    else:
+        app.ranges.auto_lock_bl = False
+        app.ranges.lock_all_bl = False
+        if nonempty:
+            app.ranges.bl_ylim = full_range(np.concatenate(nonempty))
+
+
+def _ensure_norm_prefs(app):
+    """Ensure split-button remembered normalization mode/range/sign dicts."""
+    mode_pref = getattr(app, "_norm_mode_pref", None)
+    if not isinstance(mode_pref, dict):
+        mode_pref = {
+            "tr": normalization_mod.MODE_TIME,
+            "bl": normalization_mod.MODE_TIME,
+        }
+        app._norm_mode_pref = mode_pref
+    else:
+        for w in ("tr", "bl"):
+            val = mode_pref.get(w)
+            if (val not in normalization_mod.VALID_MODES
+                    or val == normalization_mod.MODE_NONE):
+                mode_pref[w] = normalization_mod.MODE_TIME
+    range_pref = getattr(app, "_norm_range_pref", None)
+    if not isinstance(range_pref, dict):
+        range_pref = {"tr": None, "bl": None}
+        app._norm_range_pref = range_pref
+    flip_pref = getattr(app, "_norm_flip_pref", None)
+    if not isinstance(flip_pref, dict):
+        flip_pref = {"tr": False, "bl": False}
+        app._norm_flip_pref = flip_pref
+    return mode_pref, range_pref, flip_pref
+
+
+def apply_normalization_rule(
+    app,
+    which,
+    mode,
+    *,
+    x_range=None,
+    coordinate=None,
+    sign_mode=None,
+    use_current_scope=True,
+    existing_targets=None,
+    existing_scope=None,
+    remember_range=False,
+):
+    """Activate or update a live normalization rule on 'tr' or 'bl'."""
     if app.data.dataset is None:
-        return
-    kinetics = which == "tr"
-    coordinate = (app._normalization_time() if kinetics
-                  else app._normalization_wavelength())
-    if coordinate is None:
-        return
-    targets = app._normalize_targets(which)
-    if not targets:
-        return
+        return False
+    kinetics = (which == "tr")
+    unit = "ps" if kinetics else "nm"
     profile = "Kinetics" if kinetics else "Spectrum"
-    label = ("%.4g ps" if kinetics else "%.6g nm") % coordinate
-    current_label = (app._current_tr_label() if kinetics
-                     else app._current_bl_label())
+    lang = getattr(app, "lang", "EN")
+
+    _mode_pref, _range_pref, flip_pref_map = _ensure_norm_prefs(app)
+    if sign_mode is None:
+        cur_state = app._norm_state(which)
+        if normalization_mod.is_active(cur_state):
+            sign_mode = cur_state.get("sign_mode", normalization_mod.SIGN_PRESERVE)
+        else:
+            flip_pref = flip_pref_map.get(which, False)
+            sign_mode = (normalization_mod.SIGN_FLIP_POSITIVE if flip_pref
+                         else normalization_mod.SIGN_PRESERVE)
+
+    selected = app.retained.tr_selected if kinetics else app.retained.bl_selected
+    if use_current_scope:
+        target_rows = app._normalize_targets(which)
+        if not target_rows:
+            app.show_toast(ui_text(lang, "toast_norm_no_targets"), duration=3500)
+            return False
+        if selected:
+            scope = normalization_mod.SCOPE_SELECTED
+            targets = [key for key, _axis, _vals in target_rows]
+        else:
+            scope = normalization_mod.SCOPE_ALL
+            targets = []
+    else:
+        scope = (existing_scope if existing_scope in normalization_mod.VALID_SCOPES
+                 else normalization_mod.SCOPE_ALL)
+        targets = list(existing_targets or ()) if scope == normalization_mod.SCOPE_SELECTED else []
+        target_rows = []
+        if ((app.view.show_current_tr if kinetics else app.view.show_current_bl)
+                and not app._current_curve_hidden(which)):
+            axis = (app._current_tr_times() if kinetics
+                    else np.asarray(app.data.dataset.wavelengths, dtype=float))
+            vals = (app._current_tr_values() if kinetics
+                    else app._current_bl_values() * app.view.unit_scale)
+            target_rows.append((CURRENT_CURVE_KEY, axis, vals))
+        retained = app.retained.curves if kinetics else app.retained.spectra
+        hidden = app.retained.tr_hidden if kinetics else app.retained.bl_hidden
+        for axis, vals, lbl in retained:
+            if str(lbl) not in hidden:
+                target_rows.append((
+                    str(lbl),
+                    np.asarray(axis, dtype=float),
+                    np.asarray(vals, dtype=float) * float(app.view.unit_scale),
+                ))
+        if not target_rows:
+            app.show_toast(ui_text(lang, "toast_norm_no_targets"), duration=3500)
+            return False
+
+    if mode == normalization_mod.MODE_TIME:
+        if coordinate is None:
+            coordinate = (app._normalization_time() if kinetics
+                          else app._normalization_wavelength())
+        if coordinate is None:
+            return False
+        ref_label = ("%.4g ps" if kinetics else "%.6g nm") % float(coordinate)
+        clean_range = None
+    elif mode in (normalization_mod.MODE_PEAK_RANGE, normalization_mod.MODE_WINDOW):
+        if x_range is None:
+            x_range = _visible_x_range(app, which)
+        if x_range is None:
+            return False
+        lo, hi = sorted((float(x_range[0]), float(x_range[1])))
+        clean_range = [lo, hi]
+        ref_label = normalization_mod.format_range_label(lo, hi, unit)
+        coordinate = None
+    elif mode == normalization_mod.MODE_PEAK_FULL:
+        clean_range = None
+        ref_label = None
+        coordinate = None
+    else:
+        return False
+
     unit_scale = float(app.view.unit_scale)
+    candidate_state = normalization_mod.make_rule_state(
+        mode,
+        sign_mode=sign_mode,
+        scope=scope,
+        targets=targets,
+        coordinate=coordinate,
+        x_range=clean_range,
+        label=ref_label,
+        unit_scale=unit_scale,
+        live=True,
+    )
+
+    current_label = app._current_tr_label() if kinetics else app._current_bl_label()
     factors = {}
     skipped = []
-    for key, axis, values in targets:
-        factor = normalization_mod.sample_factor(values, axis, coordinate)
-        if factor is None:
+    for key, axis, values in target_rows:
+        if scope == normalization_mod.SCOPE_SELECTED and key not in targets:
+            continue
+        info = normalization_mod.evaluate_curve(
+            candidate_state, values, axis, key, unit_scale)
+        if info["factor"] is None:
             skipped.append("Current (%s)" % current_label
                            if key == CURRENT_CURVE_KEY else str(key))
             continue
-        factors[key] = factor
+        factors[key] = float(info["factor"])
+
     if not factors:
+        msg_label = ref_label or ("full range" if mode == normalization_mod.MODE_PEAK_FULL else "selection")
         app._show_normalization_skips(
-            which, "No curves were normalized at %s." % label, skipped)
-        return
+            which, "No curves were normalized (%s)." % msg_label, skipped)
+        return False
+
+    candidate_state["factors"] = dict(factors)
     app._push_undo("Normalize " + profile)
+    if not norm_active(app, which):
+        _save_pre_norm_view(app, which)
+
     if kinetics:
-        target = app._ensure_node_id(app._tr_view_dataset())
-        app._freeze_kinetics_view()
-        app.kinetics_norm = normalization_mod.make_time_state(
-            coordinate, label, factors, unit_scale)
+        target_ds = app._tr_view_dataset()
+        target_id = app._ensure_node_id(target_ds)
+        app.kinetics_norm = candidate_state
     else:
-        target = app._ensure_node_id(app.data.dataset)
-        app._freeze_spectrum_view()
-        if CURRENT_CURVE_KEY in factors:
-            factors[app._current_spectrum_key()] = factors.pop(CURRENT_CURVE_KEY)
-        app.spectrum_norm = normalization_mod.make_time_state(
-            coordinate, label, factors, unit_scale)
-    params = {"mode": normalization_mod.MODE_TIME,
-              "coordinate": coordinate,
-              "reference_label": label,
-              "curve": current_label,
-              "factors": dict(factors),
-              "unit_scale": unit_scale,
-              "target": target}
+        target_ds = app.data.dataset
+        target_id = app._ensure_node_id(target_ds)
+        app.spectrum_norm = candidate_state
+
+    mode_pref, range_pref, flip_pref = _ensure_norm_prefs(app)
+    mode_pref[which] = mode
+    flip_pref[which] = (sign_mode == normalization_mod.SIGN_FLIP_POSITIVE)
+    if remember_range and clean_range is not None:
+        range_pref[which] = list(clean_range)
+    elif not remember_range and mode != normalization_mod.MODE_WINDOW:
+        range_pref[which] = None
+
+    _fit_y_after_norm(app, which, candidate_state)
+
+    params = {
+        "mode": mode,
+        "sign_mode": sign_mode,
+        "scope": scope,
+        "targets": list(candidate_state["targets"]),
+        "live": True,
+        "coordinate": coordinate,
+        "x_range": clean_range,
+        "reference_label": ref_label,
+        "curve": current_label,
+        "factors": dict(factors),
+        "unit_scale": unit_scale,
+        "target": target_id,
+    }
     if not kinetics:
         params["coordinate_unit"] = "nm"
     op = "normalize_" + profile.lower()
     app._record_view_op(op, params)
     app._journal("view", op, "Normalized " + profile.lower(), params=params,
-                 targets=[app._dataset_target(
-                     app._tr_view_dataset() if kinetics else app.data.dataset)])
+                 targets=[app._dataset_target(target_ds)])
+
     if kinetics:
         app.redraw_tr()
     else:
         app.redraw_bl()
-    summary = "%s: %d curve(s) set to 1 at %s." % (profile, len(factors), label)
-    panel = app.tr_panel if kinetics else app.bl_panel
-    ylo, yhi = panel.plot_item.viewRange()[1]
-    if not ylo <= 1.0 <= yhi:
-        summary += " Click Y All to see y = 1."
-    if skipped:
-        app._show_normalization_skips(which, summary, skipped)
     app._resync_avg_band()
+    app._sync_toolbars()
+    app._update_window_title()
+
+    summary = normalization_mod.format_state_summary(
+        candidate_state, lang=lang, unit_suffix=unit)
+    if skipped:
+        summary += ui_text(lang, "toast_norm_skipped_suffix").format(n=len(skipped))
     app.show_toast(summary, duration=4200)
+    return True
+
+
+def normalize_kinetics_at_selection(app):
+    """Normalize selected/visible kinetics curves at current delay time."""
+    return app._normalize_profile_at_selection("tr")
+
+
+def normalize_spectrum_at_selection(app):
+    """Normalize selected/visible spectra at current wavelength."""
+    return app._normalize_profile_at_selection("bl")
+
+
+def normalize_profile_at_selection(app, which):
+    """Normalize target kinetics or spectrum curves at the selected coordinate."""
+    coordinate = (app._normalization_time() if which == "tr"
+                  else app._normalization_wavelength())
+    if coordinate is None:
+        return False
+    return apply_normalization_rule(
+        app, which, normalization_mod.MODE_TIME, coordinate=coordinate)
+
+
+def normalize_peak_visible(app, which):
+    """Normalize target curves by their peak inside the current visible X range."""
+    vis = _visible_x_range(app, which)
+    if vis is None:
+        return False
+    return apply_normalization_rule(
+        app, which, normalization_mod.MODE_PEAK_RANGE, x_range=vis)
+
+
+def normalize_peak_full(app, which):
+    """Normalize target curves by their full-range peak."""
+    return apply_normalization_rule(app, which, normalization_mod.MODE_PEAK_FULL)
+
+
+def toggle_norm_flip_sign(app, which):
+    """Toggle 'Flip negative to +1' sign policy (live-updating if active)."""
+    _mode_pref, range_pref, flip_pref = _ensure_norm_prefs(app)
+    if norm_active(app, which):
+        cur = normalization_mod.copy_state(app._norm_state(which))
+        cur_flip = (cur.get("sign_mode") == normalization_mod.SIGN_FLIP_POSITIVE)
+        new_flip = not cur_flip
+        new_sign = (normalization_mod.SIGN_FLIP_POSITIVE if new_flip
+                    else normalization_mod.SIGN_PRESERVE)
+        flip_pref[which] = new_flip
+        cur_mode = cur.get("mode", normalization_mod.MODE_PEAK_FULL)
+        cur_xr = cur.get("x_range")
+        keep_custom_range = (
+            range_pref.get(which) is not None
+            and cur_xr == range_pref.get(which)
+        )
+        targets = (list(cur.get("targets") or cur.get("factors", {}).keys())
+                   if cur.get("scope") == normalization_mod.SCOPE_SELECTED else [])
+        return apply_normalization_rule(
+            app,
+            which,
+            cur_mode,
+            x_range=cur_xr,
+            coordinate=cur.get("coordinate"),
+            sign_mode=new_sign,
+            use_current_scope=False,
+            existing_targets=targets,
+            existing_scope=cur.get("scope", normalization_mod.SCOPE_ALL),
+            remember_range=keep_custom_range,
+        )
+    flip_pref[which] = not bool(flip_pref.get(which, False))
+    app._sync_toolbars()
+    return flip_pref[which]
+
+
+def quick_toggle_normalization(app, which):
+    """Apply or re-apply normalization directly using remembered mode & sign.
+
+    Clearing happens explicitly via Clear Normalization in the menu rather than
+    toggling off on a second click.
+    """
+    if app.data.dataset is None:
+        return False
+    mode_pref, range_pref, _flip_pref = _ensure_norm_prefs(app)
+    mode = mode_pref.get(which, normalization_mod.MODE_TIME)
+    saved_range = range_pref.get(which)
+    if mode == normalization_mod.MODE_TIME:
+        return normalize_profile_at_selection(app, which)
+    if mode == normalization_mod.MODE_PEAK_FULL:
+        return normalize_peak_full(app, which)
+    if mode == normalization_mod.MODE_PEAK_RANGE:
+        if saved_range is not None:
+            return apply_normalization_rule(
+                app,
+                which,
+                normalization_mod.MODE_PEAK_RANGE,
+                x_range=saved_range,
+                remember_range=True,
+            )
+        return normalize_peak_visible(app, which)
+    if mode == normalization_mod.MODE_WINDOW:
+        if saved_range is not None:
+            return apply_normalization_rule(
+                app,
+                which,
+                normalization_mod.MODE_WINDOW,
+                x_range=saved_range,
+                remember_range=True,
+            )
+        return open_normalization_window_dialog(app, which)
+    return normalize_profile_at_selection(app, which)
+
+
+def norm_idle_tooltip(app, which):
+    """Describe what clicking the left half of [Norm | ▾] will apply."""
+    lang = getattr(app, "lang", "EN")
+    unit = "ps" if which == "tr" else "nm"
+    mode_pref, range_pref, flip_pref = _ensure_norm_prefs(app)
+    mode = mode_pref.get(which, normalization_mod.MODE_TIME)
+    saved_range = range_pref.get(which)
+    if mode == normalization_mod.MODE_TIME:
+        mode_label = ui_text(
+            lang,
+            "norm_mode_short_reference_tr" if which == "tr"
+            else "norm_mode_short_reference_bl",
+        )
+    elif mode == normalization_mod.MODE_PEAK_FULL:
+        mode_label = ui_text(lang, "norm_mode_short_peak_full")
+    elif mode == normalization_mod.MODE_PEAK_RANGE:
+        if saved_range is not None:
+            r_txt = normalization_mod.format_range_label(
+                saved_range[0], saved_range[1], unit)
+            mode_label = "%s [%s]" % (
+                ui_text(lang, "norm_mode_short_peak_range"), r_txt)
+        else:
+            mode_label = ui_text(lang, "norm_mode_short_peak_range")
+    elif mode == normalization_mod.MODE_WINDOW:
+        if saved_range is not None:
+            r_txt = normalization_mod.format_range_label(
+                saved_range[0], saved_range[1], unit)
+            mode_label = "%s [%s]" % (
+                ui_text(lang, "norm_mode_short_window"), r_txt)
+        else:
+            mode_label = ui_text(lang, "norm_mode_short_window")
+    else:
+        mode_label = ui_text(
+            lang,
+            "norm_mode_short_reference_tr" if which == "tr"
+            else "norm_mode_short_reference_bl",
+        )
+    sign_label = ui_text(
+        lang,
+        "norm_sign_short_flip" if flip_pref.get(which, False)
+        else "norm_sign_short_preserve",
+    )
+    return ui_text(lang, "range_tip_norm_idle").format(
+        mode=mode_label, sign=sign_label)
+
+
+def open_normalization_window_dialog(app, which):
+    """Open modal custom Window Mean / Peak-in-Range normalization dialog."""
+    if app.data.dataset is None:
+        return False
+    from PySide6 import QtWidgets
+    from .dialogs.normalization import NormalizationRangeDialog
+
+    cur_state = app._norm_state(which)
+    vis = _visible_x_range(app, which)
+    bounds = _axis_data_bounds(app, which)
+    selected_coord = (app._normalization_time() if which == "tr"
+                      else app._normalization_wavelength())
+    if normalization_mod.is_active(cur_state) and cur_state.get("x_range") is not None:
+        default_lo, default_hi = cur_state["x_range"]
+        initial_mode = (cur_state.get("mode")
+                        if cur_state.get("mode") in (
+                            normalization_mod.MODE_WINDOW,
+                            normalization_mod.MODE_PEAK_RANGE)
+                        else normalization_mod.MODE_WINDOW)
+    elif vis is not None:
+        default_lo, default_hi = vis
+        initial_mode = normalization_mod.MODE_WINDOW
+    elif bounds is not None:
+        default_lo, default_hi = bounds
+        initial_mode = normalization_mod.MODE_WINDOW
+    else:
+        return False
+
+    if normalization_mod.is_active(cur_state):
+        flip_positive = (cur_state.get("sign_mode") == normalization_mod.SIGN_FLIP_POSITIVE)
+    else:
+        flip_positive = bool(getattr(app, "_norm_flip_pref", {}).get(which, False))
+
+    dialog = NormalizationRangeDialog(
+        app,
+        which,
+        default_lo=default_lo,
+        default_hi=default_hi,
+        visible_range=vis,
+        selected_coord=selected_coord,
+        bounds=bounds,
+        initial_mode=initial_mode,
+        flip_positive=flip_positive,
+        lang=getattr(app, "lang", "EN"),
+    )
+    polish = getattr(app, "_polish_dialog", None)
+    if callable(polish):
+        polish(dialog)
+    if dialog.exec() != QtWidgets.QDialog.Accepted:
+        return False
+    spec = dialog.result_spec()
+    if not spec:
+        return False
+    sign_mode = (normalization_mod.SIGN_FLIP_POSITIVE if spec.get("flip_positive")
+                 else normalization_mod.SIGN_PRESERVE)
+    return apply_normalization_rule(
+        app,
+        which,
+        spec["mode"],
+        x_range=spec["x_range"],
+        sign_mode=sign_mode,
+        remember_range=True,
+    )
 
 
 def show_normalization_skips(app, which, summary, skipped):
@@ -293,7 +928,7 @@ def clear_spectrum_normalization(app):
 
 
 def clear_norm_action(app, which):
-    """Clear normalization state for 'tr' or 'bl', record view op, and redraw."""
+    """Clear normalization state for 'tr' or 'bl', restore Y view, and redraw."""
     state = app._norm_state(which)
     if not normalization_mod.is_active(state) and not state.get("factors"):
         return
@@ -301,33 +936,70 @@ def clear_norm_action(app, which):
     dataset = app._tr_view_dataset() if which == "tr" else app.data.dataset
     params = {"mode": normalization_mod.MODE_NONE,
               "target": getattr(dataset, "node_id", None)}
+
+    pre_map = getattr(app, "_pre_norm_view", None)
+    pre = pre_map.pop(which, None) if isinstance(pre_map, dict) else None
+
     if which == "tr":
-        app._freeze_kinetics_view()
         app.kinetics_norm = normalization_mod.empty_state()
+        if isinstance(pre, dict):
+            app.ranges.auto_lock_tr = bool(pre.get("auto_lock", True))
+            app.ranges.lock_all_tr = bool(pre.get("lock_all", False))
+            app.ranges.tr_ylim = pre.get("ylim")
+        else:
+            has_ret = _has_visible_retained(app, "tr")
+            app.ranges.lock_all_tr = has_ret
+            app.ranges.auto_lock_tr = not has_ret
+            app.ranges.tr_ylim = None
         profile = "kinetics"
     else:
-        app._freeze_spectrum_view()
         app.spectrum_norm = normalization_mod.empty_state()
+        if isinstance(pre, dict):
+            app.ranges.auto_lock_bl = bool(pre.get("auto_lock", True))
+            app.ranges.lock_all_bl = bool(pre.get("lock_all", False))
+            app.ranges.bl_ylim = pre.get("ylim")
+        else:
+            has_ret = _has_visible_retained(app, "bl")
+            app.ranges.lock_all_bl = has_ret
+            app.ranges.auto_lock_bl = not has_ret
+            app.ranges.bl_ylim = None
         params["coordinate_unit"] = "nm"
         profile = "spectrum"
+
     op = "normalize_" + profile
     app._record_view_op(op, params)
     app._journal("view", op, "Cleared %s normalization" % profile, params=params,
                  targets=[app._dataset_target(dataset)] if dataset else [])
     if which == "tr":
-        app.redraw_tr()
+        if app.data.dataset is not None:
+            app.redraw_tr()
     elif app.data.dataset is None:
         app.bl_panel.set_sync_scale_enabled(True)
+        app.bl_panel.set_norm_guide(app.spectrum_norm, app.state)
     else:
         app.redraw_bl()
     app._resync_avg_band()
+    app._sync_toolbars()
     app._update_window_title()
+    lang = getattr(app, "lang", "EN")
+    prof_label = ui_text(lang, "norm_profile_" + profile)
+    app.show_toast(ui_text(lang, "toast_norm_cleared").format(profile=prof_label))
 
 
 def register_norm_factor(app, which, label, source_label):
-    """Copy normalization scale factor from ``source_label`` to retained ``label``."""
+    """Extend selected normalization scope or legacy factor when a curve is retained."""
     state = app._norm_state(which)
     if not normalization_mod.is_active(state) or source_label is None:
+        return
+    if state.get("live", False):
+        if state.get("scope") == normalization_mod.SCOPE_SELECTED:
+            targets = state.setdefault("targets", [])
+            src = str(source_label)
+            if (src in targets or (src != CURRENT_CURVE_KEY
+                                   and str(label) in targets)):
+                if str(label) not in targets:
+                    targets.append(str(label))
+                app._sync_recorded_norm_factors(which)
         return
     factors = state.setdefault("factors", {})
     factor = factors.get(str(source_label))
@@ -338,27 +1010,46 @@ def register_norm_factor(app, which, label, source_label):
 
 
 def drop_norm_scale(app, which, label):
-    """Remove a deleted retained curve's normalization scale entry."""
-    factors = app._norm_state(which).get("factors")
+    """Remove a deleted retained curve from normalization factors and target list."""
+    state = app._norm_state(which)
+    factors = state.get("factors")
     if isinstance(factors, dict):
         factors.pop(str(label), None)
+    targets = state.get("targets")
+    if isinstance(targets, list):
+        lbl = str(label)
+        state["targets"] = [t for t in targets if str(t) != lbl]
 
 
 def sync_recorded_norm_factors(app, which):
     """Keep the latest normalization view step in sync when retained rows change."""
     if not app._norm_active(which):
         return
-    factors = app._norm_state(which)["factors"]
+    state = app._norm_state(which)
+    factors = state.get("factors") or {}
+    targets = state.get("targets") or []
     op = "normalize_kinetics" if which == "tr" else "normalize_spectrum"
     for step in reversed(app.pipeline):
         if step.get("op") == op:
             params = step.get("params") or {}
-            if params.get("mode") == normalization_mod.MODE_TIME:
+            if params.get("mode") not in (None, normalization_mod.MODE_NONE):
                 params["factors"] = dict(factors)
+                if "targets" in params or state.get("scope") == normalization_mod.SCOPE_SELECTED:
+                    params["targets"] = list(targets)
                 app._refresh_pipeline_panel()
             break
-    if not factors and which == "bl":
-        app.spectrum_norm = normalization_mod.empty_state()
+    empty_selected = (
+        state.get("live", False)
+        and state.get("scope") == normalization_mod.SCOPE_SELECTED
+        and not targets
+    )
+    empty_legacy = (not state.get("live", False) and which == "bl" and not factors)
+    if empty_selected or empty_legacy:
+        if which == "tr":
+            app.kinetics_norm = normalization_mod.empty_state()
+        else:
+            app.spectrum_norm = normalization_mod.empty_state()
+        app._sync_toolbars()
 
 
 def make_tsv(headers, cols):
@@ -456,8 +1147,7 @@ def copy_selection(app):
     t = float(times[int(app.data.t_idx)])
     values = app._current_tr_values()
     if app._norm_active("tr"):
-        values = app._apply_tr_norm(values, times,
-                                    app._current_tr_label())
+        values = app._apply_tr_norm(values, times, CURRENT_CURVE_KEY)
         unit_label = "a.u."
     else:
         unit_label = app._signal_ylabel()
@@ -581,45 +1271,134 @@ def add_plot_image_actions(app, menu, plot_key):
     copy.setEnabled(has_data)
 
 
+def populate_normalization_menu(app, menu, which):
+    """Populate normalization mode, sign toggle, and clear actions on ``menu``."""
+    lang = getattr(app, "lang", "EN")
+    kinetics = (which == "tr")
+    if kinetics:
+        coordinate = app._normalization_time()
+        axis = ui_text(lang, "ctx_norm_axis_time")
+        unavail_key = "ctx_norm_unavail_time"
+        selected = app.retained.tr_selected
+        reference = "%.4g ps"
+        apply_sel_fn = app.normalize_kinetics_at_selection
+        clear_fn = app.clear_kinetics_normalization
+        unit = "ps"
+    else:
+        coordinate = app._normalization_wavelength()
+        axis = ui_text(lang, "ctx_norm_axis_wl")
+        unavail_key = "ctx_norm_unavail_wl"
+        selected = app.retained.bl_selected
+        reference = "%.6g nm"
+        apply_sel_fn = app.normalize_spectrum_at_selection
+        clear_fn = app.clear_spectrum_normalization
+        unit = "nm"
+
+    targets = app._normalize_targets(which) if app.data.dataset is not None else []
+    count = len(targets)
+    if count:
+        hdr_key = ("ctx_norm_scope_header_sel" if selected
+                   else "ctx_norm_scope_header_all")
+        header = menu.addAction(ui_text(lang, hdr_key).format(count=count))
+    else:
+        header = menu.addAction(ui_text(lang, "ctx_norm_scope_empty"))
+    header.setEnabled(False)
+    menu.addSeparator()
+
+    state = app._norm_state(which)
+    active = normalization_mod.is_active(state)
+    cur_mode = state.get("mode") if active else normalization_mod.MODE_NONE
+    mode_pref, range_pref, flip_pref = _ensure_norm_prefs(app)
+    sel_mode = cur_mode if active else mode_pref.get(which, normalization_mod.MODE_TIME)
+    saved_range = range_pref.get(which)
+    is_custom_saved = (
+        saved_range is not None
+        and (not active or state.get("x_range") == saved_range)
+    )
+
+    if coordinate is None:
+        act_sel = menu.addAction(ui_text(lang, unavail_key))
+        act_sel.setEnabled(False)
+    else:
+        sel_label = ui_text(lang, "ctx_norm_at_selected_short").format(
+            axis=axis, coord=reference % coordinate)
+        act_sel = menu.addAction(sel_label, apply_sel_fn)
+        act_sel.setCheckable(True)
+        act_sel.setChecked(sel_mode == normalization_mod.MODE_TIME)
+        act_sel.setEnabled(bool(count))
+
+    vis_range = _visible_x_range(app, which)
+    if vis_range is not None:
+        vis_txt = normalization_mod.format_range_label(
+            vis_range[0], vis_range[1], unit)
+        peak_vis_label = ui_text(lang, "ctx_norm_peak_visible").format(
+            range=vis_txt)
+    else:
+        peak_vis_label = ui_text(lang, "ctx_norm_peak_visible_plain")
+
+    act_peak_vis = menu.addAction(
+        peak_vis_label,
+        lambda _checked=False, w=which: normalize_peak_visible(app, w))
+    act_peak_vis.setCheckable(True)
+    act_peak_vis.setChecked(
+        sel_mode == normalization_mod.MODE_PEAK_RANGE and not is_custom_saved)
+    act_peak_vis.setEnabled(bool(count and vis_range is not None))
+
+    act_peak_full = menu.addAction(
+        ui_text(lang, "ctx_norm_peak_full"),
+        lambda _checked=False, w=which: normalize_peak_full(app, w))
+    act_peak_full.setCheckable(True)
+    act_peak_full.setChecked(sel_mode == normalization_mod.MODE_PEAK_FULL)
+    act_peak_full.setEnabled(bool(count))
+
+    act_win = menu.addAction(
+        ui_text(lang, "ctx_norm_window_dialog"),
+        lambda _checked=False, w=which: open_normalization_window_dialog(app, w))
+    act_win.setCheckable(True)
+    act_win.setChecked(
+        sel_mode == normalization_mod.MODE_WINDOW
+        or (sel_mode == normalization_mod.MODE_PEAK_RANGE and is_custom_saved)
+    )
+    act_win.setEnabled(bool(count))
+
+    menu.addSeparator()
+    if active:
+        flip_checked = (state.get("sign_mode") == normalization_mod.SIGN_FLIP_POSITIVE)
+    else:
+        flip_checked = bool(flip_pref.get(which, False))
+    act_flip = menu.addAction(
+        ui_text(lang, "norm_flip_positive"),
+        lambda _checked=False, w=which: toggle_norm_flip_sign(app, w))
+    act_flip.setCheckable(True)
+    act_flip.setChecked(flip_checked)
+
+    menu.addSeparator()
+    clear_action = menu.addAction(ui_text(lang, "ctx_norm_clear"), clear_fn)
+    clear_action.setEnabled(active or bool(state.get("factors")))
+    return menu
+
+
 def add_normalization_menu(app, menu, which):
     """Append the Normalization submenu to a kinetics or spectrum context menu."""
     from PySide6 import QtWidgets
 
     norm = QtWidgets.QMenu(ui_text(app.lang, "ctx_norm_menu"), menu)
+    norm.setObjectName("norm_submenu_" + str(which))
     menu.addMenu(norm)
-    if which == "tr":
-        coordinate = app._normalization_time()
-        axis = ui_text(app.lang, "ctx_norm_axis_time")
-        unavail_key = "ctx_norm_unavail_time"
-        selected = app.retained.tr_selected
-        reference = "%.4g ps"
-        apply_fn = app.normalize_kinetics_at_selection
-        clear_fn = app.clear_kinetics_normalization
-    else:
-        coordinate = app._normalization_wavelength()
-        axis = ui_text(app.lang, "ctx_norm_axis_wl")
-        unavail_key = "ctx_norm_unavail_wl"
-        selected = app.retained.bl_selected
-        reference = "%.6g nm"
-        apply_fn = app.normalize_spectrum_at_selection
-        clear_fn = app.clear_spectrum_normalization
-    if coordinate is None:
-        action = norm.addAction(ui_text(app.lang, unavail_key))
-        action.setEnabled(False)
-    else:
-        count = len(app._normalize_targets(which))
-        scope = ui_text(app.lang, "ctx_norm_scope_selected" if selected else "ctx_norm_scope_visible")
-        label = ui_text(app.lang, "ctx_norm_at_selected").format(
-            axis=axis, coord=reference % coordinate, count=count, scope=scope)
-        if count:
-            norm.addAction(label, apply_fn)
-        else:
-            reason = ui_text(app.lang, "ctx_norm_no_sel_vis" if selected else "ctx_norm_no_vis")
-            norm.addAction("%s — %s" % (label, reason)).setEnabled(False)
-    norm.addSeparator()
-    clear_action = norm.addAction(ui_text(app.lang, "ctx_norm_clear"), clear_fn)
-    clear_action.setEnabled(
-        app._norm_active(which) or bool(app._norm_state(which).get("factors")))
+    populate_normalization_menu(app, norm, which)
+    return norm
+
+
+def show_norm_menu(app, which, global_pos):
+    """Show the toolbar Normalization popup menu at ``global_pos``."""
+    from PySide6 import QtWidgets
+
+    menu = QtWidgets.QMenu(app)
+    menu.setObjectName("norm_toolbar_menu_" + str(which))
+    populate_normalization_menu(app, menu, which)
+    app._last_norm_menu = menu
+    menu.exec_(global_pos)
+    return menu
 
 
 def show_plot_context_menu(app, which, global_pos):

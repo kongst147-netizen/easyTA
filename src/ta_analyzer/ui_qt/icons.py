@@ -142,6 +142,46 @@ def _pt(x, y):
 # --------------------------------------------------------------------------- #
 # 面板 QIcon（范围按钮）
 # --------------------------------------------------------------------------- #
+def _draw_hand_pan(painter, size, color):
+    """Open-hand pan icon on a size×size canvas (Normal/On two-state)."""
+    from PySide6 import QtCore, QtGui
+
+    s = float(size)
+    pen = QtGui.QPen(QtGui.QColor(color), max(1.35, s * 0.072))
+    pen.setCapStyle(QtCore.Qt.RoundCap)
+    pen.setJoinStyle(QtCore.Qt.RoundJoin)
+    painter.setPen(pen)
+    painter.setBrush(QtCore.Qt.NoBrush)
+
+    path = QtGui.QPainterPath()
+    # Start at bottom-left wrist, trace thumb -> 4 fingers -> right palm -> wrist.
+    path.moveTo(s * 0.36, s * 0.83)
+    path.lineTo(s * 0.28, s * 0.70)
+    path.lineTo(s * 0.18, s * 0.54)
+    path.quadTo(s * 0.16, s * 0.46, s * 0.24, s * 0.45)
+    path.lineTo(s * 0.34, s * 0.55)
+    # Index finger
+    path.lineTo(s * 0.34, s * 0.28)
+    path.quadTo(s * 0.39, s * 0.20, s * 0.44, s * 0.28)
+    path.lineTo(s * 0.44, s * 0.46)
+    # Middle finger
+    path.lineTo(s * 0.44, s * 0.22)
+    path.quadTo(s * 0.495, s * 0.14, s * 0.55, s * 0.22)
+    path.lineTo(s * 0.55, s * 0.45)
+    # Ring finger
+    path.lineTo(s * 0.55, s * 0.25)
+    path.quadTo(s * 0.605, s * 0.17, s * 0.66, s * 0.25)
+    path.lineTo(s * 0.66, s * 0.47)
+    # Pinky finger
+    path.lineTo(s * 0.66, s * 0.34)
+    path.quadTo(s * 0.715, s * 0.27, s * 0.77, s * 0.34)
+    # Right side of palm down to wrist
+    path.lineTo(s * 0.77, s * 0.62)
+    path.quadTo(s * 0.75, s * 0.77, s * 0.67, s * 0.83)
+    path.closeSubpath()
+    painter.drawPath(path)
+
+
 def _draw_axis_range(painter, size, color, kind):
     from PySide6 import QtCore, QtGui
 
@@ -154,7 +194,7 @@ def _draw_axis_range(painter, size, color, kind):
     painter.setBrush(QtCore.Qt.NoBrush)
     lo = s * 0.24
     hi = s * 0.76
-    if kind.startswith("y") or kind == "drag":
+    if kind.startswith("y"):
         # 垂直双向箭头 + 箭头端
         mid_x = s * 0.5
         painter.drawLine(_pt(mid_x, lo), _pt(mid_x, hi))
@@ -221,6 +261,36 @@ def _draw_avg(painter, size, color):
         _pt(s * 0.64, s * 0.44), _pt(s * 0.84, s * 0.62)])
 
 
+def _draw_norm(painter, size, color):
+    """Normalized level guide line at top + aligned curves peaking at 1."""
+    from PySide6 import QtCore, QtGui
+
+    s = float(size)
+    guide = QtGui.QPen(QtGui.QColor(color), max(1.1, s * 0.06))
+    guide.setStyle(QtCore.Qt.DashLine)
+    guide.setCapStyle(QtCore.Qt.RoundCap)
+    painter.setPen(guide)
+    painter.setBrush(QtCore.Qt.NoBrush)
+    painter.drawLine(_pt(s * 0.18, s * 0.24), _pt(s * 0.82, s * 0.24))
+
+    pen = QtGui.QPen(QtGui.QColor(color), max(1.4, s * 0.08))
+    pen.setCapStyle(QtCore.Qt.RoundCap)
+    pen.setJoinStyle(QtCore.Qt.RoundJoin)
+    painter.setPen(pen)
+    painter.drawPolyline([
+        _pt(s * 0.18, s * 0.78),
+        _pt(s * 0.34, s * 0.24),
+        _pt(s * 0.54, s * 0.46),
+        _pt(s * 0.82, s * 0.68),
+    ])
+    painter.drawPolyline([
+        _pt(s * 0.18, s * 0.78),
+        _pt(s * 0.34, s * 0.24),
+        _pt(s * 0.48, s * 0.62),
+        _pt(s * 0.82, s * 0.78),
+    ])
+
+
 def axis_range_icon(kind, color, active_color=None):
     """范围按钮图标：Normal=color，On=active_color（未选中/选中两态）。"""
     from PySide6 import QtGui
@@ -239,6 +309,10 @@ def axis_range_icon(kind, color, active_color=None):
                 _draw_box(painter, size, state_color)
             elif kind == "avg":
                 _draw_avg(painter, size, state_color)
+            elif kind == "norm":
+                _draw_norm(painter, size, state_color)
+            elif kind == "drag":
+                _draw_hand_pan(painter, size, state_color)
             else:
                 _draw_axis_range(painter, size, state_color, kind)
         finally:

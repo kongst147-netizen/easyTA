@@ -83,13 +83,15 @@ class KineticsPanel(ProfilePanel):
         self.source_label.setText(prefix + name + suffix)
 
     def _build_controls(self, layout):
-        label_font = self.font()
         # Lin / Log / Lin-Log（objectName 供冒烟断言）
         self.scale_combo = QtWidgets.QComboBox(self.badge)
         self.scale_combo.setObjectName("tr_scale_combo")
         for label, value in self.SCALE_OPTIONS:
             self.scale_combo.addItem(label, value)
-        self.scale_combo.setMinimumWidth(72)
+        self.scale_combo.setSizeAdjustPolicy(
+            QtWidgets.QComboBox.AdjustToContents)
+        self.scale_combo.setSizePolicy(
+            QtWidgets.QSizePolicy.Fixed, QtWidgets.QSizePolicy.Fixed)
         self.scale_combo.setFixedHeight(28)
         self.scale_combo.currentIndexChanged.connect(self._emit_scale)
         layout.addWidget(self.scale_combo)
@@ -98,32 +100,25 @@ class KineticsPanel(ProfilePanel):
         self.style_combo = QtWidgets.QComboBox(self.badge)
         self.style_combo.setObjectName("tr_style_combo")
         self.style_combo.addItems([label for label, _value in self.STYLE_OPTIONS])
-        self.style_combo.setMinimumWidth(82)
+        self.style_combo.setSizeAdjustPolicy(
+            QtWidgets.QComboBox.AdjustToContents)
+        self.style_combo.setSizePolicy(
+            QtWidgets.QSizePolicy.Fixed, QtWidgets.QSizePolicy.Fixed)
         self.style_combo.setFixedHeight(28)
         self.style_combo.currentIndexChanged.connect(self._emit_style)
         layout.addWidget(self.style_combo)
 
-        # t: 输入框（显示当前波长，回车/双击跳转）
-        time_label = QtWidgets.QLabel("t:", self.badge)
-        time_label.setFont(label_font)
-        layout.addWidget(time_label)
+        # λ: 输入框（显示当前波长，回车/失焦提交，Esc 撤销并回交焦点）
+        self.sel_label = QtWidgets.QLabel("λ:", self.badge)
+        self.sel_label.setObjectName("tr_sel_label")
+        layout.addWidget(self.sel_label)
         self.sel_entry = QtWidgets.QLineEdit(self.badge)
         self.sel_entry.setObjectName("tr_sel_entry")
-        self.sel_entry.setProperty("role", "numeric")
-        self.sel_entry.setFixedWidth(62)
-        self.sel_entry.setFixedHeight(28)
-        mono = QtGui.QFont()
-        mono.setFamilies(["Cascadia Mono", "Consolas", "monospace"])
-        mono.setStyleHint(QtGui.QFont.Monospace)
-        self.sel_entry.setFont(mono)
-        self.sel_entry.setAlignment(QtCore.Qt.AlignRight)
-        self.sel_entry.returnPressed.connect(self._emit_entry)
-        self.sel_entry.installEventFilter(self)
-        self._fit_entry_width("")
+        self._init_sel_entry(self.sel_entry)
         layout.addWidget(self.sel_entry)
-        unit_label = QtWidgets.QLabel("nm", self.badge)
-        unit_label.setFont(label_font)
-        layout.addWidget(unit_label)
+        self.unit_label = QtWidgets.QLabel("nm", self.badge)
+        self.unit_label.setObjectName("tr_unit_label")
+        layout.addWidget(self.unit_label)
 
         # Cur 复选框
         self.show_check = QtWidgets.QCheckBox("Cur", self.badge)
@@ -139,6 +134,21 @@ class KineticsPanel(ProfilePanel):
         self.fit_button.clicked.connect(self.fit_requested.emit)
         layout.addWidget(self.fit_button)
 
+    def _badge_layout_groups(self):
+        coord = (self.sel_label, self.sel_entry, self.unit_label)
+        single = [
+            self.range_group, None,
+            self.scale_combo, self.style_combo,
+            coord, self.show_check,
+            self.retain_button, self.norm_group, self.fit_button,
+        ]
+        row1 = [self.range_group, None, coord, self.show_check]
+        row2 = [
+            self.scale_combo, self.style_combo, None,
+            self.retain_button, self.norm_group, self.fit_button,
+        ]
+        return single, row1, row2
+
     # ---- 工具条 → 信号 ----
     def _emit_scale(self, index):
         data = self.scale_combo.itemData(int(index))
@@ -148,24 +158,10 @@ class KineticsPanel(ProfilePanel):
     def _emit_style(self, index):
         self.style_changed.emit(self.STYLE_OPTIONS[int(index)][1])
 
-    def _emit_entry(self):
-        text = self.sel_entry.text().strip()
-        if not text:
-            return
-        try:
-            value = float(text)
-        except ValueError:
-            return
-        if np.isfinite(value):
-            self.selection_entered.emit(value)
-
     def eventFilter(self, obj, event):
         if (obj is getattr(self, "source_label", None)
                 and event.type() in (QtCore.QEvent.Resize, QtCore.QEvent.FontChange)):
             self._refresh_source_label()
-        if obj is getattr(self, "sel_entry", None) and event.type() == QtCore.QEvent.MouseButtonDblClick:
-            self._emit_entry()
-            return True
         return super().eventFilter(obj, event)
 
     def set_selection_text(self, wavelength):
@@ -174,16 +170,7 @@ class KineticsPanel(ProfilePanel):
         v3.6.0：按字体实际宽度自适应，四位数的波长（如 1190.13）不再被截断。
         """
         text = "" if wavelength is None else "%.2f" % float(wavelength)
-        self.sel_entry.setText(text)
-        self._fit_entry_width(text)
-
-    def _fit_entry_width(self, text):
-        # QSS 给 QLineEdit 的内边距是 3px 9px（左右各 9）+ 1px 边；右对齐时
-        # 少留 1px 就会把首位数字裁掉，所以这里把 padding/border 单独加进去。
-        metrics = self.sel_entry.fontMetrics()
-        chrome = 18 + 2 + 8          # padding 18 + border 2 + 安全余量 8
-        width = metrics.horizontalAdvance(text or "0000.00") + chrome
-        self.sel_entry.setFixedWidth(max(62, min(int(width), 150)))
+        self._set_sel_entry_text(text)
 
     # ---- ProfilePanel 抽象实现 ----
     @staticmethod
@@ -294,6 +281,7 @@ class KineticsPanel(ProfilePanel):
         with QtCore.QSignalBlocker(self.scale_combo):
             for idx, key in enumerate(("scale_lin", "scale_log", "scale_linlog")):
                 self.scale_combo.setItemText(idx, ui_text(lang, key))
+        self.scale_combo.adjustSize()
         self.scale_combo.setToolTip(ui_text(lang, "profile_scale_tip"))
         marker = getattr(self, "linlog_marker", None)
         if marker is not None:
@@ -301,12 +289,14 @@ class KineticsPanel(ProfilePanel):
         with QtCore.QSignalBlocker(self.style_combo):
             for idx, key in enumerate(("style_line", "style_l_pt", "style_points")):
                 self.style_combo.setItemText(idx, ui_text(lang, key))
+        self.style_combo.adjustSize()
         self.style_combo.setToolTip(ui_text(lang, "profile_style_tip"))
         self.sel_entry.setToolTip(ui_text(lang, "profile_sel_tip_tr"))
         self.show_check.setText(ui_text(lang, "profile_show_cur_tr"))
         self.show_check.setToolTip(ui_text(lang, "profile_show_cur_tip"))
         self.fit_button.setText(ui_text(lang, "kinetics_fit_button"))
         self.fit_button.setToolTip(ui_text(lang, "kinetics_fit"))
+        self._sync_badge_layout(force=True)
         if hasattr(self, "source_label"):
             self._refresh_source_label()
         self.plot_item.setLabel("bottom", t(lang, "time"))

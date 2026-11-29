@@ -408,13 +408,31 @@ def pipeline_step_summary(step):
         mode = params.get("mode")
         if mode in (None, "none"):
             return "normalization cleared"
-        count = len(params.get("factors") or {})
-        suffix = "" if count <= 1 else " (%d curves)" % count
-        if mode == "max":
-            return "divided by the maximum%s" % suffix
-        return "divided by the value at %s%s" % (
-            params.get("reference_label") or format_param_number(params.get("coordinate")),
-            suffix)
+        count = len(params.get("targets") or params.get("factors") or {})
+        scope = params.get("scope")
+        sign_mode = params.get("sign_mode")
+        if mode == "max" or mode == "peak_full":
+            text = "normalized to peak (full range)"
+        elif mode == "peak_range":
+            text = "normalized to peak in %s" % (
+                params.get("reference_label") or "range")
+        elif mode == "window":
+            text = "normalized to mean in %s" % (
+                params.get("reference_label") or "window")
+        else:
+            text = "divided by the value at %s" % (
+                params.get("reference_label")
+                or format_param_number(params.get("coordinate")))
+        extras = []
+        if sign_mode == "flip_positive":
+            extras.append("flip to +1")
+        if scope == "selected":
+            extras.append("%d selected" % count if count else "selected")
+        elif count > 1:
+            extras.append("%d curves" % count)
+        if extras:
+            text += " (%s)" % ", ".join(extras)
+        return text
     return ""
 
 

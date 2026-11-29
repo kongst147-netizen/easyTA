@@ -734,6 +734,134 @@ def restore_kinetics_selection(app, selection):
             break
 
 
+def _restore_norm_state(params, *, unit_suffix, default_coordinate_unit):
+    """Reconstruct either a live normalization rule or legacy frozen state."""
+    if not isinstance(params, dict):
+        return normalization_mod.empty_state()
+    mode = params.get("mode")
+    if (mode not in normalization_mod.VALID_MODES
+            or mode == normalization_mod.MODE_NONE):
+        return normalization_mod.empty_state()
+
+    factors = {}
+    recorded = params.get("factors")
+    if isinstance(recorded, dict):
+        for curve, value in recorded.items():
+            try:
+                num = float(value)
+            except (TypeError, ValueError):
+                continue
+            if np.isfinite(num) and num != 0.0:
+                factors[str(curve)] = num
+    if not factors:
+        curve = params.get("curve")
+        factor = params.get("factor")
+        if curve is not None and factor is not None:
+            try:
+                num = float(factor)
+            except (TypeError, ValueError):
+                num = float("nan")
+            if np.isfinite(num) and num != 0.0:
+                factors[str(curve)] = num
+
+    raw_unit = params.get("unit_scale")
+    try:
+        unit_scale = None if raw_unit is None else float(raw_unit)
+    except (TypeError, ValueError):
+        unit_scale = None
+    if (unit_scale is not None
+            and (not np.isfinite(unit_scale) or unit_scale <= 0.0)):
+        unit_scale = None
+
+    live = bool(params.get("live", False)) or mode in (
+        normalization_mod.MODE_PEAK_RANGE,
+        normalization_mod.MODE_PEAK_FULL,
+        normalization_mod.MODE_WINDOW,
+    )
+    ref_label = params.get("reference_label") or params.get("label")
+
+    if live:
+        sign_mode = params.get("sign_mode")
+        if sign_mode not in normalization_mod.VALID_SIGN_MODES:
+            sign_mode = normalization_mod.SIGN_PRESERVE
+        scope = params.get("scope")
+        if scope not in normalization_mod.VALID_SCOPES:
+            scope = (normalization_mod.SCOPE_SELECTED
+                     if params.get("targets") else normalization_mod.SCOPE_ALL)
+        targets = params.get("targets")
+        if scope == normalization_mod.SCOPE_SELECTED and not targets and factors:
+            targets = list(factors.keys())
+        coordinate = None
+        if mode == normalization_mod.MODE_TIME:
+            raw_coord = params.get("coordinate")
+            try:
+                coordinate = None if raw_coord is None else float(raw_coord)
+            except (TypeError, ValueError):
+                coordinate = None
+            if coordinate is None or not np.isfinite(coordinate):
+                return normalization_mod.empty_state()
+            fmt = "%.6g %s" if unit_suffix == "nm" else "%.4g %s"
+            ref_label = ref_label or (fmt % (coordinate, unit_suffix))
+        x_range = params.get("x_range")
+        if mode in (normalization_mod.MODE_PEAK_RANGE,
+                    normalization_mod.MODE_WINDOW):
+            if not isinstance(x_range, (list, tuple)) or len(x_range) != 2:
+                return normalization_mod.empty_state()
+            try:
+                lo = float(x_range[0])
+                hi = float(x_range[1])
+            except (TypeError, ValueError):
+                return normalization_mod.empty_state()
+            if not (np.isfinite(lo) and np.isfinite(hi)):
+                return normalization_mod.empty_state()
+            lo, hi = min(lo, hi), max(lo, hi)
+            x_range = [lo, hi]
+            ref_label = ref_label or normalization_mod.format_range_label(
+                lo, hi, unit_suffix)
+        return normalization_mod.make_rule_state(
+            mode,
+            sign_mode=sign_mode,
+            scope=scope,
+            targets=targets,
+            coordinate=coordinate,
+            x_range=x_range,
+            label=ref_label,
+            factors=factors,
+            unit_scale=unit_scale,
+            live=True,
+        )
+
+    if mode != normalization_mod.MODE_TIME:
+        return normalization_mod.empty_state()
+    raw_coord = params.get("coordinate")
+    try:
+        coordinate = None if raw_coord is None else float(raw_coord)
+    except (TypeError, ValueError):
+        coordinate = None
+    if coordinate is None or not np.isfinite(coordinate) or not factors:
+        return normalization_mod.empty_state()
+    if unit_scale is None and default_coordinate_unit == "ps":
+        unit_scale = 1.0
+    fmt = "%.6g %s" if unit_suffix == "nm" else "%.4g %s"
+    ref_label = ref_label or (fmt % (coordinate, unit_suffix))
+    sign_mode = params.get("sign_mode")
+    if sign_mode not in normalization_mod.VALID_SIGN_MODES:
+        sign_mode = normalization_mod.SIGN_FLIP_POSITIVE
+    scope = params.get("scope")
+    if scope not in normalization_mod.VALID_SCOPES:
+        scope = normalization_mod.SCOPE_SELECTED
+    return normalization_mod.make_time_state(
+        coordinate,
+        ref_label,
+        factors,
+        unit_scale,
+        sign_mode=sign_mode,
+        scope=scope,
+        targets=params.get("targets"),
+        live=False,
+    )
+
+
 def restore_recorded_view_state(app, spectrum_selection=None,
                                 kinetics_selection=None):
     """Restore the view records and the project's last spectrum selection."""
@@ -771,53 +899,44 @@ def restore_recorded_view_state(app, spectrum_selection=None,
     app._restore_kinetics_selection(kinetics_selection)
     app.kinetics_norm = normalization_mod.empty_state()
     params = state.get("normalize_kinetics")
-    if params and params.get("mode") == normalization_mod.MODE_TIME:
+    if params and params.get("mode") not in (None, normalization_mod.MODE_NONE):
         target = params.get("target")
         if (kinetics_selection or not target or not current_id
                 or target == current_id):
-            factors = {}
-            recorded = params.get("factors")
-            if isinstance(recorded, dict):
-                for curve, value in recorded.items():
-                    try:
-                        factors[str(curve)] = float(value)
-                    except (TypeError, ValueError):
-                        continue
-            if not factors:
-                curve = params.get("curve")
-                factor = params.get("factor")
-                if curve is not None and factor is not None:
-                    try:
-                        factors[str(curve)] = float(factor)
-                    except (TypeError, ValueError):
-                        pass
-            coordinate = params.get("coordinate")
-            if coordinate is not None and factors:
-                try:
-                    reference = float(coordinate)
-                    unit_scale = params.get("unit_scale")
-                    unit_scale = (1.0 if unit_scale is None
-                                  else float(unit_scale))
-                    app.kinetics_norm = normalization_mod.make_time_state(
-                        reference,
-                        params.get("reference_label")
-                        or "%.4g ps" % reference,
-                        factors, unit_scale)
-                except (TypeError, ValueError):
-                    app.kinetics_norm = normalization_mod.empty_state()
+            app.kinetics_norm = _restore_norm_state(
+                params, unit_suffix="ps", default_coordinate_unit="ps")
+    app.spectrum_norm = normalization_mod.empty_state()
     params = state.get("normalize_spectrum")
     if (isinstance(params, dict) and params.get("coordinate_unit") == "nm"
-            and params.get("mode") == normalization_mod.MODE_TIME
-            and isinstance(params.get("factors"), dict)):
-        restored = normalization_mod.copy_state({
-            **params, "label": params.get("reference_label")})
-        coordinate = restored["coordinate"]
-        factors = {key: factor for key, factor in restored["factors"].items()
-                   if np.isfinite(factor) and factor != 0.0}
-        if coordinate is not None and np.isfinite(coordinate) and factors:
-            restored["label"] = restored["label"] or "%.6g nm" % coordinate
-            restored["factors"] = factors
-            app.spectrum_norm = restored
+            and params.get("mode") not in (None, normalization_mod.MODE_NONE)):
+        app.spectrum_norm = _restore_norm_state(
+            params, unit_suffix="nm", default_coordinate_unit="nm")
+    flip_pref = getattr(app, "_norm_flip_pref", None)
+    mode_pref = getattr(app, "_norm_mode_pref", None)
+    range_pref = getattr(app, "_norm_range_pref", None)
+    for which, norm_state in (("tr", app.kinetics_norm),
+                              ("bl", app.spectrum_norm)):
+        if not normalization_mod.is_active(norm_state):
+            continue
+        if isinstance(flip_pref, dict):
+            flip_pref[which] = (
+                norm_state.get("sign_mode")
+                == normalization_mod.SIGN_FLIP_POSITIVE
+            )
+        if isinstance(mode_pref, dict):
+            mode_pref[which] = norm_state.get(
+                "mode", normalization_mod.MODE_TIME)
+        if isinstance(range_pref, dict):
+            xr = norm_state.get("x_range")
+            if (norm_state.get("mode") == normalization_mod.MODE_WINDOW
+                    and isinstance(xr, list) and len(xr) == 2):
+                range_pref[which] = list(xr)
+            else:
+                range_pref[which] = None
+    pre_view = getattr(app, "_pre_norm_view", None)
+    if isinstance(pre_view, dict):
+        pre_view["tr"] = None
+        pre_view["bl"] = None
     app._update_selection_views()
 
 
@@ -900,6 +1019,10 @@ def replay_pipeline(app, silent=False, keep_view=False):
         if not keep_view:
             app.kinetics_norm = normalization_mod.empty_state()
             app.spectrum_norm = normalization_mod.empty_state()
+            pre_view = getattr(app, "_pre_norm_view", None)
+            if isinstance(pre_view, dict):
+                pre_view["tr"] = None
+                pre_view["bl"] = None
         app.data.files = sources
         if app.data.files:
             if not keep_view or app.data.dataset not in sources:

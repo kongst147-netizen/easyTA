@@ -30,6 +30,9 @@ class SpectrumPanel(ProfilePanel):
     WHICH = "bl"
     HAS_SYNC_SCALE = True
     FLOATING_LEGEND = True
+    SEL_DEFAULT_TEXT = "000.000"
+    SEL_MIN_WIDTH = 70
+    SEL_MAX_WIDTH = 156
 
     def _new_plot(self):
         """BL 横轴：nm 数据 + eV 刻度文本（v1 _apply_wl_ticks 语义）。"""
@@ -37,9 +40,9 @@ class SpectrumPanel(ProfilePanel):
             axis_items={"bottom": WavelengthAxisItem("bottom")})
 
     def _build_controls(self, layout):
-        label_font = self.font()
-        # Sync Scale：一次性动作（把当前光谱 Y 范围同步成热图色标范围）
-        self.sync_scale_button = QtWidgets.QPushButton("Sync Scale", self.badge)
+        # Sync → Color：一次性动作（把当前光谱 Y 范围同步成热图色标范围）
+        self.sync_scale_button = QtWidgets.QPushButton(
+            ui_text(self._lang, "spectrum_sync_btn"), self.badge)
         self.sync_scale_button.setObjectName("bl_sync_scale_button")
         self.sync_scale_button.setFixedHeight(28)
         self.sync_scale_button.setCursor(QtCore.Qt.PointingHandCursor)
@@ -47,24 +50,17 @@ class SpectrumPanel(ProfilePanel):
             lambda _checked=False: self.sync_scale.emit())
         layout.addWidget(self.sync_scale_button)
 
-        # ps 输入框（显示当前十字线时间，回车/双击跳转）
+        # t: 输入框（显示当前十字线时间，回车/失焦提交，Esc 撤销并回交焦点）
+        self.sel_label = QtWidgets.QLabel("t:", self.badge)
+        self.sel_label.setObjectName("bl_sel_label")
+        layout.addWidget(self.sel_label)
         self.sel_entry = QtWidgets.QLineEdit(self.badge)
         self.sel_entry.setObjectName("bl_sel_entry")
-        self.sel_entry.setProperty("role", "numeric")
-        self.sel_entry.setFixedWidth(70)
-        self.sel_entry.setFixedHeight(28)
-        mono = QtGui.QFont()
-        mono.setFamilies(["Cascadia Mono", "Consolas", "monospace"])
-        mono.setStyleHint(QtGui.QFont.Monospace)
-        self.sel_entry.setFont(mono)
-        self.sel_entry.setAlignment(QtCore.Qt.AlignRight)
-        self.sel_entry.returnPressed.connect(self._emit_entry)
-        self.sel_entry.installEventFilter(self)
-        self._fit_entry_width("")
+        self._init_sel_entry(self.sel_entry)
         layout.addWidget(self.sel_entry)
-        unit_label = QtWidgets.QLabel("ps", self.badge)
-        unit_label.setFont(label_font)
-        layout.addWidget(unit_label)
+        self.unit_label = QtWidgets.QLabel("ps", self.badge)
+        self.unit_label.setObjectName("bl_unit_label")
+        layout.addWidget(self.unit_label)
 
         self.show_check = QtWidgets.QCheckBox("Cur", self.badge)
         self.show_check.setObjectName("bl_show_check")
@@ -72,28 +68,25 @@ class SpectrumPanel(ProfilePanel):
         self.show_check.toggled.connect(self.show_changed.emit)
         layout.addWidget(self.show_check)
 
+    def _badge_layout_groups(self):
+        coord = (self.sel_label, self.sel_entry, self.unit_label)
+        single = [
+            self.range_group, None,
+            self.sync_scale_button, coord,
+            self.show_check, self.retain_button, self.norm_group,
+        ]
+        row1 = [self.range_group, None, coord, self.show_check]
+        row2 = [
+            self.sync_scale_button, None,
+            self.retain_button, self.norm_group,
+        ]
+        return single, row1, row2
+
     def set_sync_scale_enabled(self, enabled):
         self.sync_scale_button.setEnabled(enabled)
         self.sync_scale_button.setToolTip(
             ui_text(self._lang, "spectrum_sync_tip") if enabled
             else ui_text(self._lang, "spectrum_sync_incompat"))
-
-    def _emit_entry(self):
-        text = self.sel_entry.text().strip()
-        if not text:
-            return
-        try:
-            value = float(text)
-        except ValueError:
-            return
-        if np.isfinite(value):
-            self.selection_entered.emit(value)
-
-    def eventFilter(self, obj, event):
-        if obj is getattr(self, "sel_entry", None) and event.type() == QtCore.QEvent.MouseButtonDblClick:
-            self._emit_entry()
-            return True
-        return super().eventFilter(obj, event)
 
     def set_selection_text(self, crosshair_time):
         """工具条输入框显示当前十字线时间（v1 bl_sel_var: %.3f）。
@@ -102,14 +95,7 @@ class SpectrumPanel(ProfilePanel):
         """
         text = ("" if crosshair_time is None
                 else "%.3f" % float(crosshair_time))
-        self.sel_entry.setText(text)
-        self._fit_entry_width(text)
-
-    def _fit_entry_width(self, text):
-        metrics = self.sel_entry.fontMetrics()
-        chrome = 18 + 2 + 8          # padding 18 + border 2 + 安全余量 8
-        width = metrics.horizontalAdvance(text or "0000.000") + chrome
-        self.sel_entry.setFixedWidth(max(70, min(int(width), 170)))
+        self._set_sel_entry_text(text)
 
     # ---- ProfilePanel 抽象实现 ----
     def _map_x(self, values, state):
@@ -147,6 +133,7 @@ class SpectrumPanel(ProfilePanel):
         self.sel_entry.setToolTip(ui_text(lang, "profile_sel_tip_bl"))
         self.show_check.setText(ui_text(lang, "profile_show_cur_bl"))
         self.show_check.setToolTip(ui_text(lang, "profile_show_cur_tip"))
+        self._sync_badge_layout(force=True)
         wl_mode = (self._state.view.wl_mode
                    if getattr(self, "_state", None) is not None else "nm")
         unit_scale = (self._state.view.unit_scale

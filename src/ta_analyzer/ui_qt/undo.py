@@ -59,6 +59,30 @@ def workspace_snapshot(app, label=""):
         "kinetics_fits": list(app.state.kinetics_fits),
         "global_kinetics_fits": list(app.state.global_kinetics_fits),
         "spectrum_norm": normalization_mod.copy_state(app.spectrum_norm),
+        "pre_norm_view": {
+            key: (dict(val) if isinstance(val, dict) else None)
+            for key, val in (
+                getattr(app, "_pre_norm_view", None)
+                or {"tr": None, "bl": None}
+            ).items()
+        },
+        "norm_flip_pref": dict(
+            getattr(app, "_norm_flip_pref", None)
+            or {"tr": False, "bl": False}
+        ),
+        "norm_mode_pref": dict(
+            getattr(app, "_norm_mode_pref", None)
+            or {"tr": normalization_mod.MODE_TIME,
+                "bl": normalization_mod.MODE_TIME}
+        ),
+        "norm_range_pref": {
+            key: (list(val) if isinstance(val, (list, tuple)) and len(val) == 2
+                  else None)
+            for key, val in (
+                getattr(app, "_norm_range_pref", None)
+                or {"tr": None, "bl": None}
+            ).items()
+        },
         "chirp_kinetics_mode": app.chirp_kinetics_mode,
         "view": {
             "show_crosshair": bool(app.view.show_crosshair),
@@ -127,6 +151,53 @@ def restore_workspace(app, snapshot):
             snapshot.get("global_kinetics_fits") or ())
         app.spectrum_norm = normalization_mod.copy_state(
             snapshot.get("spectrum_norm"))
+        raw_pre = snapshot.get("pre_norm_view")
+        if isinstance(raw_pre, dict):
+            app._pre_norm_view = {
+                key: (dict(raw_pre[key]) if isinstance(raw_pre.get(key), dict)
+                      else None)
+                for key in ("tr", "bl")
+            }
+        else:
+            app._pre_norm_view = {"tr": None, "bl": None}
+        raw_flip = snapshot.get("norm_flip_pref")
+        if isinstance(raw_flip, dict):
+            app._norm_flip_pref = {
+                key: bool(raw_flip.get(key, False))
+                for key in ("tr", "bl")
+            }
+        else:
+            app._norm_flip_pref = {"tr": False, "bl": False}
+        raw_modes = snapshot.get("norm_mode_pref")
+        if isinstance(raw_modes, dict):
+            app._norm_mode_pref = {
+                key: (
+                    raw_modes.get(key)
+                    if raw_modes.get(key) in normalization_mod.VALID_MODES
+                    and raw_modes.get(key) != normalization_mod.MODE_NONE
+                    else normalization_mod.MODE_TIME
+                )
+                for key in ("tr", "bl")
+            }
+        else:
+            app._norm_mode_pref = {
+                "tr": normalization_mod.MODE_TIME,
+                "bl": normalization_mod.MODE_TIME,
+            }
+        raw_ranges = snapshot.get("norm_range_pref")
+        if isinstance(raw_ranges, dict):
+            restored_ranges = {}
+            for key in ("tr", "bl"):
+                val = raw_ranges.get(key)
+                if (isinstance(val, (list, tuple)) and len(val) == 2
+                        and np.all(np.isfinite(np.asarray(val, dtype=float)))):
+                    lo, hi = sorted((float(val[0]), float(val[1])))
+                    restored_ranges[key] = [lo, hi]
+                else:
+                    restored_ranges[key] = None
+            app._norm_range_pref = restored_ranges
+        else:
+            app._norm_range_pref = {"tr": None, "bl": None}
         view = snapshot.get("view") or {}
         app.view.show_crosshair = bool(view.get("show_crosshair", False))
         app.view.show_current_tr = bool(view.get("show_current_tr", True))
@@ -177,6 +248,9 @@ def restore_workspace(app, snapshot):
         app._sync_file_list()
         app._sync_heatmap_actions()
         app._sync_toolbars()
+        reset_hint = getattr(app, "_reset_hover_hint", None)
+        if callable(reset_hint):
+            reset_hint()
         if app.data.dataset is not None:
             app._sync_sel_entries()
         app.redraw_all()
