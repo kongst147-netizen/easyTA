@@ -226,12 +226,16 @@ class ControlsPanel(QtWidgets.QFrame):
     cmap_changed = QtCore.Signal(str)
     delete_requested = QtCore.Signal()
     difference_requested = QtCore.Signal()
+    chirp_requested = QtCore.Signal()
+    context_menu_requested = QtCore.Signal(object, object, object)
+    hover_hint_changed = QtCore.Signal(str)
 
     def __init__(self, parent=None, lang="EN"):
         super().__init__(parent)
         self._lang = lang
         self._syncing = False
         self._spec = None
+        self._last_hover_hint = ""
         # v3.4.8：列表行模型 —— 每个可见行对应一个数据集下标（data.files
         # 的位置）；折叠组只显示链尾那一行，展开后追加缩进的中间结果行。
         self._rows = []          # [{"index", "group", "member", "depth"}]
@@ -247,7 +251,7 @@ class ControlsPanel(QtWidgets.QFrame):
         # （与 heat/tr/bl 三张图卡同值；Lead 集成时由 10 收口到 8）。
         # layout 行数必须保持 4（顶行 / file_list / cmap_row / cmap_preview，
         # 冒烟 #59 直接断言 count()==4）。
-        layout.setContentsMargins(14, 10, 14, 12)
+        layout.setContentsMargins(14, 12, 14, 12)
         layout.setSpacing(8)
 
         # 1. 顶行（v3.2.3）：＋ Open CSV + 数据集计数 + 删除按钮合并为一行。
@@ -268,6 +272,17 @@ class ControlsPanel(QtWidgets.QFrame):
         self.open_csv_button.clicked.connect(
             lambda _checked=False: self.open_requested.emit())
         top_layout.addWidget(self.open_csv_button, 0, QtCore.Qt.AlignVCenter)
+
+        self.chirp_button = QtWidgets.QPushButton(
+            ui_text(self._lang, "ctrl_chirp"), top_row)
+        self.chirp_button.setObjectName("chirp_button")
+        self.chirp_button.setMinimumHeight(32)
+        self.chirp_button.setToolTip(ui_text(self._lang, "ctrl_chirp_tip"))
+        self.chirp_button.setCursor(QtCore.Qt.PointingHandCursor)
+        self.chirp_button.setEnabled(False)
+        self.chirp_button.clicked.connect(
+            lambda _checked=False: self.chirp_requested.emit())
+        top_layout.addWidget(self.chirp_button, 0, QtCore.Qt.AlignVCenter)
         top_layout.addStretch(1)
 
         self.file_count_label = QtWidgets.QLabel("", top_row)
@@ -279,7 +294,7 @@ class ControlsPanel(QtWidgets.QFrame):
         self.difference_button = QtWidgets.QPushButton(
             ui_text(self._lang, "ctrl_difference"), top_row)
         self.difference_button.setObjectName("difference_button")
-        self.difference_button.setMinimumHeight(26)
+        self.difference_button.setMinimumHeight(30)
         self.difference_button.setToolTip(
             ui_text(self._lang, "ctrl_difference_tip"))
         self.difference_button.setCursor(QtCore.Qt.PointingHandCursor)
@@ -322,7 +337,13 @@ class ControlsPanel(QtWidgets.QFrame):
             QtCore.Qt.ScrollBarAlwaysOff)
         self._delegate = FileListDelegate(self.file_list, self._tokens, self)
         self.file_list.setItemDelegate(self._delegate)
+        self.file_list.setMouseTracking(True)
+        self.file_list.viewport().setMouseTracking(True)
+        self.file_list.installEventFilter(self)
         self.file_list.viewport().installEventFilter(self)
+        self.file_list.setContextMenuPolicy(QtCore.Qt.CustomContextMenu)
+        self.file_list.customContextMenuRequested.connect(
+            self._on_file_list_context_menu)
         self.file_list.itemSelectionChanged.connect(self._on_selection_changed)
         layout.addWidget(self.file_list, 1)
 
@@ -379,6 +400,7 @@ class ControlsPanel(QtWidgets.QFrame):
                 and count):
             self.set_file_count(count)
             self.cmap_combo.setEnabled(bool(files))
+            self.chirp_button.setEnabled(bool(files))
             self._sync_empty_state()
             if current_index is not None:
                 row = self.row_for_index(int(current_index))
@@ -417,6 +439,7 @@ class ControlsPanel(QtWidgets.QFrame):
         self._rebuild_rows(current_index)
         self.set_file_count(len(files))
         self.cmap_combo.setEnabled(bool(files))
+        self.chirp_button.setEnabled(bool(files))
         self._sync_empty_state()
 
     def _rebuild_rows(self, current_index=None):
@@ -552,6 +575,40 @@ class ControlsPanel(QtWidgets.QFrame):
             if index not in found:
                 found.append(index)
         return sorted(found)
+
+    def visible_selected_indices(self):
+        """Return selected dataset indices in top-to-bottom visible row order (deduped)."""
+        found = []
+        for row in range(self.file_list.count()):
+            item = self.file_list.item(row)
+            if item is None or not item.isSelected():
+                continue
+            index = item.data(ROLE_INDEX)
+            if index is None:
+                continue
+            index = int(index)
+            if index not in found:
+                found.append(index)
+        return found
+
+    def is_group_expanded(self, index):
+        """Return True if the collapsible group containing ``index`` is expanded."""
+        head = self.group_head(index)
+        return head is not None and head in self._expanded
+
+    def _on_file_list_context_menu(self, pos):
+        global_pos = self.file_list.viewport().mapToGlobal(pos)
+        item = self.file_list.itemAt(pos)
+        if (self.file_list.count() == 0 or item is None
+                or item.data(ROLE_INDEX) is None):
+            self.context_menu_requested.emit(global_pos, None, [])
+            return
+        target_index = int(item.data(ROLE_INDEX))
+        if not item.isSelected():
+            self.file_list.setCurrentItem(
+                item, QtCore.QItemSelectionModel.ClearAndSelect)
+        self.context_menu_requested.emit(
+            global_pos, target_index, self.visible_selected_indices())
 
     def current_index(self):
         """当前行对应的数据集下标（无当前行返回 None）。"""
@@ -722,6 +779,16 @@ class ControlsPanel(QtWidgets.QFrame):
     # ------------------------------------------------------------------ #
     # 空态 overlay
     # ------------------------------------------------------------------ #
+    def _emit_hover_hint(self, hint):
+        hint = str(hint or "")
+        if hint != self._last_hover_hint:
+            self._last_hover_hint = hint
+            self.hover_hint_changed.emit(hint)
+
+    def clear_hover_hint_cache(self):
+        """Reset cached hover hint so the next hover re-emits cleanly."""
+        self._last_hover_hint = ""
+
     def _sync_empty_state(self):
         """列表为空时显示虚线拖放区；有数据时隐藏（不占 layout 项）。"""
         viewport = self.file_list.viewport()
@@ -730,20 +797,37 @@ class ControlsPanel(QtWidgets.QFrame):
         self._empty_state.setVisible(empty)
         if empty:
             self._empty_state.raise_()
+            self._emit_hover_hint("")
 
     def eventFilter(self, obj, event):
+        etype = event.type()
+        vp = self.file_list.viewport()
         # 列表尺寸/可见性变化时让空态 overlay 跟着视口走。
-        if obj is self.file_list.viewport() and event.type() in (
-                QtCore.QEvent.Resize, QtCore.QEvent.Show):
-            self._empty_state.setGeometry(self.file_list.viewport().rect())
+        if obj is vp and etype in (QtCore.QEvent.Resize, QtCore.QEvent.Show):
+            self._empty_state.setGeometry(vp.rect())
         # v3.4.8：滚动/缩放后折叠按钮跟着行位置走。
-        if self.file_list.count() and obj in (self.file_list,
-                                              self.file_list.viewport()) \
-                and event.type() in (QtCore.QEvent.Resize,
-                                     QtCore.QEvent.Show,
-                                     QtCore.QEvent.Scroll,
-                                     QtCore.QEvent.Wheel):
+        if self.file_list.count() and obj in (self.file_list, vp) \
+                and etype in (QtCore.QEvent.Resize,
+                              QtCore.QEvent.Show,
+                              QtCore.QEvent.Scroll,
+                              QtCore.QEvent.Wheel):
             self._sync_fold_buttons()
+        if obj in (self.file_list, vp):
+            if etype in (QtCore.QEvent.MouseMove, QtCore.QEvent.HoverMove):
+                pos = (
+                    event.position().toPoint()
+                    if hasattr(event, "position")
+                    else event.pos()
+                )
+                if obj is self.file_list:
+                    pos = vp.mapFrom(self.file_list, pos)
+                index = self.file_list.indexAt(pos)
+                if index.isValid() and self.file_list.count() > 0:
+                    self._emit_hover_hint("hint_dataset_list")
+                else:
+                    self._emit_hover_hint("")
+            elif etype in (QtCore.QEvent.Leave, QtCore.QEvent.HoverLeave):
+                self._emit_hover_hint("")
         return super().eventFilter(obj, event)
 
     # ------------------------------------------------------------------ #
@@ -781,6 +865,8 @@ class ControlsPanel(QtWidgets.QFrame):
         """Retranslate the dynamic parts of the card (buttons / counter / empty state)."""
         self._lang = lang
         self.open_csv_button.setText(ui_text(lang, "ctrl_open_file"))
+        self.chirp_button.setText(ui_text(lang, "ctrl_chirp"))
+        self.chirp_button.setToolTip(ui_text(lang, "ctrl_chirp_tip"))
         self.difference_button.setText(ui_text(lang, "ctrl_difference"))
         self.difference_button.setToolTip(ui_text(lang, "ctrl_difference_tip"))
         self.cmap_label.setText(ui_text(lang, "ctrl_cmap_label"))

@@ -55,6 +55,12 @@ def set_theme(app, mode, persist=True):
     apply_theme(qt_app, app.theme_mode, persist=persist)
     _apply_plot_palette(app)
     app._sync_theme_actions()
+    popup = getattr(app, "_quick_help_popup", None)
+    if popup is not None and callable(getattr(popup, "set_theme", None)):
+        try:
+            popup.set_theme(app.theme_mode)
+        except RuntimeError:
+            pass
     app.redraw_all()
     app._resync_avg_band()
     app._update_window_title()
@@ -130,8 +136,27 @@ def sync_language_actions(app):
         action.setChecked(code == app.lang)
 
 
+def reset_hover_hint(app):
+    """Clear displayed hover hint and reset all panel hover emitter caches."""
+    app._hover_hint_text = ""
+    app._hover_hint_dataset = getattr(getattr(app, "data", None), "dataset", None)
+    emitters = (
+        getattr(app, "heat_panel", None),
+        getattr(app, "tr_panel", None),
+        getattr(getattr(app, "tr_panel", None), "legend_widget", None),
+        getattr(app, "bl_panel", None),
+        getattr(getattr(app, "bl_panel", None), "legend_widget", None),
+        getattr(app, "controls_panel", None),
+    )
+    for emitter in emitters:
+        clear_fn = getattr(emitter, "clear_hover_hint_cache", None)
+        if callable(clear_fn):
+            clear_fn()
+
+
 def retranslate(app):
     """Refresh all language-dependent texts across panels, menus, and dialogs."""
+    reset_hover_hint(app)
     app._update_window_title()
     app.heat_panel.retranslate(app.lang)
     app.tr_panel.retranslate(app.lang)
@@ -145,6 +170,12 @@ def retranslate(app):
         "Switch language / 切换语言 (current: %s)" % app.lang)
     app.lang_button.setAccessibleName(
         "Language switch (current: %s)" % app.lang)
+    popup = getattr(app, "_quick_help_popup", None)
+    if popup is not None and callable(getattr(popup, "set_language", None)):
+        try:
+            popup.set_language(app.lang)
+        except RuntimeError:
+            pass
     for dlg in (app._kinetics_fit_dialog, app._global_kinetics_fit_dialog,
                 app._peak_tracking_dialog):
         if dlg is not None and callable(getattr(dlg, "set_language", None)):
@@ -157,6 +188,117 @@ def retranslate(app):
     else:
         app._sync_toolbars()
     app._resync_avg_band()
+def toggle_quick_help(app, from_anchor_click=False):
+    """Toggle the floating ? quick-reference card anchored below help_button."""
+    from .dialogs.quick_help import QuickHelpPopup
+    popup = getattr(app, "_quick_help_popup", None)
+    if popup is None:
+        popup = QuickHelpPopup(
+            app,
+            lang=getattr(app, "lang", "EN"),
+            theme_mode=getattr(app, "theme_mode", "light"),
+        )
+        app._quick_help_popup = popup
+    else:
+        if from_anchor_click:
+            if popup.consume_anchor_dismissal():
+                return popup
+        else:
+            clear_fn = getattr(popup, "clear_anchor_dismissal", None)
+            if callable(clear_fn):
+                clear_fn()
+            else:
+                popup.consume_anchor_dismissal()
+        if popup.isVisible():
+            popup.hide_programmatic()
+            return popup
+    popup.set_language(getattr(app, "lang", "EN"))
+    popup.set_theme(getattr(app, "theme_mode", "light"))
+    anchor = getattr(app, "help_button", None) or getattr(app, "lang_button", None)
+    if anchor is not None:
+        popup.show_anchored(anchor)
+    else:
+        popup.show()
+    return popup
+
+
+def _fit_status_right_text(app, status_right, full_text):
+    """Elide status_right text to its available width so it never clips or squeezes status_label."""
+    if not full_text or not hasattr(status_right, "fontMetrics"):
+        return full_text
+    from PySide6 import QtCore
+
+    w = int(status_right.width()) if hasattr(status_right, "width") else 0
+    cw = (
+        int(status_right.contentsRect().width())
+        if hasattr(status_right, "contentsRect")
+        else w
+    )
+    actual_w = 0
+    if w > 0:
+        actual_w = (cw - 24) if cw >= w - 2 else (cw - 4)
+    est_w = 0
+    bar_fn = getattr(app, "statusBar", None)
+    bar = bar_fn() if callable(bar_fn) else None
+    left_lbl = getattr(app, "status_label", None)
+    if bar is not None and left_lbl is not None and bar.width() > 0:
+        left_w = max(int(left_lbl.width()), int(left_lbl.sizeHint().width()))
+        est_w = int(bar.width()) - left_w - 36
+    if actual_w > 0 and est_w > 0:
+        avail_w = min(actual_w, est_w)
+    else:
+        avail_w = max(actual_w, est_w)
+    if avail_w <= 0:
+        return full_text
+    fm = status_right.fontMetrics()
+    if fm.horizontalAdvance(full_text) <= avail_w:
+        return full_text
+    return fm.elidedText(full_text, QtCore.Qt.ElideRight, avail_w)
+
+
+def refresh_status_right(app):
+    """Update only status_right based on dataset state and active hover hint."""
+    status_right = getattr(app, "status_right", None)
+    if status_right is None:
+        return
+    table = L.get(app.lang) or L["EN"]
+    if app.data.dataset is not None:
+        hint = getattr(app, "_hover_hint_text", "")
+        if hint:
+            full_text = hint
+        else:
+            full_text = table["status_data"].format(
+                name=app.data.dataset.name,
+                n_wl=len(app.data.dataset.wavelengths),
+                n_t=len(app.data.dataset.times),
+            )
+    else:
+        full_text = table["open_hint"]
+    app._status_right_full_text = full_text
+    display_text = _fit_status_right_text(app, status_right, full_text)
+    if status_right.text() != display_text:
+        status_right.setText(display_text)
+    set_tip = getattr(status_right, "setToolTip", None)
+    if callable(set_tip):
+        tip = full_text if display_text != full_text else ""
+        if getattr(status_right, "toolTip", lambda: "")() != tip:
+            set_tip(tip)
+
+
+def set_hover_hint(app, hint_key_or_text=""):
+    """Update right-column contextual hint without altering status_label."""
+    app._hover_hint_dataset = getattr(getattr(app, "data", None), "dataset", None)
+    if not hint_key_or_text:
+        app._hover_hint_text = ""
+    else:
+        key = str(hint_key_or_text)
+        if key in STRINGS.get(app.lang, {}) or key in STRINGS.get("EN", {}):
+            app._hover_hint_text = ui_text(app.lang, key)
+        else:
+            app._hover_hint_text = key
+    refresh_status_right(app)
+
+
 def sync_dialog_color_attrs(app):
     """Synchronize legacy COLOR_* instance attributes from active theme palette."""
     from . import theme as theme_mod
@@ -205,6 +347,7 @@ def style_preview_axes(app, ax, title=None):
 def redraw_all(app):
     """Redraw heatmap, TR kinetics, BL spectrum, toolbars, and status."""
     if app.data.dataset is None:
+        reset_hover_hint(app)
         if app.is_avg_band_active():
             app.cancel_avg_band()
         app.heat_panel.set_placeholder()
@@ -228,6 +371,8 @@ def redraw_all(app):
         app._sync_peak_tracking_dialog()
         app._update_status()
         return
+    if app.data.dataset is not getattr(app, "_hover_hint_dataset", None):
+        reset_hover_hint(app)
     app.redraw_heatmap()
     app.redraw_tr()
     app.redraw_bl()

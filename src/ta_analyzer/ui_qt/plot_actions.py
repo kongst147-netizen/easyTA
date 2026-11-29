@@ -1456,8 +1456,48 @@ def open_scaled_difference(app, datasets=None):
                 app, "Scaled Difference",
                 "Open at least two datasets first.")
             return None
+        panel = getattr(app, "controls_panel", None)
+        sel_indices = []
+        if panel is not None:
+            getter = getattr(panel, "visible_selected_indices", None)
+            if not callable(getter):
+                getter = getattr(panel, "selected_indices", None)
+            if callable(getter):
+                try:
+                    sel_indices = list(getter() or ())
+                except Exception:       # noqa: BLE001
+                    sel_indices = []
+        selected_datasets = []
+        seen_ids = set()
+        for idx in sel_indices:
+            try:
+                pos = int(idx)
+            except (TypeError, ValueError):
+                continue
+            if not (0 <= pos < len(opened)):
+                continue
+            ds = opened[pos]
+            if id(ds) in seen_ids:
+                continue
+            seen_ids.add(id(ds))
+            selected_datasets.append(ds)
+        if len(selected_datasets) == 2 and selected_datasets[0] is not selected_datasets[1]:
+            return difference_dialog.open_difference(
+                app, selected_datasets[0], selected_datasets[1])
+        default_a = 0
+        if len(selected_datasets) == 1:
+            for i, ds in enumerate(opened):
+                if ds is selected_datasets[0]:
+                    default_a = i
+                    break
+        elif getattr(app.data, "dataset", None) is not None:
+            for i, ds in enumerate(opened):
+                if ds is app.data.dataset:
+                    default_a = i
+                    break
+        default_b = next((i for i in range(len(opened)) if i != default_a), 0)
         selection = difference_dialog.DifferenceSelectDialog(
-            app, app, opened)
+            app, app, opened, default_a=default_a, default_b=default_b)
         if selection.exec() != QtWidgets.QDialog.Accepted:
             return None
         datasets = selection.selected_datasets()

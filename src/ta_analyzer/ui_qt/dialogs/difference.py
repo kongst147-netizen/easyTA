@@ -33,7 +33,7 @@ class DifferenceSelectDialog(DialogBase):
 
     OBJECT_NAME = "dialog_difference_select"
 
-    def __init__(self, parent, app, datasets):
+    def __init__(self, parent, app, datasets, default_a=0, default_b=None):
         table = strings(app)
         lang = getattr(app, "lang", "EN")
         super().__init__(
@@ -45,11 +45,20 @@ class DifferenceSelectDialog(DialogBase):
         self._datasets = list(datasets)
         self._table = table
         self.setMinimumWidth(680)
+        count = len(self._datasets)
+        idx_a = int(default_a) if default_a is not None else 0
+        if not (0 <= idx_a < count):
+            idx_a = 0
+        idx_b = None if default_b is None else int(default_b)
+        if count > 1:
+            if idx_b is None or not (0 <= idx_b < count) or idx_b == idx_a:
+                idx_b = next((i for i in range(count) if i != idx_a), 0)
+        else:
+            idx_b = 0
         self.combo_a = self._combo_row(ui_text(lang, "diff_data_a"),
-                                       "difference_select_combo_a", 0)
+                                       "difference_select_combo_a", idx_a)
         self.combo_b = self._combo_row(ui_text(lang, "diff_data_b"),
-                                       "difference_select_combo_b",
-                                       1 if len(self._datasets) > 1 else 0)
+                                       "difference_select_combo_b", idx_b)
         self.add_footer_buttons([
             (table["cancel"], self.reject, False),
             (ui_text(lang, "diff_continue"), self._accept, True),

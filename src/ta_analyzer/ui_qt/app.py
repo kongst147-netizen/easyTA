@@ -142,6 +142,10 @@ class QtApp(QtWidgets.QMainWindow):
         self._chirp_main_view_snapshot = None
         self._batch_dialog = None
         self._toast_text = None
+        self._hover_hint_text = ""
+        self._hover_hint_dataset = None
+        self._status_right_full_text = ""
+        self._quick_help_popup = None
         self._legend_visible = bool(user_prefs["show_legends"])
         self.plot_style = user_prefs["plot_style"]
         self._plot_style_actions = {}
@@ -162,6 +166,7 @@ class QtApp(QtWidgets.QMainWindow):
         self._pre_press_selection = None
         self._clean_fingerprint = None
         self._last_colorbar_menu = None
+        self._last_dataset_menu = None
         self._recent_menu = None
         self.tr_box_zoom = False
         self.bl_box_zoom = False
@@ -294,6 +299,10 @@ class QtApp(QtWidgets.QMainWindow):
         self._close_kinetics_fit_dialog()
         self._close_global_kinetics_fit_dialog()
         self._close_peak_tracking_dialog()
+        popup = getattr(self, "_quick_help_popup", None)
+        if popup is not None:
+            popup.hide_programmatic()
+            popup.close()
         for panel in (getattr(self, "tr_panel", None),
                       getattr(self, "bl_panel", None)):
             hide = getattr(panel, "hide_floating_legend", None)
@@ -310,11 +319,22 @@ class QtApp(QtWidgets.QMainWindow):
         self.status_label = QtWidgets.QLabel("", self)
         self.status_label.setObjectName("status_label")
         self.status_label.setAlignment(QtCore.Qt.AlignLeft | QtCore.Qt.AlignVCenter)
+        self.status_label.setSizePolicy(
+            QtWidgets.QSizePolicy.Preferred, QtWidgets.QSizePolicy.Preferred)
+        self.status_label.setMinimumWidth(0)
         self.status_right = QtWidgets.QLabel("", self)
         self.status_right.setObjectName("status_right")
         self.status_right.setAlignment(QtCore.Qt.AlignRight | QtCore.Qt.AlignVCenter)
-        bar.addWidget(self.status_label, 1)
-        bar.addPermanentWidget(self.status_right)
+        self.status_right.setSizePolicy(
+            QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Preferred)
+        self.status_right.setMinimumWidth(0)
+        bar.addWidget(self.status_label, 0)
+        bar.addPermanentWidget(self.status_right, 1)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if getattr(self, "status_right", None) is not None:
+            self._refresh_status_right()
 
     @classmethod
     def _ratio_height(cls, width):
@@ -621,16 +641,26 @@ class QtApp(QtWidgets.QMainWindow):
             lambda label, pos: self._show_retained_curve_menu("bl", label, pos))
 
         self.controls_panel.open_requested.connect(self.open_files)
+        self.controls_panel.chirp_requested.connect(self.open_chirp_dialog)
         self.controls_panel.file_selected.connect(self._on_file_selected)
         self.controls_panel.cmap_changed.connect(self._on_cmap_selected)
         self.controls_panel.delete_requested.connect(
             self.delete_selected_dataset)
         self.controls_panel.difference_requested.connect(
             self.open_scaled_difference)
+        self.controls_panel.context_menu_requested.connect(
+            self._show_dataset_list_context_menu)
 
         self.heat_panel.interaction_finished.connect(self._finish_interaction)
         self.tr_panel.interaction_finished.connect(self._finish_interaction)
         self.bl_panel.interaction_finished.connect(self._finish_interaction)
+
+        self.heat_panel.hover_hint_changed.connect(self.set_hover_hint)
+        self.tr_panel.hover_hint_changed.connect(self.set_hover_hint)
+        self.tr_panel.legend_widget.hover_hint_changed.connect(self.set_hover_hint)
+        self.bl_panel.hover_hint_changed.connect(self.set_hover_hint)
+        self.bl_panel.legend_widget.hover_hint_changed.connect(self.set_hover_hint)
+        self.controls_panel.hover_hint_changed.connect(self.set_hover_hint)
 
     # ------------------------------------------------------------------ #
     # Data loading, current selection, curve slices, and crosshair sync
@@ -763,6 +793,7 @@ class QtApp(QtWidgets.QMainWindow):
             self.cancel_avg_band()
         previous_wl, previous_t = self._current_selection_values()
         self.data.dataset = self.data.files[int(index)]
+        self._reset_hover_hint()
         dataset = self.data.dataset
         self.view.show_crosshair = True
         if getattr(dataset, "chirp_individual_times", None) is None:
@@ -1053,17 +1084,20 @@ class QtApp(QtWidgets.QMainWindow):
             wl="%.1f" % wl_value, t="%.3f" % delay,
             unit=unit_label, val="%+.3f" % value)
 
+    def _refresh_status_right(self):
+        return view_controller.refresh_status_right(self)
+
+    def _reset_hover_hint(self):
+        return view_controller.reset_hover_hint(self)
+
+    def set_hover_hint(self, hint_key_or_text=""):
+        """Update right-column contextual hint without altering status_label."""
+        return view_controller.set_hover_hint(self, hint_key_or_text)
+
     def _update_status(self, left=None):
         """Refresh both status bar labels."""
-        table = L.get(self.lang) or L["EN"]
         self.status_label.setText(self._status_text() if left is None else left)
-        if self.data.dataset is not None:
-            self.status_right.setText(table["status_data"].format(
-                name=self.data.dataset.name,
-                n_wl=len(self.data.dataset.wavelengths),
-                n_t=len(self.data.dataset.times)))
-        else:
-            self.status_right.setText(table["open_hint"])
+        self._refresh_status_right()
 
     def _not_implemented(self, name, _checked=False):
         self._update_status("%s%s" % (name, self.NOT_IMPLEMENTED_SUFFIX))
@@ -1260,6 +1294,8 @@ class QtApp(QtWidgets.QMainWindow):
     def _toggle_language(self): return view_controller.toggle_language(self)
     def _sync_language_actions(self): return view_controller.sync_language_actions(self)
     def _retranslate(self): return view_controller.retranslate(self)
+    def toggle_quick_help(self, _checked=False, *, from_anchor_click=False):
+        return view_controller.toggle_quick_help(self, from_anchor_click=from_anchor_click)
     def _sync_dialog_color_attrs(self): return view_controller.sync_dialog_color_attrs(self)
     def _style_preview_axes(self, ax, title=None): return view_controller.style_preview_axes(self, ax, title=title)
     def redraw_all(self): return view_controller.redraw_all(self)
@@ -1335,6 +1371,12 @@ class QtApp(QtWidgets.QMainWindow):
     def _dataset_groups(self): return pipeline_controller.dataset_groups(self)
     def _sync_file_list(self): return pipeline_controller.sync_file_list(self)
     def _on_file_selected(self, index): return pipeline_controller.on_file_selected(self, index)
+    def _build_dataset_list_menu(self, target_index=None, selected_indices=None):
+        return pipeline_controller.build_dataset_list_menu(
+            self, target_index=target_index, selected_indices=selected_indices)
+    def _show_dataset_list_context_menu(self, global_pos, target_index, selected_indices):
+        return pipeline_controller.show_dataset_list_context_menu(
+            self, global_pos, target_index, selected_indices)
     def add_batch_results(self, results): return pipeline_controller.add_batch_results(self, results)
     def _journal(self, kind, action, label, params=None, targets=None, status="ok", detail="", refresh=True):
         return pipeline_controller.journal(

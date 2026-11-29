@@ -1472,6 +1472,143 @@ def combine_datasets(app, op, paths, title="", verb="Combined",
     return combined
 
 
+def show_dataset_list_context_menu(app, global_pos, target_index, selected_indices):
+    """Show the right-click context menu for the controls dataset list."""
+    menu = app._build_dataset_list_menu(
+        target_index=target_index,
+        selected_indices=selected_indices,
+    )
+    try:
+        menu.exec_(global_pos)
+    finally:
+        set_parent = getattr(menu, "setParent", None)
+        if callable(set_parent):
+            set_parent(None)
+        delete_later = getattr(menu, "deleteLater", None)
+        if callable(delete_later):
+            delete_later()
+    return None
+
+
+def build_dataset_list_menu(app, target_index=None, selected_indices=None):
+    """Build the right-click context menu for the controls dataset list."""
+    from PySide6 import QtWidgets
+
+    menu = QtWidgets.QMenu(app)
+    menu.setObjectName("dataset_list_menu")
+    files = list(getattr(app.data, "files", ()) or ())
+    lang = getattr(app, "lang", "EN")
+    if (not files or target_index is None
+            or not (0 <= int(target_index) < len(files))):
+        act_open = menu.addAction(ui_text(lang, "act_file_open"), app.open_files)
+        act_open.setObjectName("action_ds_open")
+        return menu
+
+    target_idx = int(target_index)
+
+    def _activate_target():
+        if 0 <= target_idx < len(app.data.files):
+            if app.data.files[target_idx] is not app.data.dataset:
+                app.set_current(target_idx, keep_tr=True)
+
+    # ---- Processing group ----
+    act_bg = menu.addAction(
+        ui_text(lang, "ctx_ds_background"),
+        lambda _checked=False: (_activate_target(), app.open_background_dialog()),
+    )
+    act_bg.setObjectName("action_ds_background")
+    act_chirp = menu.addAction(
+        ui_text(lang, "ctx_ds_chirp"),
+        lambda _checked=False: (_activate_target(), app.open_chirp_dialog()),
+    )
+    act_chirp.setObjectName("action_ds_chirp")
+    act_t0 = menu.addAction(
+        ui_text(lang, "ctx_ds_t0"),
+        lambda _checked=False: (_activate_target(), app.open_t0_dialog()),
+    )
+    act_t0.setObjectName("action_ds_t0")
+    act_smooth = menu.addAction(
+        ui_text(lang, "ctx_ds_smooth"),
+        lambda _checked=False: (_activate_target(), app.open_smooth_dialog()),
+    )
+    act_smooth.setObjectName("action_ds_smooth")
+
+    menu.addSeparator()
+
+    # ---- Compare & derived group ----
+    valid_selected = []
+    seen_indices = set()
+    for idx in (selected_indices or ()):
+        try:
+            pos = int(idx)
+        except (TypeError, ValueError):
+            continue
+        if 0 <= pos < len(files) and pos not in seen_indices:
+            seen_indices.add(pos)
+            valid_selected.append(pos)
+
+    pair_indices = None
+    if len(valid_selected) == 2:
+        i_a, i_b = valid_selected[0], valid_selected[1]
+        if files[i_a] is not files[i_b]:
+            pair_indices = (i_a, i_b)
+
+    def _open_diff(_checked=False):
+        cur_files = list(getattr(app.data, "files", ()) or ())
+        if (pair_indices is not None
+                and 0 <= pair_indices[0] < len(cur_files)
+                and 0 <= pair_indices[1] < len(cur_files)
+                and cur_files[pair_indices[0]] is not cur_files[pair_indices[1]]):
+            app.open_scaled_difference(
+                datasets=[cur_files[pair_indices[0]], cur_files[pair_indices[1]]])
+        else:
+            _activate_target()
+            app.open_scaled_difference()
+
+    act_diff = menu.addAction(ui_text(lang, "ctx_ds_difference"), _open_diff)
+    act_diff.setObjectName("action_ds_difference")
+    act_diff.setEnabled(len(files) >= 2)
+
+    panel = getattr(app, "controls_panel", None)
+    if panel is not None and panel.group_head(target_idx) is not None:
+        expanded = panel.is_group_expanded(target_idx)
+        fold_key = ("ctx_ds_collapse_group" if expanded
+                    else "ctx_ds_expand_group")
+        act_fold = menu.addAction(
+            ui_text(lang, fold_key),
+            lambda _checked=False: panel.toggle_group(target_idx),
+        )
+        act_fold.setObjectName("action_ds_toggle_group")
+
+    menu.addSeparator()
+
+    # ---- History, export & delete group ----
+    act_hist = menu.addAction(
+        ui_text(lang, "ctx_ds_history"),
+        lambda _checked=False: app.show_pipeline_panel("history"),
+    )
+    act_hist.setObjectName("action_ds_history")
+    act_export = menu.addAction(
+        ui_text(lang, "ctx_ds_export_csv"),
+        lambda _checked=False: (_activate_target(), app.export_full_dataset()),
+    )
+    act_export.setObjectName("action_ds_export_csv")
+
+    menu.addSeparator()
+
+    if len(valid_selected) > 1:
+        del_text = ui_text(lang, "ctx_ds_delete_many").format(
+            n=len(valid_selected))
+    else:
+        del_text = ui_text(lang, "ctx_ds_delete_one")
+    act_del = menu.addAction(
+        del_text,
+        lambda _checked=False: app.delete_selected_dataset(),
+    )
+    act_del.setObjectName("action_ds_delete")
+    return menu
+
+
 def record_data_selection(app, which, source, curve_label=None):
     """Log the wavelength/time of data the user explicitly picked/exported."""
     if app.data.dataset is None:

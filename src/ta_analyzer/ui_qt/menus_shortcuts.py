@@ -443,7 +443,36 @@ def build_menu(app):
                     "Clear Retained Kinetics",
                     handler=app.clear_retained_kinetics)
 
-    app.lang_button = QtWidgets.QToolButton(app)
+    lang = getattr(app, "lang", "EN")
+    menu.addSeparator()
+    help_action = QtGui.QAction(ui_text(lang, "help_action_label"), app)
+    help_action.setObjectName("action_help_quick_ref")
+    help_action.setShortcut(QtGui.QKeySequence("F1"))
+    help_action.setShortcutContext(QtCore.Qt.WindowShortcut)
+    help_action.triggered.connect(
+        lambda _checked=False: app.toggle_quick_help(from_anchor_click=False))
+    menu.addAction(help_action)
+    app._actions[help_action.objectName()] = help_action
+    app._action_wiring[help_action.objectName()] = app.toggle_quick_help
+
+    corner_bar = QtWidgets.QWidget(menubar)
+    corner_bar.setObjectName("menubar_corner_bar")
+    corner_layout = QtWidgets.QHBoxLayout(corner_bar)
+    corner_layout.setContentsMargins(6, 6, 10, 4)
+    corner_layout.setSpacing(8)
+
+    app.help_button = QtWidgets.QToolButton(corner_bar)
+    app.help_button.setObjectName("help_button")
+    app.help_button.setText("?")
+    app.help_button.setAutoRaise(True)
+    app.help_button.setCursor(QtCore.Qt.PointingHandCursor)
+    help_tip = ui_text(lang, "help_button_tooltip")
+    app.help_button.setAccessibleName(help_tip)
+    app.help_button.setToolTip(help_tip)
+    app.help_button.clicked.connect(
+        lambda _checked=False: app.toggle_quick_help(from_anchor_click=True))
+
+    app.lang_button = QtWidgets.QToolButton(corner_bar)
     app.lang_button.setObjectName("lang_button")
     app.lang_button.setAutoRaise(True)
     app.lang_button.setCursor(QtCore.Qt.PointingHandCursor)
@@ -451,7 +480,11 @@ def build_menu(app):
     app.lang_button.setToolTip("Switch language / 切换语言 (current: EN)")
     app.lang_button.clicked.connect(
         lambda _checked=False: app._toggle_language())
-    menubar.setCornerWidget(app.lang_button, QtCore.Qt.TopRightCorner)
+
+    corner_layout.addWidget(app.help_button, 0, QtCore.Qt.AlignVCenter)
+    corner_layout.addWidget(app.lang_button, 0, QtCore.Qt.AlignVCenter)
+    menubar.setCornerWidget(corner_bar, QtCore.Qt.TopRightCorner)
+    app._menubar_corner_bar = corner_bar
 
 
 _RETRANSLATABLE_MENUS = (
@@ -465,6 +498,7 @@ _RETRANSLATABLE_MENUS = (
 )
 
 _RETRANSLATABLE_ACTIONS = (
+    ("action_help_quick_ref", "help_action_label"),
     ("action_file_open", "act_file_open"),
     ("action_file_open_pipeline", "act_file_open_pipeline"),
     ("action_file_open_recent", "open_recent"),
@@ -558,6 +592,11 @@ def retranslate_menus(app):
     legend_act = actions.get("action_settings_show_legend")
     if legend_act is not None:
         legend_act.setToolTip(ui_text(lang, "act_settings_show_legend_tooltip"))
+    help_btn = getattr(app, "help_button", None)
+    if help_btn is not None:
+        help_tip = ui_text(lang, "help_button_tooltip")
+        help_btn.setToolTip(help_tip)
+        help_btn.setAccessibleName(help_tip)
     recent_menu = getattr(app, "_recent_menu", None)
     if recent_menu is not None:
         recent_menu.setTitle(ui_text(lang, "open_recent"))

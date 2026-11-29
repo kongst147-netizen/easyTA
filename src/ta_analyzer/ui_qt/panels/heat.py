@@ -104,6 +104,7 @@ class HeatPanel(QtWidgets.QFrame):
     context_menu_requested = QtCore.Signal(object)   # global QPoint（B6 gap-ui）
     colorbar_context_menu_requested = QtCore.Signal(object)  # global QPoint on colorbar
     axis_range_requested = QtCore.Signal(str)        # "x" / "y"（B6 gap-ui）
+    hover_hint_changed = QtCore.Signal(str)
 
     def __init__(self, parent=None, lang="EN", *, show_overlays=True):
         super().__init__(parent)
@@ -149,14 +150,16 @@ class HeatPanel(QtWidgets.QFrame):
         self._drag_zone = None
         self._navigation_mode = None
         self._navigation_start = None
+        self._mid_pan_start = None
         self._box_rect = None
+        self._last_hover_hint = ""
 
         self.setObjectName(self.OBJECT_NAME)
         self.setMinimumSize(*PANEL_MIN_SIZE)
         layout = QtWidgets.QVBoxLayout(self)
         # v3.3.1：保留 v3.3.0 的卡内网格（U2）；U1/U3 已按用户要求回退——
         # 读数 chip 回到绘图区右上角浮层（v3.2.2 行为），不再有卡内顶栏。
-        layout.setContentsMargins(14, 10, 14, 12)
+        layout.setContentsMargins(14, 12, 14, 12)
         layout.setSpacing(8)
 
         # v3.2.2：卡片不再有标题行；十字线读数 chip 改为浮在绘图区右上角
@@ -254,6 +257,10 @@ class HeatPanel(QtWidgets.QFrame):
         self.plot.pressed.connect(self._on_pressed)
         self.plot.dragged.connect(self._on_dragged)
         self.plot.released.connect(self._on_released)
+        self.plot.press_cancelled.connect(self._on_press_cancelled)
+        self.plot.pan_pressed.connect(self._on_mid_pan_pressed)
+        self.plot.pan_dragged.connect(self._on_mid_pan_dragged)
+        self.plot.pan_released.connect(self._on_mid_pan_released)
         self.plot.hovered.connect(self._on_hovered)
         self.plot.pointer_left.connect(self._on_pointer_left)
         self.plot.wheel_zoomed.connect(self._on_wheel_zoom)
@@ -272,8 +279,8 @@ class HeatPanel(QtWidgets.QFrame):
         self._navigation_bar.setObjectName("range_group")
         self._navigation_bar.setFrameShape(QtWidgets.QFrame.NoFrame)
         layout = QtWidgets.QHBoxLayout(self._navigation_bar)
-        layout.setContentsMargins(4, 2, 4, 2)
-        layout.setSpacing(1)
+        layout.setContentsMargins(6, 3, 6, 3)
+        layout.setSpacing(4)
         self._navigation_buttons = {}
         for mode, cursor in (("box", QtCore.Qt.CrossCursor),
                              ("drag", QtCore.Qt.OpenHandCursor)):
@@ -417,6 +424,7 @@ class HeatPanel(QtWidgets.QFrame):
                 or time_scale != self._time_scale):
             self._zoom_limits = None
             self._base_data_limits = None
+            self._cancel_mid_pan()
             self._cancel_navigation()
         elif (time_scale == "linlog" and t_lin != self._linlog_threshold_ps
               and self._zoom_limits is not None):
@@ -865,7 +873,8 @@ class HeatPanel(QtWidgets.QFrame):
                 self._avg_line_hi.setVisible(True)
             else:
                 self._avg_line_hi.setVisible(False)
-        invalidate_scene_rects(self.plot, old_rects)
+        invalidate_scene_rects(self.plot, old_rects + self._avg_line_rects(),
+                               margin=4)
 
     def clear_avg_band(self):
         """Hide averaging band guide lines on the heatmap."""
@@ -873,7 +882,7 @@ class HeatPanel(QtWidgets.QFrame):
         self._avg_band = None
         self._avg_line_lo.setVisible(False)
         self._avg_line_hi.setVisible(False)
-        invalidate_scene_rects(self.plot, old_rects)
+        invalidate_scene_rects(self.plot, old_rects, margin=4)
 
     def avg_band_positions(self):
         """Return (axis, lo_plot_pos, hi_plot_pos) when active, else None."""
@@ -1106,13 +1115,46 @@ class HeatPanel(QtWidgets.QFrame):
                                float(y_range[0]) + 0.17 * y_span)),
         }
 
+    def _emit_hover_hint(self, hint):
+        hint = str(hint or "")
+        if hint != self._last_hover_hint:
+            self._last_hover_hint = hint
+            self.hover_hint_changed.emit(hint)
+
+    def clear_hover_hint_cache(self):
+        """Reset cached hover hint so the next hover re-emits cleanly."""
+        self._last_hover_hint = ""
+
+    def _hover_hint_for_pos(self, scene_pos):
+        if self._z is None or scene_pos is None:
+            return ""
+        marker = getattr(self, "linlog_marker", None)
+        if marker is not None and (marker.is_dragging() or marker.hit_test(scene_pos)):
+            return "hint_linlog_marker"
+        if self._colorbar_hit(scene_pos):
+            return "hint_heat_colorbar"
+        if axis_band_at(self.plot_item, self.view_box, scene_pos) in ("x", "y"):
+            return "hint_axis_band"
+        if (self._navigation_mode not in ("box", "drag")
+                and self._mid_pan_start is None):
+            if self._hover_zone(scene_pos):
+                return "hint_heat_crosshair"
+            if self._scene_inside(scene_pos):
+                return "hint_heat_plot"
+        return ""
+
     def _on_hovered(self, scene_pos):
         self._update_cursor(scene_pos)
+        self._emit_hover_hint(self._hover_hint_for_pos(scene_pos))
 
     def _on_pointer_left(self):
         self.plot.setCursor(QtCore.Qt.ArrowCursor)
+        self._emit_hover_hint("")
 
     def _update_cursor(self, scene_pos):
+        if self._mid_pan_start is not None:
+            self.plot.setCursor(QtCore.Qt.ClosedHandCursor)
+            return
         marker = getattr(self, "linlog_marker", None)
         if marker is not None and (marker.is_dragging() or marker.hit_test(scene_pos)):
             self.plot.setCursor(marker.hover_cursor())
@@ -1138,6 +1180,8 @@ class HeatPanel(QtWidgets.QFrame):
     def _set_navigation_mode(self, mode):
         self._cancel_navigation()
         self._navigation_mode = mode
+        if mode in ("box", "drag"):
+            self._emit_hover_hint("")
         for key, button in self._navigation_buttons.items():
             button.setChecked(key == mode)
 
@@ -1183,11 +1227,11 @@ class HeatPanel(QtWidgets.QFrame):
                 self._set_navigation_mode(None)
             self._update_cursor(scene_pos)
 
-    def _pan_to(self, scene_pos):
+    def _pan_from(self, start_pos, scene_pos):
+        if start_pos is None or self._data_limits is None:
+            return start_pos
         view = self.view_box
-        delta = (view.mapSceneToView(self._navigation_start)
-                 - view.mapSceneToView(scene_pos))
-        self._navigation_start = scene_pos
+        delta = view.mapSceneToView(start_pos) - view.mapSceneToView(scene_pos)
         current = tuple(tuple(axis) for axis in view.viewRange())
         limits = []
         for (lo, hi), (data_lo, data_hi), shift in zip(
@@ -1200,6 +1244,68 @@ class HeatPanel(QtWidgets.QFrame):
         limits = tuple(limits)
         if limits != current:
             self._zoom_to(limits)
+        return scene_pos
+
+    def _pan_to(self, scene_pos):
+        self._navigation_start = self._pan_from(
+            self._navigation_start, scene_pos)
+
+    def _cancel_mid_pan(self, *, placeholder=False):
+        was_active = self._mid_pan_start is not None or bool(
+            getattr(self.plot, "_mid_pressed", False)
+        )
+        self._mid_pan_start = None
+        if getattr(self.plot, "_mid_pressed", False):
+            self.plot._mid_pressed = False
+        if was_active:
+            if placeholder or self._z is None:
+                self.plot.setCursor(QtCore.Qt.ArrowCursor)
+            elif self._navigation_mode == "drag":
+                self.plot.setCursor(QtCore.Qt.OpenHandCursor)
+            else:
+                self.plot.setCursor(QtCore.Qt.CrossCursor)
+
+    def _on_press_cancelled(self):
+        marker = getattr(self, "linlog_marker", None)
+        if marker is not None and marker.is_dragging() and marker.is_panel_captured():
+            marker.cancel_drag()
+        if self._navigation_start is not None:
+            self._cancel_navigation()
+        was_drag = self._drag_zone is not None or self._dragging
+        if was_drag:
+            self._dragging = False
+            self._drag_zone = None
+        self.plot.setCursor(
+            QtCore.Qt.OpenHandCursor if self._navigation_mode == "drag"
+            else QtCore.Qt.ArrowCursor)
+        if was_drag:
+            self.interaction_finished.emit()
+
+    def _on_mid_pan_pressed(self, scene_pos):
+        if (self._z is not None and self._data_limits is not None
+                and scene_pos is not None and self._scene_inside(scene_pos)):
+            self._mid_pan_start = scene_pos
+            self.plot.setCursor(QtCore.Qt.ClosedHandCursor)
+
+    def _on_mid_pan_dragged(self, scene_pos):
+        if (self._mid_pan_start is not None and self._z is not None
+                and self._data_limits is not None and scene_pos is not None):
+            self._mid_pan_start = self._pan_from(self._mid_pan_start, scene_pos)
+            if self._navigation_start is not None and self._box_rect is None:
+                self._navigation_start = scene_pos
+
+    def _on_mid_pan_released(self, scene_pos=None):
+        if self._mid_pan_start is not None:
+            self._mid_pan_start = None
+            if (scene_pos is not None and self._navigation_start is not None
+                    and self._box_rect is None):
+                self._navigation_start = scene_pos
+            if scene_pos is not None:
+                self._update_cursor(scene_pos)
+            else:
+                self.plot.setCursor(
+                    QtCore.Qt.OpenHandCursor if self._navigation_mode == "drag"
+                    else QtCore.Qt.ArrowCursor)
 
     def _zoom_to(self, limits):
         self._zoom_limits = limits
@@ -1314,8 +1420,10 @@ class HeatPanel(QtWidgets.QFrame):
     # ------------------------------------------------------------------ #
     def set_placeholder(self, text=None):
         """无数据时的占位提示（v1 _draw_placeholders 语义）。"""
+        self._emit_hover_hint("")
         self._raster_timer.stop()
         self._raster_refresh_pending = False
+        self._cancel_mid_pan(placeholder=True)
         self._set_navigation_mode(None)
         self._navigation_bar.hide()
         self._dataset = None

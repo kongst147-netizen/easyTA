@@ -1027,6 +1027,85 @@ class NormalizationQtUITests(unittest.TestCase):
         self._qt_app.processEvents()
         return win
 
+    def test_toolbar_geometry_menus_guides_themes_and_status_bug4(self):
+        empty_win = QtApp()
+        try:
+            empty_win.resize(1040, 720)
+            self.assertEqual(empty_win.controls_panel.layout().count(), 4)
+            self.assertFalse(empty_win.controls_panel.chirp_button.isEnabled())
+            for panel in (empty_win.tr_panel, empty_win.bl_panel):
+                self.assertNotIn("norm", panel._tool_buttons)
+                self.assertFalse(panel.norm_button.isEnabled())
+                self.assertFalse(panel.norm_menu_button.isEnabled())
+        finally:
+            empty_win.close()
+
+        win = self._make_window()
+        try:
+            open_geo = win.controls_panel.open_csv_button.geometry()
+            chirp_geo = win.controls_panel.chirp_button.geometry()
+            self.assertTrue(win.controls_panel.chirp_button.isVisible())
+            self.assertTrue(win.controls_panel.chirp_button.isEnabled())
+            self.assertGreater(chirp_geo.left(), open_geo.right())
+            self.assertFalse(open_geo.intersects(chirp_geo))
+
+            for panel in (win.tr_panel, win.bl_panel):
+                self.assertTrue(panel.norm_group.isVisible())
+                self.assertTrue(panel.norm_button.isEnabled())
+                self.assertTrue(panel.norm_menu_button.isEnabled())
+                self.assertTrue(panel.badge.rect().contains(panel.norm_group.geometry()))
+                self.assertFalse(panel.range_group.geometry().intersects(panel.norm_group.geometry()))
+                self.assertFalse(panel.show_check.geometry().intersects(panel.norm_group.geometry()))
+                fit_btn = getattr(panel, "fit_button", None)
+                if fit_btn is not None:
+                    self.assertFalse(fit_btn.geometry().intersects(panel.norm_group.geometry()))
+                    self.assertLess(panel.norm_group.geometry().right(), fit_btn.geometry().left())
+
+            # 1-click split Norm button applies & re-applies default At Selected Time/Wavelength (preserve sign); only Clear Normalization turns it off
+            win.tr_panel.norm_button.click()
+            self._qt_app.processEvents()
+            self.assertTrue(win._norm_active("tr"))
+            self.assertTrue(win.tr_panel.norm_button.isChecked())
+            self.assertTrue(win.tr_panel.norm_menu_button.isChecked())
+            win.tr_panel.norm_button.click()
+            self._qt_app.processEvents()
+            self.assertTrue(win._norm_active("tr"))
+            self.assertTrue(win.tr_panel.norm_button.isChecked())
+            self.assertTrue(win.tr_panel.norm_menu_button.isChecked())
+            win.clear_kinetics_normalization()
+            self._qt_app.processEvents()
+            self.assertFalse(win._norm_active("tr"))
+            self.assertFalse(win.tr_panel.norm_button.isChecked())
+            self.assertFalse(win.tr_panel.norm_menu_button.isChecked())
+
+            menu = win._build_plot_menu("kinetics")
+            self.assertIsNotNone(menu.findChild(QtWidgets.QMenu, "norm_submenu_tr"))
+
+            # Bug #4: status bar shows physical unit even with TR norm active
+            self.assertTrue(win.normalize_peak_visible("tr"))
+            self._qt_app.processEvents()
+            status = win._status_text()
+            self.assertIn("mOD", status)
+            self.assertNotIn("a.u.", status)
+            self.assertTrue(win.tr_panel._norm_region.isVisible())
+            self.assertFalse(win.tr_panel._norm_line.isVisible())
+
+            # Test linlog and log scale + dark theme + ZH retranslate
+            win._on_tr_scale_action("log")
+            self._qt_app.processEvents()
+            self.assertTrue(win.tr_panel._norm_region.isVisible())
+            win._on_theme_action("Dark")
+            self._qt_app.processEvents()
+            win.set_language("ZH")
+            self._qt_app.processEvents()
+            self.assertEqual(win.tr_panel.norm_button.text(), "归一化")
+            self.assertEqual(win.controls_panel.chirp_button.text(), "Chirp 校正…")
+            win.normalize_kinetics_at_selection()
+            self._qt_app.processEvents()
+            self.assertTrue(win.tr_panel._norm_line.isVisible())
+        finally:
+            win.close()
+
     def test_normalization_range_dialog(self):
         dlg = NormalizationRangeDialog(
             None,
