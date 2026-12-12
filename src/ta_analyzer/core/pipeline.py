@@ -20,6 +20,9 @@ def dataset_from_op_result(result, node_id=None, parent_id=None, name=None):
         chirp_t0_curve=result.get("chirp_t0_curve"))
     # Names of inputs that were linearly interpolated onto the reference axis.
     dataset.resampled_inputs = list(result.get("resampled") or [])
+    dataset.ratio_label = result.get("ratio_label", "")
+    if "ratio_channels" in result:
+        dataset.ratio_channels = result["ratio_channels"]
     return dataset
 
 

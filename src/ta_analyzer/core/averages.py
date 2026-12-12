@@ -94,16 +94,33 @@ def average_spectrum_curve(times, wavelengths, data, t_min, t_max):
     }
 
 
+def _channel_average(dataset, product, axis):
+    channels = getattr(dataset, "ratio_channels", None)
+    if channels is not None:
+        from .ops.polarization import calculate, paired_mean
+
+        a, b, params = channels
+        coords = dataset.wavelengths if axis == 0 else dataset.times
+        lo, hi = product["range"]
+        mask = (coords >= lo) & (coords <= hi)
+        sl = (mask, slice(None)) if axis == 0 else (slice(None), mask)
+        x, y = paired_mean(a[sl], b[sl], axis)
+        product["y"] = calculate(x, y, params)
+    return product
+
+
 def average_dataset_kinetics(dataset, lo, hi):
     """Wrapper: average a Dataset over a wavelength range."""
-    return average_kinetics_curve(dataset.times, dataset.wavelengths,
-                                  dataset.data, lo, hi)
+    product = average_kinetics_curve(dataset.times, dataset.wavelengths,
+                                     dataset.data, lo, hi)
+    return _channel_average(dataset, product, 0)
 
 
 def average_dataset_spectrum(dataset, lo, hi):
     """Wrapper: average a Dataset over a time range."""
-    return average_spectrum_curve(dataset.times, dataset.wavelengths,
-                                  dataset.data, lo, hi)
+    product = average_spectrum_curve(dataset.times, dataset.wavelengths,
+                                     dataset.data, lo, hi)
+    return _channel_average(dataset, product, 1)
 
 
 def product_label(kind, lo, hi):

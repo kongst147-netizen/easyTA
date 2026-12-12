@@ -92,6 +92,7 @@ def _clean_no_project_fingerprint():
         "retained_bl": [],
         "kinetics_fits": [],
         "global_kinetics_fits": [],
+        "power_series": [],
         "batches": [],
         "kinetics_norm": None,
         "spectrum_norm": None,
@@ -141,6 +142,7 @@ def workspace_dirty_fingerprint(app):
             "retained_bl": retained_bl,
             "kinetics_fits": kin_fits,
             "global_kinetics_fits": global_fits,
+            "power_series": getattr(state, "power_series", []),
             "batches": batches,
             "kinetics_norm": getattr(app, "kinetics_norm", None) if kin_norm_active else None,
             "spectrum_norm": getattr(app, "spectrum_norm", None) if spec_norm_active else None,
@@ -200,6 +202,7 @@ def workspace_dirty_fingerprint(app):
         "bl_hidden": sorted(str(v) for v in (getattr(retained, "bl_hidden", None) or ())),
         "kinetics_fits": kin_fits,
         "global_kinetics_fits": global_fits,
+        "power_series": getattr(state, "power_series", []),
         "batches": batches,
         "kinetics_norm": getattr(app, "kinetics_norm", None) if kin_norm_active else None,
         "spectrum_norm": getattr(app, "spectrum_norm", None) if spec_norm_active else None,
@@ -531,6 +534,7 @@ def project_payload(app, target_path=None):
         "batches": app.state.pipeline.batches,
         "kinetics_fits": app.state.kinetics_fits,
         "global_kinetics_fits": v2_global_fits,
+        "power_series": getattr(app.state, "power_series", []),
         **({"global_fit_inputs": shared_global_inputs} if shared_global_inputs else {}),
         "batch_options": batch_core.normalize_options(
             app.state.pipeline.batch_options),
@@ -745,6 +749,7 @@ def new_project(app, confirm=True):
         close_peak()
     app.state.kinetics_fits = []
     app.state.global_kinetics_fits = []
+    app.state.power_series = []
     app.data.files = []
     app.data.dataset = None
     app.data.wl_idx = None
@@ -903,6 +908,15 @@ def open_project_payload(app, payload, path, show_notes=True):
             if node_id
         )
     app.state.global_kinetics_fits = []
+    saved_series = payload.get("power_series")
+    app.state.power_series = [
+        record for record in (saved_series if isinstance(saved_series, list) else [])
+        if isinstance(record, dict) and isinstance(record.get("settings"), dict)
+        and isinstance(record.get("rows"), list) and record["rows"]
+        and all(isinstance(row, dict) and isinstance(row.get("node"), str)
+                for row in record["rows"])]
+    app._seed_node_ids(row["node"] for record in app.state.power_series
+                       for row in record["rows"])
 
     loaded, missing, changed = [], [], []
     if source_meta:

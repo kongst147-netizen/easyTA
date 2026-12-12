@@ -58,6 +58,7 @@ def workspace_snapshot(app, label=""):
         "kinetics_norm": normalization_mod.copy_state(app.kinetics_norm),
         "kinetics_fits": list(app.state.kinetics_fits),
         "global_kinetics_fits": list(app.state.global_kinetics_fits),
+        "power_series": list(getattr(app.state, "power_series", ())),
         "spectrum_norm": normalization_mod.copy_state(app.spectrum_norm),
         "pre_norm_view": {
             key: (dict(val) if isinstance(val, dict) else None)
@@ -149,6 +150,7 @@ def restore_workspace(app, snapshot):
         app.state.kinetics_fits = list(snapshot.get("kinetics_fits") or ())
         app.state.global_kinetics_fits = list(
             snapshot.get("global_kinetics_fits") or ())
+        app.state.power_series = list(snapshot.get("power_series") or ())
         app.spectrum_norm = normalization_mod.copy_state(
             snapshot.get("spectrum_norm"))
         raw_pre = snapshot.get("pre_norm_view")

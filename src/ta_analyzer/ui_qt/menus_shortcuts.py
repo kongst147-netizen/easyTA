@@ -9,6 +9,21 @@ from ..io import prefs as prefs_mod
 from .state import CURRENT_CURVE_KEY
 from .strings import ui_text
 
+SWITCH_LOCKS = ("color", "zoom", "tr", "bl", "avg")
+
+
+def _power_series(app, _checked=False):
+    from .dialogs.power_series import open_power
+
+    selected = app.controls_panel.visible_selected_indices()
+    return open_power(app, selected if len(selected) > 1 else None)
+
+
+def _compare_selection(app, _checked=False):
+    from .multi_dataset import compare_maps
+
+    compare_maps(app, app.controls_panel.visible_selected_indices())
+
 
 def new_menu(app, key, visible=True):
     """Create a menu; visible=False builds a hidden QMenu with actions."""
@@ -287,8 +302,12 @@ def _sync_analysis_menu(app):
         "action_analysis_average_kinetics",
         "action_analysis_average_spectrum",
     ), has_data)
-    for attr in ("_sync_kinetics_fit_actions", "_sync_global_kinetics_fit",
-                 "_sync_peak_tracking_dialog"):
+    # Refresh only the action. Reloading fit records on a menu refresh
+    # resets the wavelength selected in the open residual map.
+    can_fit = getattr(app, "_global_kinetics_fit_enabled", None)
+    _set_actions_enabled(app, ("action_analysis_global_kinetics_fit",),
+                         can_fit() if callable(can_fit) else has_data)
+    for attr in ("_sync_kinetics_fit_actions", "_sync_peak_tracking_dialog"):
         fn = getattr(app, attr, None)
         if callable(fn):
             fn()
@@ -560,6 +579,16 @@ def build_menu(app):
     cbar_sub.aboutToShow.connect(lambda: _populate_view_colorbar_submenu(app))
     _populate_view_colorbar_submenu(app)
 
+    locks = app._add_cascade(
+        menu_view, "view", "switch_locks", ui_text(lang, "switch_locks"))
+    for key in SWITCH_LOCKS:
+        app._add_action(
+            locks, "view", "switch_" + key, ui_text(lang, "switch_" + key),
+            checkable=True, handler=lambda _checked: None)
+    app._add_action(
+        menu_view, "view", "compare_maps", ui_text(lang, "compare_maps"),
+        handler=partial(_compare_selection, app))
+
     app._legend_action = app._add_action(
         menu_view, "settings", "show_legend",
         ui_text(lang, "act_settings_show_legend"),
@@ -669,6 +698,8 @@ def build_menu(app):
         ui_text(lang, "peak_tracking"),
         handler=app.open_peak_tracking_dialog)
     app._peak_tracking_action.setEnabled(False)
+    app._add_action(menu_analysis, "analysis", "power_series",
+                    ui_text(lang, "power_series"), handler=partial(_power_series, app))
     menu_analysis.aboutToShow.connect(lambda: _sync_analysis_menu(app))
 
     # ---- 6. Curves ----
@@ -901,6 +932,7 @@ _RETRANSLATABLE_ACTIONS = (
     ("action_analysis_kinetics_fit", "kinetics_fit"),
     ("action_analysis_global_kinetics_fit", "global_kinetics_fit"),
     ("action_analysis_peak_tracking", "peak_tracking"),
+    ("action_analysis_power_series", "power_series"),
     ("action_analysis_chirp_correction", "act_analysis_chirp_correction"),
     ("action_analysis_heatmap_mode", "act_analysis_heatmap_mode"),
     ("action_analysis_heatmap_mode_common", "act_analysis_heatmap_mode_common"),
@@ -913,6 +945,9 @@ _RETRANSLATABLE_ACTIONS = (
     ("action_analysis_background_correction", "act_analysis_background_correction"),
     ("action_analysis_time_zero_correction", "act_analysis_time_zero_correction"),
     ("action_analysis_smooth_data", "act_analysis_smooth_data"),
+    ("action_view_switch_locks", "switch_locks"),
+    ("action_view_compare_maps", "compare_maps"),
+    *(("action_view_switch_" + key, "switch_" + key) for key in SWITCH_LOCKS),
     ("action_view_colorbar", "act_view_colorbar"),
     ("action_view_reset_all_zoom", "act_view_reset_all_zoom"),
     ("action_retain_retain_kinetics", "act_retain_retain_kinetics"),

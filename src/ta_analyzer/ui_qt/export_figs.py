@@ -61,7 +61,7 @@ from .plotting import (
     normalize_time_scale,
     sanitize_linlog_threshold,
 )
-from .state import CURRENT_CURVE_KEY
+from .state import CURRENT_CURVE_KEY, compatible_curves, signal_scale
 from .strings import ui_text
 from .theme import PALETTES
 
@@ -132,6 +132,7 @@ class ExportState:
     lang: str = "EN"                        # "EN" / "ZH"
     retained: list = field(default_factory=list)     # [(t, raw_y, label)]
     retained_bl: list = field(default_factory=list)  # [(wl, raw_y, label)]
+    trace_colors: dict = field(default_factory=dict)
     tr_scale: str = "linear"                # "linear" / "log" / "linlog"
     tr_plot_style: str = "line"             # "line" / "line_marker" / "marker"
     tr_hidden: set = field(default_factory=set)
@@ -182,7 +183,7 @@ class ExportState:
             tr_dataset=getattr(data, "tr_dataset", None),
             tr_wl_idx=getattr(data, "tr_wl_idx", None),
             tr_t_idx=getattr(data, "tr_t_idx", None),
-            unit_scale=getattr(view, "unit_scale", UNIT_MOD),
+            unit_scale=signal_scale(state),
             wl_mode=getattr(view, "wl_mode", "nm"),
             cmap_name=getattr(view, "cmap_name", "RdBu_r"),
             vmin=getattr(ranges, "vmin", None),
@@ -191,8 +192,11 @@ class ExportState:
                 getattr(ranges, "color_center_zero", True)),
             lang=getattr(state, "lang", "EN"),
             theme=getattr(state, "theme", "light"),
-            retained=list(getattr(retained, "curves", []) or []),
-            retained_bl=list(getattr(retained, "spectra", []) or []),
+            retained=compatible_curves(state, "tr"),
+            retained_bl=compatible_curves(state, "bl"),
+            trace_colors={(kind, label): recipe["color"]
+                          for kind, entries in getattr(retained, "recipes", {}).items()
+                          for label, recipe in entries.items() if "color" in recipe},
             tr_scale=getattr(view, "tr_scale", "linear"),
             tr_plot_style=getattr(view, "tr_plot_style", "line"),
             tr_hidden=set(getattr(retained, "tr_hidden", set()) or set()),
@@ -417,7 +421,7 @@ def _tr_ylabel(state):
     if _norm_active(norm_state) and not norm_state.get("keep_axis"):
         return (normalization_mod.format_axis_label(norm_state, "ps")
                 or ("Norm. @ %s (a.u.)" % _norm_label(norm_state)))
-    return _signal_ylabel(state.unit_scale)
+    return getattr(state.dataset, "ratio_label", "") or _signal_ylabel(state.unit_scale)
 
 
 def _bl_ylabel(state):
@@ -426,7 +430,7 @@ def _bl_ylabel(state):
     if _norm_active(norm_state) and not norm_state.get("keep_axis"):
         return (normalization_mod.format_axis_label(norm_state, "nm")
                 or ("Norm. @ %s (a.u.)" % _norm_label(norm_state)))
-    return _signal_ylabel(state.unit_scale)
+    return getattr(state.dataset, "ratio_label", "") or _signal_ylabel(state.unit_scale)
 
 
 def _curve_norm_scale(norm_state, label, unit_scale=None):
@@ -864,7 +868,7 @@ def render_heat(state):
     heat_pos = ax.get_position()
     cax = fig.add_axes([heat_pos.x1 + 0.03, heat_pos.y0,
                         0.018, heat_pos.height])
-    cbar = fig.colorbar(pm, cax=cax, label=_signal_ylabel(state.unit_scale))
+    cbar = fig.colorbar(pm, cax=cax, label=getattr(state.dataset, "ratio_label", "") or _signal_ylabel(state.unit_scale))
     cbar_pos = cbar.ax.get_position()
     cbar.ax.set_position([
         heat_pos.x1 + 0.03, heat_pos.y0,
@@ -958,8 +962,8 @@ def render_tr(state):
         )
         line = ax.plot(rt[m], ry_n[m], lw=lw,
                        alpha=0.45, label=rlabel, picker=True,
-                       color=theme["palette"][color_idx
-                                             % len(theme["palette"])],
+                       color=state.trace_colors.get(
+                           ("tr", rlabel), theme["palette"][color_idx % len(theme["palette"])]),
                        **plot_style)[0]
         line.set_visible(rlabel not in state.tr_hidden)
         lines[rlabel] = line
@@ -1089,8 +1093,8 @@ def render_bl(state):
         )
         line = ax.plot(rwl, ry_n, lw=lw, alpha=0.45,
                        label=rlabel, picker=True,
-                       color=theme["palette"][color_idx
-                                              % len(theme["palette"])])[0]
+                       color=state.trace_colors.get(
+                           ("bl", rlabel), theme["palette"][color_idx % len(theme["palette"])]))[0]
         line.set_visible(rlabel not in state.bl_hidden)
         lines[rlabel] = line
 

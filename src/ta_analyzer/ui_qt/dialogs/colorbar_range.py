@@ -29,7 +29,7 @@ class ColorbarRangeDialog(QtWidgets.QDialog):
 
     def __init__(self, parent, z_display, vmin, vmax, *,
                  unit_scale=1000.0, lang="EN", center_zero=True,
-                 is_auto=False):
+                 is_auto=False, quantity=None):
         super().__init__(parent)
         self.setObjectName(self.OBJECT_NAME)
         self.setModal(True)
@@ -46,7 +46,7 @@ class ColorbarRangeDialog(QtWidgets.QDialog):
         root.setContentsMargins(18, 16, 18, 16)
         root.setSpacing(10)
 
-        unit = signal_label(self._unit_scale)
+        unit = quantity or signal_label(self._unit_scale)
         form = QtWidgets.QFormLayout()
         form.setSpacing(8)
 

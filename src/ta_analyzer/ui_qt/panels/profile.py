@@ -402,6 +402,8 @@ class ProfilePanel(QtWidgets.QFrame):
             self.legend_export_requested.emit)
         self.legend_widget.hover_hint_changed.connect(
             self._on_legend_hover_hint)
+        self._focus_styles = {}
+        self.legend_widget.curve_hovered.connect(self._focus_curve)
         # 行内容/数量变化后重新定位（否则 overlay 可能保持初始 0 尺寸）
         self.legend_widget.entries_changed.connect(self._place_legend)
         self.legend_window = None
@@ -1276,7 +1278,8 @@ class ProfilePanel(QtWidgets.QFrame):
         self._avg_preview_data = (x_arr.copy(), y_arr.copy())
         x_plot = self._map_x(x_arr, state)
         unit_scale = float(getattr(state.view, "unit_scale", 1.0))
-        y_plot = y_arr if y_is_display else y_arr * unit_scale
+        y_plot = (y_arr if y_is_display or getattr(state.data.dataset, "ratio_label", "")
+                  else y_arr * unit_scale)
         mask = np.isfinite(x_plot) & np.isfinite(y_plot)
         old_rects = self._avg_preview_rects()
         was_visible = self._has_visible_avg_preview()
@@ -2016,12 +2019,51 @@ class ProfilePanel(QtWidgets.QFrame):
                 legend.set_title(ui_text(lang, "legend_title_%s" % self._which))
         self._sync_badge_layout(force=True)
 
+    def _focus_curve(self, key):
+        """Temporarily emphasize the hovered trace, including marker-only plots."""
+        for item, (opacity, z, pen, size) in self._focus_styles.items():
+            item.setOpacity(opacity)
+            item.setZValue(z)
+            if pen is not None:
+                item.setPen(pen)
+            if size is not None:
+                item.setSymbolSize(size)
+        self._focus_styles.clear()
+        if not key:
+            return
+        items = {item.name(): item for item in self._retained_items}
+        items[CURRENT_CURVE_KEY] = self._current_curve
+        target = items.get(key)
+        if target is None or not target.isVisible():
+            return
+        for item in items.values():
+            if item is None or not item.isVisible():
+                continue
+            focus = item is target
+            pen = item.opts["pen"] if focus else None
+            size = item.opts["symbolSize"] if focus and item.opts["symbol"] else None
+            self._focus_styles[item] = (item.opacity(), item.zValue(), pen, size)
+            if not focus:
+                item.setOpacity(0.18)
+                continue
+            item.setZValue(5)
+            if pen is not None and pen.style() != QtCore.Qt.NoPen:
+                bold = QtGui.QPen(pen)
+                color = bold.color()
+                color.setAlpha(255)
+                bold.setColor(color)
+                bold.setWidthF(max(2.5, bold.widthF()))
+                item.setPen(bold)
+            if size is not None:
+                item.setSymbolSize(size + 3)
+
     def set_placeholder(self, text=None):
         """切到空状态：清曲线/图例/标记线/旧刻度，只留提示文本。
 
         v1 _draw_placeholders 在无 dataset（Project->New、打开项目缺源失败）时
         会把三张图都清空；Qt 侧此前只有热图切占位，TR/BL 仍残留旧曲线/图例。
         """
+        self._focus_curve("")
         self._emit_hover_hint("")
         if text is None:
             text = t(self._lang, "open_prompt")
@@ -2107,6 +2149,7 @@ class ProfilePanel(QtWidgets.QFrame):
     def render(self, x_values, values, retained, state, colors, label,
                xlim=None, ylim=None, norm_tips=None):
         """全量重绘：保留曲线 + 当前曲线 + 标记线 + 范围/刻度。"""
+        self._focus_curve("")
         self._state = state
         self._spec = colors
         self._lang = state.lang
@@ -2132,6 +2175,14 @@ class ProfilePanel(QtWidgets.QFrame):
         # 保留曲线（v1：alpha 0.45、选中加粗到 2.5、隐藏的不画；
         # v1 _tr_plot_kwargs 的 Line/L+Pt/Points 样式同样作用于保留曲线）
         retained_style = state.view.tr_plot_style if self._which == "tr" else "line"
+        recipes = getattr(state.retained, "recipes", {}).get(self._which, {})
+
+        def trace_color(key, i):
+            color = recipes.get(key, {}).get("color")
+            if isinstance(color, str) and QtGui.QColor(color).isValid():
+                return color
+            return retained_color(i)
+
         for index, (rx, ry, rlabel) in enumerate(retained):
             label_text = str(rlabel)
             if label_text in hidden:
@@ -2143,11 +2194,11 @@ class ProfilePanel(QtWidgets.QFrame):
             width = 2.5 if is_selected else 1.0
             # v3.3.6：选中的保留曲线改为不透明（宽度仍 2.5px），与当前曲线
             # 一样清晰；未选中保留曲线保持 v1 的 1.0px / 45% 透明。
-            retained_pen = _alpha_pen(retained_color(index), width,
+            retained_pen = _alpha_pen(trace_color(label_text, index), width,
                                       1.0 if is_selected else 0.45)
             style_kwargs = {}
             if retained_style in ("line_marker", "marker"):
-                mark_color = pg.mkColor(retained_color(index))
+                mark_color = pg.mkColor(trace_color(label_text, index))
                 mark_color.setAlphaF(0.45)
                 style_kwargs = {
                     "symbol": "o",
@@ -2219,7 +2270,7 @@ class ProfilePanel(QtWidgets.QFrame):
             ntip = norm_tips.get(label_text)
             full_tip = ("%s\n%s" % (base_tip, ntip)) if ntip else base_tip
             self._legend_entries.append(
-                (label_text, label_text, retained_color(index),
+                (label_text, label_text, trace_color(label_text, index),
                  label_text in hidden, label_text in selected, False,
                  full_tip))
         cur_ntip = norm_tips.get(CURRENT_CURVE_KEY)

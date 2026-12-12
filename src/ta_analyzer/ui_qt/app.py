@@ -16,6 +16,7 @@ from . import (
     export_actions,
     fit_controller,
     menus_shortcuts,
+    multi_dataset,
     normalization as normalization_mod,
     origin_controller,
     origin_export,
@@ -40,7 +41,7 @@ from .plotting import (
     signal_label,
     wl_axis_label,
 )
-from .state import CURRENT_CURVE_KEY, AppState
+from .state import CURRENT_CURVE_KEY, ratio_label, signal_scale, AppState
 from .strings import ui_text
 from .theme import normalize_theme
 
@@ -807,6 +808,11 @@ class QtApp(QtWidgets.QMainWindow):
         """Switch active dataset while optionally keeping the TR kinetics view independent."""
         if not (0 <= int(index) < len(self.data.files)):
             return
+        saved = multi_dataset.capture_switch(self)
+        if ratio_label(self) != getattr(self.data.files[int(index)], "ratio_label", ""):
+            keep_tr = False
+            for key in ("color", "tr", "bl"):
+                saved.pop(key, None)
         if self.is_avg_band_active():
             self.cancel_avg_band()
         previous_wl, previous_t = self._current_selection_values()
@@ -833,13 +839,10 @@ class QtApp(QtWidgets.QMainWindow):
         if previous_t is not None:
             target_t = min(max(previous_t, float(times[0])), float(times[-1]))
         self.data.t_idx = int(np.argmin(np.abs(times - target_t)))
-        saved_tr_ylim = self.ranges.tr_ylim
+        saved_tr_ylim = saved.get("tr", self.ranges.tr_ylim if keep_tr else None)
         self._pin_tr_view()
-        if not keep_tr:
-            saved_tr_ylim = None
-        self.ranges.vmin = None
-        self.ranges.vmax = None
-        self.ranges.bl_ylim = None
+        self.ranges.vmin, self.ranges.vmax = saved.get("color", (None, None))
+        self.ranges.bl_ylim = saved.get("bl")
         if not keep_tr:
             self.ranges.tr_ylim = None
         if (self.view.tr_scale == "linlog"
@@ -849,9 +852,13 @@ class QtApp(QtWidgets.QMainWindow):
         self.redraw_heatmap()
         self.redraw_bl()
         self.redraw_tr()
-        if keep_tr and saved_tr_ylim is not None:
+        if saved_tr_ylim is not None:
             self.ranges.tr_ylim = tuple(float(v) for v in saved_tr_ylim)
             self.tr_panel.update_ylim(self.ranges.tr_ylim)
+        if "bl" in saved:
+            self.ranges.bl_ylim = saved["bl"]
+            self.bl_panel.update_ylim(self.ranges.bl_ylim)
+        multi_dataset.restore_switch(self, saved)
         self._sync_toolbars()
         self._sync_sel_entries()
         self._update_status()
@@ -879,7 +886,7 @@ class QtApp(QtWidgets.QMainWindow):
             return np.array([], dtype=float)
         _times, values = pipeline_helpers.curve_slice(
             dataset, "tr", wl_idx, self.chirp_kinetics_mode)
-        return values * self.view.unit_scale
+        return values * signal_scale(self)
 
     def _current_bl_values(self):
         """Return active BL spectrum values (unscaled)."""
@@ -924,12 +931,12 @@ class QtApp(QtWidgets.QMainWindow):
     def _tr_ylabel(self):
         label = normalization_mod.format_axis_label(
             self._norm_state("tr"), "ps")
-        return label or signal_label(self.view.unit_scale)
+        return label or self._signal_ylabel()
 
     def _bl_ylabel(self):
         label = normalization_mod.format_axis_label(
             self._norm_state("bl"), "nm")
-        return label or signal_label(self.view.unit_scale)
+        return label or self._signal_ylabel()
 
     def _wl_axis_label(self):
         return wl_axis_label(self.view.wl_mode)
@@ -1045,7 +1052,7 @@ class QtApp(QtWidgets.QMainWindow):
         wavelengths = np.asarray(self.data.dataset.wavelengths, dtype=float)
         bl_label = self._current_bl_label()
         bl_values = self._apply_bl_norm(
-            self._current_bl_values() * self.view.unit_scale,
+            self._current_bl_values() * signal_scale(self),
             CURRENT_CURVE_KEY, x=wavelengths)
         bl_tip = (self._curve_norm_tips("bl").get(CURRENT_CURVE_KEY)
                   if self._norm_active("bl") else None)
@@ -1094,8 +1101,8 @@ class QtApp(QtWidgets.QMainWindow):
             wl_value = float(wavelengths[self.data.wl_idx])
             delay = float(self._current_crosshair_time())
             value = float(data[self.data.wl_idx, self.data.t_idx]) \
-                * self.view.unit_scale
-            unit_label = signal_label(self.view.unit_scale)
+                * signal_scale(self)
+            unit_label = self._signal_ylabel()
         except Exception:               # noqa: BLE001
             return table["status_ready"]
         return table["status_pos"].format(
@@ -1246,7 +1253,7 @@ class QtApp(QtWidgets.QMainWindow):
         return None
 
     def _signal_ylabel(self):
-        return signal_label(self.view.unit_scale)
+        return ratio_label(self) or signal_label(self.view.unit_scale)
 
     def _get_cmap(self):
         import matplotlib

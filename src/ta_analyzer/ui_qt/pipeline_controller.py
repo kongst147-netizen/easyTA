@@ -1569,6 +1569,11 @@ def build_dataset_list_menu(app, target_index=None, selected_indices=None):
     act_diff.setObjectName("action_ds_difference")
     act_diff.setEnabled(len(files) >= 2)
 
+    if len(valid_selected) >= 2 and target_idx in seen_indices:
+        from .multi_dataset import add_comparison_actions
+
+        add_comparison_actions(app, menu, valid_selected)
+
     panel = getattr(app, "controls_panel", None)
     if panel is not None and panel.group_head(target_idx) is not None:
         expanded = panel.is_group_expanded(target_idx)

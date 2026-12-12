@@ -14,6 +14,27 @@ v1 的 `self.` 属性读写路径见 docs/b1-ui-surface.md §9；B2 只在 UI �
 """
 from dataclasses import dataclass, field
 
+def ratio_label(state):
+    dataset = getattr(getattr(state, "data", None), "dataset", None)
+    return getattr(dataset, "ratio_label", "")
+
+
+def signal_scale(state):
+    """Absorbance preferences must never multiply P or r."""
+    if ratio_label(state):
+        return 1.0
+    return getattr(getattr(state, "view", None), "unit_scale", 1000.0)
+
+
+def compatible_curves(state, which):
+    """Keep the other units' traces in the project, off the active signal axis."""
+    retained = getattr(state, "retained", None)
+    curves = getattr(retained, "curves" if which == "tr" else "spectra", ()) or ()
+    recipes = getattr(retained, "recipes", {}).get(which, {})
+    kind = ratio_label(state)
+    return [row for row in curves if recipes.get(str(row[2]), {}).get("ratio_label", "") == kind]
+
+
 LANGS = ("EN", "ZH")
 DEFAULT_LANG = "EN"
 DEFAULT_THEME = "light"
@@ -136,6 +157,7 @@ class AppState:
     journal: list = field(default_factory=list)
     kinetics_fits: list = field(default_factory=list)
     global_kinetics_fits: list = field(default_factory=list)
+    power_series: list = field(default_factory=list)
 
     @property
     def file_count(self):

@@ -8,10 +8,13 @@ import pyqtgraph as pg
 from PySide6 import QtCore, QtWidgets
 
 from ...core.data import Dataset
+from ...core import analysis_tables as tables
+from .copy_data import CopyDataButton
 from ...core.ops.difference import prepare_pair, result_from_pair
 from ...core.pipeline import dataset_from_op_result
 from .. import icons
-from ..panels.heat import HeatPanel
+from .difference_tools import GainEdit, PairHeat, PairTools
+from ...core.ops.polarization import ROLES
 from ..panels.kinetics import KineticsPanel
 from ..panels.profile import PickPlotWidget, box_selection_item, range_tool_button
 from ..plotting import (DEFAULT_CROSSHAIR_T, DEFAULT_CROSSHAIR_WL,
@@ -119,7 +122,7 @@ class ScaledDifferenceDialog(DialogBase):
         super().__init__(parent, ui_text(lang, "diff_title"), subtitle,
                          resizable=True, minsize=(980, 680))
         self.setObjectName(self.OBJECT_NAME)
-        self.resize(1280, 760)
+        self.resize(1280, 840)
         self.app = app
         self._lang = lang
         self._inputs = (dataset_a, dataset_b)
@@ -128,9 +131,8 @@ class ScaledDifferenceDialog(DialogBase):
         self._wavelengths = pair["wavelengths"]
         self._result = None
         self._applied_scales = None
-        self._kinetics_scale = (
-            "log" if getattr(app.view, "tr_scale", "linear") == "log"
-            else "linear")
+        self._kinetics_scale = getattr(app.view, "tr_scale", "linear")
+        self._t_lin = getattr(app.view, "linlog_threshold_ps", 1.)
         self._kinetics_xlim = None
         self._kinetics_ylim = None
         self._kinetics_box_armed = False
@@ -164,21 +166,33 @@ class ScaledDifferenceDialog(DialogBase):
         grid.setRowStretch(1, 1)
         self.body_layout.addLayout(grid, 1)
 
-        self._maps = tuple(HeatPanel(self.body, lang=app.lang, show_overlays=False)
+        self._maps = tuple(PairHeat(self.body, lang=app.lang, show_overlays=False)
                            for _ in range(3))
         self.preview_a, self.preview_b, self.preview_diff = self._maps
         for panel in self._maps:
-            panel.setMinimumSize(250, 205)
+            panel.layout().setContentsMargins(5, 5, 5, 5)
+            panel.plot.setMinimumHeight(120)
+            panel.setMinimumSize(235, 135)
             panel.picked.connect(self._select_sample)
 
         self.scale_a_edit = self._scale_edit("A")
         self.scale_b_edit = self._scale_edit("B")
-        card_a, _ = self._panel(self.preview_a, "A · %s" % dataset_a.name,
+        self.swap_btn = QtWidgets.QPushButton(ui_text(lang, "pair_swap"))
+        self.swap_btn.setAutoDefault(False)
+        self.swap_btn.setToolTip(ui_text(lang, "pair_swap_tip"))
+        self.swap_btn.clicked.connect(self.swap_channels)
+        card_a, title_a = self._panel(self.preview_a, "A · %s" % dataset_a.name,
                                ui_text(lang, "diff_scale_a"), self.scale_a_edit)
         aligned = (ui_text(lang, "diff_aligned_b") if pair["resampled"]
                    else ui_text(lang, "diff_label_b"))
-        card_b, _ = self._panel(self.preview_b, "%s · %s" % (aligned, dataset_b.name),
+        card_b, title_b = self._panel(self.preview_b, "%s · %s" % (aligned, dataset_b.name),
                                ui_text(lang, "diff_scale_b"), self.scale_b_edit)
+        self.channel_titles = title_a, title_b
+        self.tools = PairTools(self)
+        self.body_layout.insertWidget(0, self.tools)
+        card_b.layout().itemAt(2).layout().insertWidget(0, self.tools.slider, 1)
+        card_a.layout().itemAt(2).layout().insertWidget(0, self.tools.step)
+        card_a.layout().itemAt(2).layout().insertStretch(1, 1)
         card_diff, self.difference_title = self._panel(
             self.preview_diff, ui_text(lang, "diff_card_diff"))
         for key, card in zip(("a", "b", "diff"), (card_a, card_b, card_diff)):
@@ -205,21 +219,107 @@ class ScaledDifferenceDialog(DialogBase):
         add_btn_label = ui_text(lang, "diff_add_btn")
         self.add_footer_buttons([
             (table["close"], self.cancel, False),
+            (self.tools.tr_key("analysis"), self.open_analysis, False),
             (add_btn_label, self.add_to_project, False),
             (ui_text(lang, "diff_update_btn"), self.update_difference, True),
         ])
         self.footer_buttons[add_btn_label].setToolTip(
             ui_text(lang, "diff_add_tip"))
+        self.copy_button = CopyDataButton(self, lang, self.copy_table, [
+            ("kinetics", "当前动力学", "Current kinetics"),
+            ("spectrum", "当前光谱", "Current spectrum"),
+            ("matrix", "完整结果矩阵", "Full result matrix"),
+        ])
+        self._button_layout.insertWidget(1, self.copy_button)
 
+        self._render_channels()
+
+    def copy_table(self, key):
+        try:
+            dirty = self.tools.timer.isActive() or self.tools.parameters() != self._applied_scales
+        except ValueError:
+            self.set_status(self.tools.tr_key("invalid"))
+            return None
+        if (dirty or self._result is None) and self.update_difference(quiet=True) is None:
+            return None
+        scale = self._state.view.unit_scale
+        ratio = self._result["ratio_label"]
+        unit = ratio or ("mOD" if scale == 1000 else "OD")
+        if key == "matrix":
+            label = self._applied_scales.get("output", "difference")+"_"+unit
+            return tables.matrix(self._wavelengths, self._times, self._result["data"],
+                                 label, 1. if ratio else scale)
+        kinetics = key == "kinetics"
+        if kinetics:
+            headers, columns = ["delay_ps"], [self._times]
+            curves = self.kinetics_curves
+        else:
+            headers, columns = ["wavelength_nm"], [self._wavelengths]
+            curves = self.spectrum_curves
+        for curve, values in zip(curves, self.tools.profile(kinetics)):
+            if values is not None:
+                headers.append(f"{curve.name()} ({unit})")
+                columns.append(values)
+        return headers, zip(*columns)
+
+    def open_analysis(self):
+        from .spin_analysis import SpinAnalysisDialog
+        if self.update_difference() is None:
+            return None
+        dialog = SpinAnalysisDialog(self)
+        dialog.setWindowModality(QtCore.Qt.WindowModal)
+        return dialog.show()
+
+    def apply_analysis(self, pair, record):
+        zoom = self.preview_a._zoom_limits
+        if pair["t0_b_ps"] != self._pair["t0_b_ps"]:
+            self.tools.calibration = None
+            self._pair = pair
+            self.tools.update_titles()
+            source = Dataset.derived(self._times, self._wavelengths,
+                                     pair["data_b"], self._inputs[1].name)
+            self._render_heatmap(self.preview_b, source)
+            if zoom:
+                self.preview_b.set_linked_zoom(zoom)
+        self.tools.analysis = record
+        self.tools.threshold.setValue(record["cutoff_mOD"])
+        self.update_difference()
+
+    def swap_channels(self):
+        inputs = self._inputs[::-1]
+        try:
+            pair = prepare_pair(*inputs)
+        except ValueError as exc:
+            show_error(self, TITLE, str(exc))
+            return
+        selected = self._state.data
+        wl, delay = self._wavelengths[selected.wl_idx], self._times[selected.t_idx]
+        self._inputs, self._pair = inputs, pair
+        self._wavelengths, self._times = pair["wavelengths"], pair["times"]
+        selected.wl_idx = int(np.argmin(abs(self._wavelengths - wl)))
+        selected.t_idx = int(np.argmin(abs(self._times - delay)))
+        self.tools.disarm()
+        self.tools.clear_region()
+        self.tools.analysis = None
+        self.tools.intervals = {"wl": None, "t": None}
+        self.tools.update_titles()
+        self.set_scales(1, 1)
+        self._kinetics_xlim = self._kinetics_ylim = None
+        self.preview_a.reset_zoom()
+        self.spectrum_plot.getPlotItem().setXRange(
+            float(self._wavelengths.min()), float(self._wavelengths.max()), padding=.025)
+        self._render_channels()
+
+    def _render_channels(self):
         for panel, key, source in zip(self._maps, ("data_a", "data_b"), self._inputs):
-            dataset = Dataset.derived(self._times, self._wavelengths, pair[key], source.name)
+            dataset = Dataset.derived(self._times, self._wavelengths, self._pair[key], source.name)
             self._render_heatmap(panel, dataset)
         self.update_difference()
 
     def _scale_edit(self, name):
-        edit = QtWidgets.QLineEdit("1", self)
+        edit = GainEdit("1", self)
         edit.setObjectName("difference_scale_%s" % name.lower())
-        edit.setFixedWidth(90)
+        edit.setFixedWidth(109)
         edit.setToolTip(ui_text(self._lang, "diff_scale_tip").format(name=name))
         return edit
 
@@ -248,10 +348,8 @@ class ScaledDifferenceDialog(DialogBase):
         layout.addWidget(plot, 1)
         if edit is not None:
             row = QtWidgets.QHBoxLayout()
-            row.addStretch(1)
             row.addWidget(QtWidgets.QLabel(scale_label, panel))
             row.addWidget(edit)
-            row.addStretch(1)
             layout.addLayout(row)
         return panel, title
 
@@ -305,13 +403,13 @@ class ScaledDifferenceDialog(DialogBase):
 
         self.kinetics_scale_combo = QtWidgets.QComboBox(bar)
         self.kinetics_scale_combo.setObjectName("difference_kinetics_scale_combo")
-        for key, (_en_lbl, val) in zip(("scale_lin", "scale_log"),
+        for key, (_en_lbl, val) in zip(("scale_lin", "scale_log", "scale_linlog"),
                                        KineticsPanel.SCALE_OPTIONS):
             self.kinetics_scale_combo.addItem(ui_text(self._lang, key), val)
         self.kinetics_scale_combo.setMinimumWidth(60)
         self.kinetics_scale_combo.setFixedHeight(28)
         self.kinetics_scale_combo.setCurrentIndex(
-            1 if self._kinetics_scale == "log" else 0)
+            self.kinetics_scale_combo.findData(self._kinetics_scale))
         self.kinetics_scale_combo.currentIndexChanged.connect(
             lambda idx: self.set_kinetics_scale(
                 KineticsPanel.SCALE_OPTIONS[int(idx)][1]))
@@ -357,7 +455,7 @@ class ScaledDifferenceDialog(DialogBase):
                 x = view_box.mapSceneToView(scene_pos).x()
                 if not np.isfinite(x):
                     return
-                index = int(np.argmin(np.abs(axis - x)))
+                index = int(np.argmin(np.abs(self._wavelengths - x)))
                 self._select_sample(index, self._state.data.t_idx)
 
             plot.pressed.connect(pick)
@@ -374,7 +472,7 @@ class ScaledDifferenceDialog(DialogBase):
         return plot, curves, marker, legend
 
     def _render_heatmap(self, panel, dataset, symmetric=False):
-        unit = self._state.view.unit_scale
+        unit = 1. if getattr(dataset, "ratio_label", "") else self._state.view.unit_scale
         lo, hi = robust_limits(dataset.data * unit, symmetric=symmetric)
         state = replace(self._state, ranges=RangeState(vmin=lo, vmax=hi))
         panel.render(dataset, state, self._colors)
@@ -401,17 +499,28 @@ class ScaledDifferenceDialog(DialogBase):
         return prefix if val == 1.0 else "%s × %g" % (prefix, val)
 
     def _update_curve_labels(self, scale_a, scale_b):
-        labels = (
-            self._curve_label("A", scale_a),
-            self._curve_label("B", scale_b),
-            "Difference",
-        )
-        for curves, legend in (
-            (self.spectrum_curves, self._spectrum_legend),
-            (self.kinetics_curves, self._kinetics_legend),
-        ):
+        a, b = ROLES[self._applied_scales.get("mode", "normal")]
+        output = self._applied_scales.get("output", "difference")
+        ratio = self._result["ratio_label"]
+        for plot, curves, legend in (
+                (self.spectrum_plot, self.spectrum_curves, self._spectrum_legend),
+                (self.kinetics_plot, self.kinetics_curves, self._kinetics_legend)):
+            labels = (self._curve_label(a, scale_a), self._curve_label(b, scale_b),
+                      self.tools.tr_key(output))
+            if plot is self.kinetics_plot and self.tools.sensitivity.isChecked():
+                eps = self.tools.percent.value()
+                labels = (f"b − {eps:g}%", f"b + {eps:g}%", "b")
+            set_axis_label(plot.getPlotItem(), "left",
+                           ratio or signal_label(self._state.view.unit_scale), self._colors)
+            if ratio != getattr(legend, "_ratio_label", ""):
+                legend.clear()
+                for curve, label in zip(curves, labels):
+                    if not ratio or curve is curves[-1]:
+                        legend.addItem(curve, label)
+                legend._ratio_label = ratio
             for curve, label in zip(curves, labels):
                 curve.opts["name"] = label
+                curve.setVisible(not ratio or curve is curves[-1])
                 label_item = legend.getLabel(curve)
                 if label_item is not None:
                     label_item.setText(label)
@@ -421,7 +530,7 @@ class ScaledDifferenceDialog(DialogBase):
         self.kinetics_auto_y_btn.setChecked(self._kinetics_ylim is None)
         self.kinetics_auto_x_btn.setChecked(self._kinetics_xlim is None)
         self.kinetics_box_btn.setChecked(bool(self._kinetics_box_armed))
-        idx = 1 if self._kinetics_scale == "log" else 0
+        idx = self.kinetics_scale_combo.findData(self._kinetics_scale)
         if self.kinetics_scale_combo.currentIndex() != idx:
             self.kinetics_scale_combo.blockSignals(True)
             self.kinetics_scale_combo.setCurrentIndex(idx)
@@ -435,16 +544,14 @@ class ScaledDifferenceDialog(DialogBase):
         self._spectrum_marker.setPos(self._wavelengths[self._state.data.wl_idx])
         self._spectrum_title.setText(
             "%s · %.3f ps" % (ui_text(self._lang, "diff_card_spec"), delay))
-        unit = self._state.view.unit_scale
-        scale_a, scale_b = self._active_scales()
-        series = (
-            self._pair["data_a"][:, t_idx] * (scale_a * unit),
-            self._pair["data_b"][:, t_idx] * (scale_b * unit),
-            self._result["data"][:, t_idx] * unit,
-        )
+        if self.tools.intervals["t"]:
+            self._spectrum_title.setText("%s · %.5g–%.5g ps" % (
+                ui_text(self._lang, "diff_card_spec"), *self.tools.intervals["t"]))
+        series = self.tools.profile(False)
         for curve, values in zip(self.spectrum_curves, series):
-            curve.setData(self._wavelengths, values)
-        ylo, yhi = full_range(np.concatenate(series))
+            if values is not None:
+                curve.setData(self._wavelengths, values)
+        ylo, yhi = full_range(np.concatenate([v for v in series if v is not None]))
         self.spectrum_plot.getPlotItem().setYRange(ylo, yhi, padding=0)
 
     def _normalize_kinetics_xlim_for_scale(self, times):
@@ -477,6 +584,11 @@ class ScaledDifferenceDialog(DialogBase):
 
     def _apply_kinetics_x_range(self, item, times):
         self._normalize_kinetics_xlim_for_scale(times)
+        if self._kinetics_scale == "linlog":
+            span = self._kinetics_xlim or (np.nanmin(times), np.nanmax(times))
+            lo, hi = transform_time_axes(span, "linlog", self._t_lin)
+            item.setXRange(float(lo), float(hi), padding=0 if self._kinetics_xlim else .025)
+            return
         if self._kinetics_scale == "log":
             if self._kinetics_xlim is not None:
                 lo, hi = self._kinetics_xlim
@@ -523,20 +635,19 @@ class ScaledDifferenceDialog(DialogBase):
         wavelength = self._wavelengths[wl_idx]
         self._kinetics_title.setText(
             "%s · %.2f nm" % (ui_text(self._lang, "diff_card_kin"), wavelength))
-        unit = self._state.view.unit_scale
-        scale_a, scale_b = self._active_scales()
+        if self.tools.intervals["wl"]:
+            self._kinetics_title.setText("%s · %.5g–%.5g nm" % (
+                ui_text(self._lang, "diff_card_kin"), *self.tools.intervals["wl"]))
         times = np.asarray(self._times, dtype=float)
-        x_plot = transform_time_axes(times, self._kinetics_scale)
+        x_plot = transform_time_axes(times, self._kinetics_scale, self._t_lin)
         x_valid = np.isfinite(x_plot)
         x_draw = x_plot[x_valid]
-        series = (
-            self._pair["data_a"][wl_idx, :] * (scale_a * unit),
-            self._pair["data_b"][wl_idx, :] * (scale_b * unit),
-            self._result["data"][wl_idx, :] * unit,
-        )
+        series = self.tools.profile(True)
         plotted_ys = []
         for curve, color, values in zip(
                 self.kinetics_curves, self._kinetics_curve_colors, series):
+            if values is None:
+                continue
             arr = np.asarray(values, dtype=float)
             y_draw = arr[x_valid]
             finite_y = np.isfinite(y_draw)
@@ -556,7 +667,7 @@ class ScaledDifferenceDialog(DialogBase):
                 plotted_ys.append(y_draw[finite_y])
 
         marker_x = float(transform_time_axes(
-            times[t_idx:t_idx + 1], self._kinetics_scale)[0])
+            times[t_idx:t_idx + 1], self._kinetics_scale, self._t_lin)[0])
         if np.isfinite(marker_x):
             self._kinetics_marker.setPos(marker_x)
             self._kinetics_marker.setVisible(True)
@@ -577,7 +688,8 @@ class ScaledDifferenceDialog(DialogBase):
 
         x_range = item.getViewBox().viewRange()[0]
         apply_time_axis(item, float(x_range[0]), float(x_range[1]),
-                        self._kinetics_scale, self._colors, side="bottom")
+                        self._kinetics_scale, self._colors, side="bottom",
+                        linlog_threshold_ps=self._t_lin)
         self._sync_kinetics_toolbar()
 
     def _update_profiles(self):
@@ -589,10 +701,12 @@ class ScaledDifferenceDialog(DialogBase):
         self._update_kinetics_profile()
 
     def set_kinetics_scale(self, scale):
-        """Switch the kinetics time axis between linear and logarithmic."""
-        normalized = "log" if str(scale).strip().lower() == "log" else "linear"
+        """Switch the kinetics axis between linear, logarithmic and Lin-Log."""
+        normalized = str(scale).strip().lower()
+        if normalized not in ("log", "linlog"):
+            normalized = "linear"
         self._kinetics_scale = normalized
-        idx = 1 if normalized == "log" else 0
+        idx = self.kinetics_scale_combo.findData(normalized)
         if self.kinetics_scale_combo.currentIndex() != idx:
             self.kinetics_scale_combo.blockSignals(True)
             self.kinetics_scale_combo.setCurrentIndex(idx)
@@ -642,7 +756,7 @@ class ScaledDifferenceDialog(DialogBase):
             return None
         if self._kinetics_scale == "log" and abs(x) > 300.0:
             return None
-        t_data = float(plot_to_data_y(x, self._kinetics_scale))
+        t_data = float(plot_to_data_y(x, self._kinetics_scale, self._t_lin))
         if not np.isfinite(t_data):
             return None
         return t_data
@@ -774,7 +888,7 @@ class ScaledDifferenceDialog(DialogBase):
                     cur_x = tuple(sorted(
                         float(v) for v in plot_to_data_y([x0, x1], "log")))
                 else:
-                    cur_x = tuple(sorted((float(xr[0]), float(xr[1]))))
+                    cur_x = tuple(sorted(plot_to_data_y(xr, self._kinetics_scale, self._t_lin)))
             value = self._ask_range(
                 ui_text(self._lang, "diff_kin_t_range"), cur_x[0], cur_x[1])
             if value is None:
@@ -853,7 +967,7 @@ class ScaledDifferenceDialog(DialogBase):
                 bounds=x_bounds, min_span=1e-6)
             x_data = np.asarray(
                 plot_to_data_y(np.asarray(new_x_plot, dtype=float),
-                               self._kinetics_scale),
+                               self._kinetics_scale, self._t_lin),
                 dtype=float)
             if np.all(np.isfinite(x_data)):
                 xlo, xhi = sorted(float(v) for v in x_data)
@@ -927,7 +1041,7 @@ class ScaledDifferenceDialog(DialogBase):
             if not is_log_x or (abs(x0) <= 300.0 and abs(x1) <= 300.0):
                 x_data = np.asarray(
                     plot_to_data_y(np.asarray([x0, x1], dtype=float),
-                                   self._kinetics_scale),
+                                   self._kinetics_scale, self._t_lin),
                     dtype=float)
                 if np.all(np.isfinite(x_data)):
                     xlo, xhi = sorted(float(v) for v in x_data)
@@ -951,6 +1065,10 @@ class ScaledDifferenceDialog(DialogBase):
                 pass
 
     def keyPressEvent(self, event):
+        if event.key() == QtCore.Qt.Key_Escape and self.tools.region_btn.isChecked():
+            self.tools.disarm()
+            event.accept()
+            return
         if event.key() == QtCore.Qt.Key_Escape and self.is_kinetics_box_zoom():
             self.set_kinetics_box_zoom(False)
             event.accept()
@@ -960,51 +1078,63 @@ class ScaledDifferenceDialog(DialogBase):
     def _cleanup(self):
         self._kinetics_box_cancelled = False
         self._clear_kinetics_box()
+        self.tools.timer.stop()
         super()._cleanup()
 
     def _scales(self):
         try:
-            return (float(self.scale_a_edit.text().strip() or "1"),
-                    float(self.scale_b_edit.text().strip() or "1"))
+            return (float(self.scale_a_edit.text().strip()),
+                    float(self.scale_b_edit.text().strip()))
         except ValueError:
             raise ValueError("Scale factors must be numbers.") from None
 
-    def update_difference(self):
-        """Recompute the difference and refresh its map and both profiles."""
+    def update_difference(self, quiet=False):
+        """Both preview and commit use the current parameters."""
+        self.tools.timer.stop()
         try:
-            scale_a, scale_b = self._scales()
-            params = {"scale_a": scale_a, "scale_b": scale_b}
+            params = self.tools.parameters()
             result = result_from_pair(self._pair, self._inputs, params)
         except ValueError as exc:
-            show_error(self, TITLE, str(exc))
+            self.set_status(self.tools.tr_key("invalid"))
+            if not quiet:
+                show_error(self, TITLE, str(exc))
             return None
         self._result = result
         self._applied_scales = params
-        self._render_heatmap(self.preview_diff, dataset_from_op_result(result),
-                             symmetric=True)
-        self.difference_title.setText(
-            "Difference · A × %g − B × %g" % (scale_a, scale_b))
+        zoom = self.preview_a._zoom_limits
+        self._render_heatmap(self.preview_diff, dataset_from_op_result(result), symmetric=True)
+        if zoom:
+            self.preview_diff.set_linked_zoom(zoom)
+        output = params.get("output", "difference")
+        sa, sb = self._active_scales()
+        self.difference_title.setText(f"{self.tools.tr_key(output)} · a={sa:.6g}   b={sb:.6g}")
         self._update_profiles()
-        status = "Difference = A × %g − B × %g" % (scale_a, scale_b)
+        status = self.tools.stats(params) or self.tools.tr_key("pair_hint")
+        if result["ratio_label"]:
+            count = int(np.count_nonzero(~np.isfinite(result["data"])))
+            status += self.tools.tr_key("masked").format(n=count)
         if self._pair["resampled"]:
-            status += "  B aligned to A (%d NaN cells)." % self._pair["nan_cells"]
+            status += self.tools.tr_key("aligned")
         self.set_status(status)
         return result["data"]
 
     def add_to_project(self):
-        if self._result is None:
+        if self.update_difference() is None:
             return
+        params = dict(self._applied_scales)
+        record = self.tools.matching_analysis(params)
+        if record:
+            params["trace_analysis"] = record
         try:
             saved_with_project = self.app._add_scaled_difference(
-                self._inputs, self._applied_scales, self._result)
+                self._inputs, params, self._result)
         except ValueError as exc:
             show_error(self, TITLE, str(exc))
             return
         if saved_with_project:
-            self.set_status("Difference added to the project.")
+            self.set_status(self.tools.tr_key("saved"))
         else:
-            self.set_status("Difference added to the workspace for this session "
-                            "because an input is a temporary dataset.")
+            self.set_status(self.tools.tr_key("session"))
 
     def difference(self):
         return None if self._result is None else self._result["data"].copy()

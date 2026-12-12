@@ -338,6 +338,25 @@ def pipeline_step_summary(step):
             "" if tolerance is None else ", time tol %s ps" % format_param_number(tolerance),
             ", resample=linear" if params.get("resample") == "linear" else "")
     if op == "scaled_difference":
+        shift = params.get("t0_b_ps", 0.)
+        analysis = params.get("trace_analysis") or {}
+        fit = analysis.get("fit") or {}
+        if analysis.get("scope") == "shared" and analysis.get("rows"):
+            fit = analysis["rows"][0].get("fit") or {}
+        detail = " · ΔT0(B) %s ps" % format_param_number(shift) if shift else ""
+        if fit.get("taus"):
+            detail += " · τ %s ps" % ", ".join(map(format_param_number, fit["taus"]))
+        elif "tau" in fit:
+            detail += " · τ %s ps" % format_param_number(fit["tau"])
+        if analysis.get("scope"):
+            detail += " · %s (%d λ)" % (analysis["scope"], len(analysis.get("rows", [])))
+        if (shift or params.get("output", "difference") != "difference"
+                or params.get("mode", "normal") != "normal"):
+            return "%s · %s · A × %s, B × %s%s" % (
+                params.get("mode", "normal"), params.get("output", "difference"),
+                format_param_number(params.get("scale_a", 1.0)),
+                format_param_number(params.get("scale_b", 1.0)),
+                detail)
         return "A × %s − B × %s on A's grid" % (
             format_param_number(params.get("scale_a", 1.0)),
             format_param_number(params.get("scale_b", 1.0)))

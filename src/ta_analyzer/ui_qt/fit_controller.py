@@ -5,7 +5,7 @@ import numpy as np
 from ..core.global_kinetics import input_matrix_sha256, reconstruct_global_fit
 from ..core.kernel import VIEW_OPS, json_safe
 from . import pipeline as pipeline_helpers
-from .state import CURRENT_CURVE_KEY
+from .state import CURRENT_CURVE_KEY, compatible_curves, ratio_label, signal_scale
 from .strings import ui_text
 
 
@@ -31,7 +31,7 @@ def visible_kinetics_fit_curves(app):
         times, values = pipeline_helpers.curve_slice(
             dataset, "tr", index, recipe["mode"])
         yield CURRENT_CURVE_KEY, label, times, values, recipe
-    for times, values, label in app.retained.curves:
+    for times, values, label in compatible_curves(app, "tr"):
         if label not in app.retained.tr_hidden:
             recipe = app.retained.recipes["tr"].get(label) or {}
             yield label, label, times, values, recipe
@@ -76,7 +76,7 @@ def kinetics_fit_candidates(app, curve_key):
         hi = min(float(visible_hi), float(finite.max()))
         factor = app._curve_norm_factor(
             "tr", None if key == CURRENT_CURVE_KEY else label)
-        scale = float(app.view.unit_scale)
+        scale = float(signal_scale(app))
         values = np.asarray(values, dtype=float) * scale
         if factor is not None:
             values = values * factor
@@ -93,7 +93,7 @@ def kinetics_fit_candidates(app, curve_key):
             "extraction": recipe, "chirp_mode": (
                 "common" if kind == "average" else recipe.get("mode")),
             "time_unit": "ps", "unit_scale": scale,
-            "signal_unit": "a.u." if factor is not None else _signal_label(scale),
+            "signal_unit": "a.u." if factor is not None else (ratio_label(app) or _signal_label(scale)),
             "normalized": factor is not None,
             "normalization_factor": 1.0 if factor is None else factor,
             "normalization_reference_ps": app.kinetics_norm.get("coordinate")
@@ -128,7 +128,7 @@ def kinetics_fit_overlay(app, record, curves):
             return None
     times = np.asarray(times, dtype=float)
     values = np.asarray(values, dtype=float)
-    scale = app.view.unit_scale * app._curve_norm_scale(
+    scale = signal_scale(app) * app._curve_norm_scale(
         "tr", None, None, None if key == CURRENT_CURVE_KEY else label)
     try:
         saved_scale = (float(source["unit_scale"])
@@ -190,7 +190,7 @@ def kinetics_fit_enabled(app):
             or (app.data.dataset is not None and (
                 (app.view.show_current_tr and not app._current_curve_hidden("tr"))
                 or any(label not in app.retained.tr_hidden
-                       for _, _, label in app.retained.curves))))
+                       for _, _, label in compatible_curves(app, "tr")))))
 
 
 def sync_kinetics_fit_actions(app):
@@ -370,7 +370,7 @@ def global_kinetics_fit_source(app):
                                     else "mixed" if interpolations else None),
             "heatmap_mode": "individual" if app.heat_panel.uses_individual_grid() else "common",
             "time_unit": "ps", "wavelength_unit": "nm",
-            "signal_unit": _signal_label(1.0), "unit_scale": 1.0, "normalized": False,
+            "signal_unit": ratio_label(app) or _signal_label(1.0), "unit_scale": 1.0, "normalized": False,
         }),
     }
 
@@ -611,8 +611,8 @@ def peak_tracking_source(app):
         "times": np.asarray(dataset.times, dtype=float),
         "wavelengths": np.asarray(dataset.wavelengths, dtype=float),
         "values": np.asarray(dataset.data, dtype=float),
-        "unit_scale": float(app.view.unit_scale),
-        "signal_unit": _signal_label(app.view.unit_scale),
+        "unit_scale": float(signal_scale(app)),
+        "signal_unit": ratio_label(app) or _signal_label(signal_scale(app)),
         "wl_mode": str(app.view.wl_mode or "nm"),
         "cmap_name": str(app.view.cmap_name or "RdBu_r"),
         "time_scale": str(app.view.heatmap_time_scale or "linear"),

@@ -555,6 +555,7 @@ class LegendWidget(QtWidgets.QFrame):
     entries_changed = QtCore.Signal()
     close_requested = QtCore.Signal()
     hover_hint_changed = QtCore.Signal(str)
+    curve_hovered = QtCore.Signal(str)
 
     def __init__(self, parent=None, *, manage_retained=False):
         super().__init__(parent)
@@ -677,16 +678,12 @@ class LegendWidget(QtWidgets.QFrame):
         self._last_hover_hint = ""
 
     def _on_row_hover_changed(self, hovered):
-        if hovered:
-            self._emit_hover_hint("hint_legend_row")
-            return
-        for row_tuple in self._rows.values():
-            if getattr(row_tuple[0], "_hover", False):
-                self._emit_hover_hint("hint_legend_row")
-                return
-        self._emit_hover_hint("")
+        row = self.sender() if hovered else None
+        self.curve_hovered.emit(row._key if row and not row._hidden else "")
+        self._emit_hover_hint("hint_legend_row" if hovered else "")
 
     def clear(self):
+        self.curve_hovered.emit("")
         while self._rows_layout.count():
             item = self._rows_layout.takeAt(0)
             widget = item.widget()
@@ -849,11 +846,13 @@ class LegendWidget(QtWidgets.QFrame):
     def leaveEvent(self, event):
         for row_tuple in self._rows.values():
             row_tuple[0]._hover = False
+        self.curve_hovered.emit("")
         self._emit_hover_hint("")
         super().leaveEvent(event)
 
     def hideEvent(self, event):
         for row_tuple in self._rows.values():
             row_tuple[0]._hover = False
+        self.curve_hovered.emit("")
         self._emit_hover_hint("")
         super().hideEvent(event)

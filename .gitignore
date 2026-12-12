@@ -16,6 +16,7 @@ dist/
 # ---- Local datasets and generated output ----
 /data/
 /outputs/
+/src/ta_analyzer/io/TA_Data_Viewer_settings.json
 
 # ---- 编辑器 / 系统 ----
 .vscode/

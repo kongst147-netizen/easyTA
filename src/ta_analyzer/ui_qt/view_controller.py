@@ -23,7 +23,7 @@ from .plotting import (
     robust_range,
     sanitize_linlog_threshold,
 )
-from .state import CURRENT_CURVE_KEY
+from .state import CURRENT_CURVE_KEY, compatible_curves, ratio_label, signal_scale
 from .strings import STRINGS, ui_text
 from .theme import CMAP_CHOICES, apply_theme, normalize_theme
 
@@ -541,10 +541,10 @@ def bl_xlim(app):
 
 def retained_tr_for_plot(app):
     """Scale and normalize retained kinetics curves for display."""
-    scale = app.view.unit_scale
+    scale = signal_scale(app)
     active = app._norm_active("tr")
     result = []
-    for times, values, label in app.retained.curves:
+    for times, values, label in compatible_curves(app, "tr"):
         times = np.asarray(times, dtype=float)
         values = np.asarray(values, dtype=float) * scale
         label = str(label)
@@ -579,10 +579,10 @@ def _visible_y_slice(axis, values, x_range=None, *, log_x=False):
 
 def retained_bl_for_plot(app):
     """Scale and normalize retained spectra for display."""
-    scale = app.view.unit_scale
+    scale = signal_scale(app)
     active = app._norm_active("bl")
     result = []
-    for wavelengths, values, label in app.retained.spectra:
+    for wavelengths, values, label in compatible_curves(app, "bl"):
         wavelengths = np.asarray(wavelengths, dtype=float)
         values = np.asarray(values, dtype=float) * scale
         label = str(label)
@@ -631,7 +631,7 @@ def bl_target_ylim(app):
     xlim = app._bl_xlim() if norm_active else None
     parts = []
     if app.view.show_current_bl and not app._current_curve_hidden("bl"):
-        cur_vals = app._current_bl_values() * app.view.unit_scale
+        cur_vals = app._current_bl_values() * signal_scale(app)
         if norm_active:
             cur_vals = cur_vals * float(
                 app._curve_norm_scale(
@@ -689,7 +689,7 @@ def redraw_bl(app):
     if app.data.dataset is None:
         return
     wavelengths = np.asarray(app.data.dataset.wavelengths, dtype=float)
-    cur_vals = app._current_bl_values() * app.view.unit_scale
+    cur_vals = app._current_bl_values() * signal_scale(app)
     if app._norm_active("bl"):
         cur_vals = cur_vals * float(
             app._curve_norm_scale(
@@ -792,6 +792,11 @@ def on_unit_action(app, unit_label, _checked=False):
     ratio = new_scale / old_scale
     app.view.unit_scale = new_scale
     prefs_mod.write_prefs(unit_scale=app.view.unit_scale)
+    if ratio_label(app):
+        app._sync_unit_actions()
+        app.redraw_all()
+        app._update_window_title()
+        return
     ranges = app.ranges
     if ranges.vmin is not None:
         ranges.vmin *= ratio
@@ -1058,7 +1063,7 @@ def locked_profile_x_range(app, which):
         if app.ranges.lock_all_x_tr:
             arrays.extend(
                 np.asarray(times, dtype=float)
-                for times, _values, label in app.retained.curves
+                for times, _values, label in compatible_curves(app, "tr")
                 if str(label) not in app.retained.tr_hidden)
         values = np.concatenate(arrays) if arrays else np.array([])
         if app.view.tr_scale == "log":
@@ -1072,7 +1077,7 @@ def locked_profile_x_range(app, which):
     if app.ranges.lock_all_x_bl:
         arrays.extend(
             np.asarray(wavelengths, dtype=float)
-            for wavelengths, _values, label in app.retained.spectra
+            for wavelengths, _values, label in compatible_curves(app, "bl")
             if str(label) not in app.retained.bl_hidden)
     values = np.concatenate(arrays) if arrays else np.array([])
     if values.size == 0:
@@ -1208,7 +1213,7 @@ def auto_color(app):
     if app.data.dataset is None:
         return
     data = np.asarray(app.data.dataset.data, dtype=float)
-    lo, hi = full_range(data.ravel() * app.view.unit_scale)
+    lo, hi = full_range(data.ravel() * signal_scale(app))
     app.ranges.vmin, app.ranges.vmax = lo, hi
     app.heat_panel.set_color_levels(lo, hi)
 
@@ -1250,7 +1255,7 @@ def clear_color_range(app):
 def _heat_display_values(app):
     z = app.heat_panel.image_values()
     if z is None:
-        z = np.asarray(app.data.dataset.data, dtype=float) * app.view.unit_scale
+        z = np.asarray(app.data.dataset.data, dtype=float) * signal_scale(app)
     return z
 
 
@@ -1265,7 +1270,7 @@ def edit_color_range(app):
     z_display = _heat_display_values(app)
     dialog = ColorbarRangeDialog(
         app, z_display, lo, hi,
-        unit_scale=app.view.unit_scale, lang=app.lang,
+        unit_scale=signal_scale(app), lang=app.lang, quantity=ratio_label(app),
         center_zero=bool(app.ranges.color_center_zero),
         is_auto=(app.ranges.vmin is None and app.ranges.vmax is None))
     app._polish_dialog(dialog)
@@ -1420,7 +1425,7 @@ def edit_axis_range(app, which, axis):
         else:
             cur = (app.ranges.bl_ylim
                    or robust_range(app._apply_bl_norm(
-                       app._current_bl_values() * app.view.unit_scale)))
+                       app._current_bl_values() * signal_scale(app))))
             title = "Spectrum Signal Range"
     value = app._ask_range(title, *cur)
     if value is None:

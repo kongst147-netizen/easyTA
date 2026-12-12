@@ -14,7 +14,7 @@ from .plotting import (
     normalize_time_scale,
     sanitize_linlog_threshold,
 )
-from .state import CURRENT_CURVE_KEY
+from .state import CURRENT_CURVE_KEY, ratio_label, signal_scale
 from .strings import ui_text
 
 EV_NM_FACTOR = 1239.84193
@@ -98,7 +98,8 @@ def current_curve_recipe(app, which):
         coordinate = {"time_ps": app._current_crosshair_time()}
     return {
         "profile": which, "target": app._ensure_node_id(dataset),
-        "index": int(index), "mode": mode, "unit_scale": app.view.unit_scale,
+        "index": int(index), "mode": mode, "unit_scale": signal_scale(app),
+        **({"ratio_label": ratio_label(app)} if ratio_label(app) else {}),
         **coordinate,
     }
 
@@ -187,7 +188,7 @@ def retain_kinetics(app, _checked=False):
         return
     app._push_undo("Retain Kinetics")
     times = app._current_tr_times()
-    values = app._current_tr_values() / app.view.unit_scale
+    values = app._current_tr_values() / signal_scale(app)
     wavelengths = np.asarray(dataset.wavelengths, dtype=float)
     label = app._unique_retained_label(
         "tr", "%.1f nm" % float(wavelengths[wl_idx]), dataset)
@@ -450,6 +451,8 @@ def average_kinetics_range(app, lo, hi):
     app.retained.tr_origins[label] = app._dataset_source_tip(dataset)
     recipe = {"profile": "tr", "target": app._ensure_node_id(dataset),
               "range": [float(lo), float(hi)]}
+    if ratio_label(app):
+        recipe["ratio_label"] = ratio_label(app)
     app.retained.recipes["tr"][label] = recipe
     app._record_view_op("select_kinetics", {
         "wavelength_min": float(lo), "wavelength_max": float(hi),
@@ -497,6 +500,8 @@ def average_spectrum_range(app, lo, hi):
     app.retained.bl_origins[label] = app._dataset_source_tip(dataset)
     recipe = {"profile": "bl", "target": app._ensure_node_id(dataset),
               "range": [float(lo), float(hi)]}
+    if ratio_label(app):
+        recipe["ratio_label"] = ratio_label(app)
     app.retained.recipes["bl"][label] = recipe
     app._record_view_op("select_spectrum", {
         "time_min": float(lo), "time_max": float(hi),
@@ -646,7 +651,7 @@ def copy_retained_kinetics(app, label):
     for rt, ry, rlabel in app.retained.curves:
         if str(rlabel) == str(label):
             values = app._apply_tr_norm(
-                np.asarray(ry).ravel() * app.view.unit_scale, rt, rlabel)
+                np.asarray(ry).ravel() * signal_scale(app), rt, rlabel)
             text = app._make_tsv(["time_ps", str(rlabel)], [rt, values])
             app._set_clipboard(text)
             return text
@@ -676,7 +681,7 @@ def copy_retained_spectrum(app, label):
     for rwl, ry, rlabel in app.retained.spectra:
         if str(rlabel) == str(label):
             values = app._apply_bl_norm(
-                np.asarray(ry).ravel() * app.view.unit_scale, label=rlabel)
+                np.asarray(ry).ravel() * signal_scale(app), label=rlabel)
             text = app._make_tsv(["wavelength_nm", str(rlabel)],
                                  [rwl, values])
             app._set_clipboard(text)
@@ -693,7 +698,7 @@ def export_spectrum_by_label(app, key):
     if key != CURRENT_CURVE_KEY:
         return app._copy_retained_spectrum(key)
     wavelengths = np.asarray(app.data.dataset.wavelengths, dtype=float)
-    y = app._apply_bl_norm(app._current_bl_values() * app.view.unit_scale)
+    y = app._apply_bl_norm(app._current_bl_values() * signal_scale(app))
     text = app._make_tsv(["wavelength_nm", "current"], [wavelengths, y])
     app._set_clipboard(text)
     return text
@@ -929,10 +934,10 @@ def on_avg_band_changed(app, which, lo, hi):
                 and norm_state.get("live", False)
                 and norm_state.get("scope") == normalization_mod.SCOPE_ALL):
             raw_disp = (np.asarray(product["y"], dtype=float)
-                        * float(app.view.unit_scale))
+                        * float(signal_scale(app)))
             scaled_y, _factor = normalization_mod.apply_curve(
                 norm_state, raw_disp, product["x"],
-                "__avg_preview__", app.view.unit_scale)
+                "__avg_preview__", signal_scale(app))
             target_panel.set_avg_preview(
                 product["x"], scaled_y, app.state, y_is_display=True)
         else:

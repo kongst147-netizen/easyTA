@@ -15,7 +15,7 @@ import traceback
 import numpy as np
 
 from . import origin_export
-from .state import CURRENT_CURVE_KEY
+from .state import CURRENT_CURVE_KEY, compatible_curves, signal_scale
 from .strings import ui_text
 
 ORIGIN_HELPER_TIMEOUT = 180.0
@@ -86,7 +86,7 @@ def prepare_origin_export(app, plot_key):
         wavelengths = np.asarray(app.data.dataset.wavelengths,
                                  dtype=float).copy()
         z = (np.asarray(app.data.dataset.data, dtype=float)
-             * app.view.unit_scale)
+             * signal_scale(app))
         columns = [wavelengths] + [z[:, idx] for idx in range(times.size)]
         names = ["Wavelength"] + ["%.6g ps" % value for value in times]
         units = ["nm"] + [unit] * times.size
@@ -95,9 +95,9 @@ def prepare_origin_export(app, plot_key):
     elif plot_key == "kinetics":
         raw_unit = app._signal_ylabel()
         curves = []
-        for x, y, label in app.retained.curves:
+        for x, y, label in compatible_curves(app, "tr"):
             if label not in app.retained.tr_hidden:
-                y_scaled = np.asarray(y).copy() * app.view.unit_scale
+                y_scaled = np.asarray(y).copy() * signal_scale(app)
                 x_copy = np.asarray(x).copy()
                 is_norm = (
                     app._curve_norm_factor("tr", label, y=y_scaled, x=x_copy)
@@ -147,7 +147,7 @@ def prepare_origin_export(app, plot_key):
                 and not app._current_curve_hidden("bl")):
             current_wl = np.asarray(
                 app.data.dataset.wavelengths).copy()
-            current_vals = app._current_bl_values() * app.view.unit_scale
+            current_vals = app._current_bl_values() * signal_scale(app)
             is_norm = (
                 app._spectrum_norm_factor(
                     CURRENT_CURVE_KEY, y=current_vals, x=current_wl)

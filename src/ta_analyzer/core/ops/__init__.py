@@ -22,8 +22,17 @@ BACKGROUND_MODES = kernel.BACKGROUND_MODES
 
 def run_pipeline_op(op, inputs, params):
     """Execute one recorded pipeline step and describe its output dataset."""
-    params = params if isinstance(params, dict) else {}
     inputs = list(inputs)
+    kinds = {getattr(dataset, "ratio_label", "") for dataset in inputs}
+    if len(kinds) > 1:
+        raise ValueError("Cannot mix absorbance, polarization and anisotropy.")
+    result = _dispatch(op, inputs, params if isinstance(params, dict) else {})
+    if kinds and "" not in kinds:
+        result["ratio_label"] = next(iter(kinds))
+    return result
+
+
+def _dispatch(op, inputs, params):
     if op in kernel.COMBINE_OPS:
         return combine.apply(op, inputs, params)
     if op == "scaled_difference":

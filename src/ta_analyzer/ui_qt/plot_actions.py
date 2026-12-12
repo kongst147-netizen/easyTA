@@ -12,7 +12,7 @@ from ..core.kernel import (
 )
 from . import normalization as normalization_mod
 from .plotting import full_range, plot_to_data_y
-from .state import CURRENT_CURVE_KEY
+from .state import CURRENT_CURVE_KEY, compatible_curves, ratio_label, signal_scale
 from .strings import ui_text
 
 
@@ -81,12 +81,12 @@ def current_spectrum_key(app):
 
 def _resolve_curve_data(app, which, label, y=None, x=None):
     """Resolve (key, aliases, display_y, axis_x) for current or retained curves."""
-    unit_scale = float(app.view.unit_scale)
+    unit_scale = float(signal_scale(app))
     if which == "tr":
         current_label = (None if app.data.dataset is None
                          else app._current_tr_label())
         is_current = (label is None or str(label) == CURRENT_CURVE_KEY)
-        retained = list(app.retained.curves)
+        retained = list(compatible_curves(app, "tr"))
         if not is_current:
             key = str(label)
             matched = next((item for item in retained if str(item[2]) == key), None)
@@ -124,7 +124,7 @@ def _resolve_curve_data(app, which, label, y=None, x=None):
                   or (spec_key is not None and str(label) == str(spec_key)))
     if not is_current:
         key = str(label)
-        retained = list(app.retained.spectra)
+        retained = list(compatible_curves(app, "bl"))
         matched = next((item for item in retained if str(item[2]) == key), None)
         if matched is not None:
             rx, ry, _rlabel = matched
@@ -175,7 +175,7 @@ def curve_norm_eval(app, which, y, x, label):
         np.array([], dtype=float) if y_arr is None else y_arr,
         np.array([], dtype=float) if x_arr is None else x_arr,
         key,
-        app.view.unit_scale,
+        signal_scale(app),
         aliases=aliases,
     )
 
@@ -224,7 +224,7 @@ def curve_norm_tips(app, which):
     if not normalization_mod.is_active(state):
         return {}
     lang = getattr(app, "lang", "EN")
-    unit_label = "mOD" if float(app.view.unit_scale) == 1000.0 else "ΔA"
+    unit_label = ratio_label(app) or ("mOD" if float(signal_scale(app)) == 1000.0 else "ΔA")
     sign_mode = state.get("sign_mode", normalization_mod.SIGN_PRESERVE)
     tips = {}
     if app.data.dataset is not None:
@@ -232,12 +232,12 @@ def curve_norm_tips(app, which):
         tip = normalization_mod.format_curve_tip(info, unit_label, sign_mode, lang=lang)
         if tip:
             tips[CURRENT_CURVE_KEY] = tip
-    retained = app.retained.curves if which == "tr" else app.retained.spectra
+    retained = compatible_curves(app, which)
     for axis, values, label in retained:
         key = str(label)
         info = curve_norm_eval(
             app, which,
-            np.asarray(values, dtype=float) * float(app.view.unit_scale),
+            np.asarray(values, dtype=float) * float(signal_scale(app)),
             np.asarray(axis, dtype=float),
             key,
         )
@@ -251,7 +251,7 @@ def normalize_targets(app, which):
     """Return [(key, axis, values), ...] targets for normalization."""
     if which == "tr":
         selected, hidden = app.retained.tr_selected, app.retained.tr_hidden
-        retained = app.retained.curves
+        retained = compatible_curves(app, "tr")
         current_visible = app.view.show_current_tr
         retained_labels = {str(lbl) for _ax, _v, lbl in retained}
         cur_lbl = (str(app._current_tr_label())
@@ -262,7 +262,7 @@ def normalize_targets(app, which):
         )
     else:
         selected, hidden = app.retained.bl_selected, app.retained.bl_hidden
-        retained = app.retained.spectra
+        retained = compatible_curves(app, "bl")
         current_visible = app.view.show_current_bl
         retained_labels = {str(lbl) for _ax, _v, lbl in retained}
         cur_lbl = (str(app._current_bl_label())
@@ -281,13 +281,13 @@ def normalize_targets(app, which):
             values = app._current_tr_values()
         else:
             axis = np.asarray(app.data.dataset.wavelengths, dtype=float)
-            values = app._current_bl_values() * app.view.unit_scale
+            values = app._current_bl_values() * signal_scale(app)
         targets.append((CURRENT_CURVE_KEY, axis, values))
     for axis, values, label in retained:
         key = str(label)
         if key not in hidden and (not selected or key in selected):
             targets.append((key, np.asarray(axis, dtype=float),
-                            np.asarray(values, dtype=float) * app.view.unit_scale))
+                            np.asarray(values, dtype=float) * signal_scale(app)))
     return targets
 
 
@@ -389,9 +389,9 @@ def _save_pre_norm_view(app, which):
 def _has_visible_retained(app, which):
     if which == "tr":
         return any(str(lbl) not in app.retained.tr_hidden
-                   for _x, _y, lbl in app.retained.curves)
+                   for _x, _y, lbl in compatible_curves(app, "tr"))
     return any(str(lbl) not in app.retained.bl_hidden
-               for _x, _y, lbl in app.retained.spectra)
+               for _x, _y, lbl in compatible_curves(app, "bl"))
 
 
 def _visible_y_values(axis, values, x_range=None, *, log_x=False):
@@ -432,7 +432,7 @@ def _fit_y_after_norm(app, which, state):
         axis = (app._current_tr_times() if which == "tr"
                 else np.asarray(app.data.dataset.wavelengths, dtype=float))
         vals = (app._current_tr_values() if which == "tr"
-                else app._current_bl_values() * app.view.unit_scale)
+                else app._current_bl_values() * signal_scale(app))
         cur_lbl = app._current_tr_label() if which == "tr" else app._current_bl_label()
         if state.get("live", False):
             aliases = ()
@@ -440,10 +440,10 @@ def _fit_y_after_norm(app, which, state):
             aliases = ((str(cur_lbl),) if which == "tr"
                        else tuple(str(k) for k in (app._current_spectrum_key(), cur_lbl) if k))
         scaled, factor = normalization_mod.apply_curve(
-            state, vals, axis, CURRENT_CURVE_KEY, app.view.unit_scale, aliases=aliases)
+            state, vals, axis, CURRENT_CURVE_KEY, signal_scale(app), aliases=aliases)
         if factor is not None:
             parts.append(_visible_y_values(axis, scaled, vis_x, log_x=log_x))
-    retained = app.retained.curves if which == "tr" else app.retained.spectra
+    retained = compatible_curves(app, which)
     hidden = app.retained.tr_hidden if which == "tr" else app.retained.bl_hidden
     for axis, vals, label in retained:
         key = str(label)
@@ -451,10 +451,10 @@ def _fit_y_after_norm(app, which, state):
             continue
         scaled, factor = normalization_mod.apply_curve(
             state,
-            np.asarray(vals, dtype=float) * float(app.view.unit_scale),
+            np.asarray(vals, dtype=float) * float(signal_scale(app)),
             np.asarray(axis, dtype=float),
             key,
-            app.view.unit_scale,
+            signal_scale(app),
         )
         if factor is not None:
             parts.append(_visible_y_values(axis, scaled, vis_x, log_x=log_x))
@@ -509,6 +509,7 @@ def apply_normalization_rule(
     existing_targets=None,
     existing_scope=None,
     remember_range=False,
+    push_undo=True,
 ):
     """Activate or update a live normalization rule on 'tr' or 'bl'."""
     if app.data.dataset is None:
@@ -550,16 +551,16 @@ def apply_normalization_rule(
             axis = (app._current_tr_times() if kinetics
                     else np.asarray(app.data.dataset.wavelengths, dtype=float))
             vals = (app._current_tr_values() if kinetics
-                    else app._current_bl_values() * app.view.unit_scale)
+                    else app._current_bl_values() * signal_scale(app))
             target_rows.append((CURRENT_CURVE_KEY, axis, vals))
-        retained = app.retained.curves if kinetics else app.retained.spectra
+        retained = compatible_curves(app, "tr") if kinetics else compatible_curves(app, "bl")
         hidden = app.retained.tr_hidden if kinetics else app.retained.bl_hidden
         for axis, vals, lbl in retained:
             if str(lbl) not in hidden:
                 target_rows.append((
                     str(lbl),
                     np.asarray(axis, dtype=float),
-                    np.asarray(vals, dtype=float) * float(app.view.unit_scale),
+                    np.asarray(vals, dtype=float) * float(signal_scale(app)),
                 ))
         if not target_rows:
             app.show_toast(ui_text(lang, "toast_norm_no_targets"), duration=3500)
@@ -589,7 +590,7 @@ def apply_normalization_rule(
     else:
         return False
 
-    unit_scale = float(app.view.unit_scale)
+    unit_scale = float(signal_scale(app))
     candidate_state = normalization_mod.make_rule_state(
         mode,
         sign_mode=sign_mode,
@@ -623,7 +624,8 @@ def apply_normalization_rule(
         return False
 
     candidate_state["factors"] = dict(factors)
-    app._push_undo("Normalize " + profile)
+    if push_undo:
+        app._push_undo("Normalize " + profile)
     if not norm_active(app, which):
         _save_pre_norm_view(app, which)
 
@@ -1076,10 +1078,10 @@ def copy_kinetics(app, include_current=True):
     if app.data.dataset is None:
         return ""
     curves = []
-    for rt, ry, label in app.retained.curves:
+    for rt, ry, label in compatible_curves(app, "tr"):
         if label not in app.retained.tr_hidden:
             curves.append((rt, app._apply_tr_norm(
-                np.asarray(ry).ravel() * app.view.unit_scale, rt, label),
+                np.asarray(ry).ravel() * signal_scale(app), rt, label),
                 label))
     current_label = app._current_tr_label()
     if (include_current and app.view.show_current_tr
@@ -1108,7 +1110,7 @@ def copy_spectrum(app, include_current=True):
             and not app._current_curve_hidden("bl")):
         wavelengths = np.asarray(app.data.dataset.wavelengths, dtype=float)
         curves.append((wavelengths, app._apply_bl_norm(
-            app._current_bl_values() * app.view.unit_scale),
+            app._current_bl_values() * signal_scale(app)),
             current_label))
     headers, cols = [], []
     for i, (x, y, label) in enumerate(curves, start=1):
@@ -1130,7 +1132,7 @@ def copy_heatmap(app):
     full[0, 1:] = np.asarray(app.data.dataset.times, dtype=float)
     full[1:, 0] = np.asarray(app.data.dataset.wavelengths, dtype=float)
     full[1:, 1:] = (np.asarray(app.data.dataset.data, dtype=float)
-                    * app.view.unit_scale)
+                    * signal_scale(app))
     text = "\n".join("\t".join("%.8g" % value for value in row)
                      for row in full) + "\n"
     app._set_clipboard(text)

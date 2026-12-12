@@ -12,6 +12,10 @@ from ta_analyzer.ui_qt import retained_ops, strings, theme, view_controller
 from ta_analyzer.ui_qt.state import CURRENT_CURVE_KEY, AppState
 from tests.test_app_decoupling import APP_PATH, SYNTHETIC_CSV
 
+# Set this during discovery, before any test starts the shared QApplication.
+if os.name == "nt" and os.path.isdir(r"C:\Windows\Fonts"):
+    os.environ.setdefault("QT_QPA_FONTDIR", r"C:\Windows\Fonts")
+
 _QT_AVAILABLE = False
 _QT_SKIP_REASON = "PySide6.QtWidgets is unavailable"
 try:
@@ -296,8 +300,6 @@ class OffscreenMainUIStep1Tests(unittest.TestCase):
     def setUp(self):
         os.environ["QT_QPA_PLATFORM"] = "offscreen"
         os.environ["TA_QT_NO_SPLASH"] = "1"
-        if os.name == "nt" and os.path.isdir(r"C:\Windows\Fonts"):
-            os.environ.setdefault("QT_QPA_FONTDIR", r"C:\Windows\Fonts")
         from ta_analyzer.ui_qt.app import create_app
 
         self.qt_app, self.win = create_app(theme_mode="light", lang="EN")

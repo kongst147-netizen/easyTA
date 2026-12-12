@@ -93,6 +93,7 @@ class HeatPanel(QtWidgets.QFrame):
     TITLE_KEY = "heat_title"
 
     picked = QtCore.Signal(int, int)                 # wl_idx, t_idx
+    zoom_changed = QtCore.Signal(object)
     before_pick = QtCore.Signal(int)                 # press_seq before pick
     double_click_reset = QtCore.Signal(int)          # press_seq on interior double-click reset
     interaction_finished = QtCore.Signal()           # 点选/拖拽结束（app 补全量重绘）
@@ -376,7 +377,8 @@ class HeatPanel(QtWidgets.QFrame):
         axis = self.colorbar.getAxis("left")
         if axis is None:
             return
-        axis.setLabel(signal_label(unit_scale), color=spec["text"])
+        axis.setLabel(getattr(self._dataset, "ratio_label", "") or signal_label(unit_scale),
+                      color=spec["text"])
         try:
             axis.label.setFont(ui_axis_label_font())
         except Exception:           # noqa: BLE001 - LabelItem 实现差异
@@ -414,7 +416,8 @@ class HeatPanel(QtWidgets.QFrame):
             self.set_placeholder()
             return
         z, x_axis, y_axis, use_individual = heat_values(
-            dataset, state.view.unit_scale, state.view.heatmap_mode)
+            dataset, 1. if getattr(dataset, "ratio_label", "") else state.view.unit_scale,
+            state.view.heatmap_mode)
         time_scale = normalize_time_scale(
             state.view.heatmap_time_scale, default="log")
         t_lin = sanitize_linlog_threshold(
@@ -620,6 +623,24 @@ class HeatPanel(QtWidgets.QFrame):
             self._zoom_limits = None
             self._cancel_navigation()
             self._set_view_limits(self._base_limits)
+            self.zoom_changed.emit(None)
+
+    def physical_limits(self):
+        return tuple(self.view_box.viewRange()[0]), self.visible_time_limits()
+
+    def restore_physical_limits(self, limits):
+        """Re-map a physical selection after changing the dataset or time axis."""
+        x, t = limits
+        _, y = self._map_time_range(t, self._times[[0, -1]])
+        if any(hi <= a or lo >= b for (lo, hi), (a, b)
+               in zip((x, y), self._data_limits)):
+            return False
+        self.set_linked_zoom((x, y))
+        return True
+
+    def set_linked_zoom(self, limits):
+        self._zoom_limits = limits
+        self._set_view_limits(limits or self._base_limits)
 
     def _apply_axes(self, state):
         plot_item = self.plot_item
@@ -930,7 +951,7 @@ class HeatPanel(QtWidgets.QFrame):
         self.vline_wl.setPos(x_value)
         self.hline_t.setPos(y_value)
         self.vline_wl.setVisible(show)
-        self.hline_t.setVisible(show and np.isfinite(y_value))
+        self.hline_t.setVisible(show and bool(np.isfinite(y_value)))
         self._crosshair = (x_value, time_value, show)
         self._update_readout()
         invalidate_scene_rects(self.plot, old_rects)
@@ -1227,6 +1248,9 @@ class HeatPanel(QtWidgets.QFrame):
                 self._set_navigation_mode(None)
             self._update_cursor(scene_pos)
 
+    def _navigation_limits(self):
+        return self._data_limits
+
     def _pan_from(self, start_pos, scene_pos):
         if start_pos is None or self._data_limits is None:
             return start_pos
@@ -1235,7 +1259,7 @@ class HeatPanel(QtWidgets.QFrame):
         current = tuple(tuple(axis) for axis in view.viewRange())
         limits = []
         for (lo, hi), (data_lo, data_hi), shift in zip(
-                current, self._data_limits, (delta.x(), delta.y())):
+                current, self._navigation_limits(), (delta.x(), delta.y())):
             # Clamp translation, rather than clipping the ends and changing zoom.
             min_shift = min(0.0, data_lo - lo)
             max_shift = max(0.0, data_hi - hi)
@@ -1308,8 +1332,8 @@ class HeatPanel(QtWidgets.QFrame):
                     else QtCore.Qt.ArrowCursor)
 
     def _zoom_to(self, limits):
-        self._zoom_limits = limits
-        self._set_view_limits(limits)
+        self.set_linked_zoom(limits)
+        self.zoom_changed.emit(limits)
 
     def _cancel_navigation(self):
         self._navigation_start = None
@@ -1401,7 +1425,7 @@ class HeatPanel(QtWidgets.QFrame):
         if not (np.isfinite(anchor_x) and np.isfinite(anchor_y)):
             return
         x_cur, y_cur = self.view_box.viewRange()
-        x_bounds, y_bounds = self._data_limits
+        x_bounds, y_bounds = self._navigation_limits()
         min_span_x, min_span_y = self._min_zoom_spans()
         new_x = (
             zoom_interval(x_cur[0], x_cur[1], anchor_x, steps,

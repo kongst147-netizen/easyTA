@@ -867,6 +867,7 @@ class MenuBarControllerQtFreeTests(unittest.TestCase):
                 "action_analysis_kinetics_fit",
                 "action_analysis_global_kinetics_fit",
                 "action_analysis_peak_tracking",
+                "action_analysis_power_series",
             ],
         )
 
@@ -1386,6 +1387,7 @@ class MenuBarOffscreenTests(unittest.TestCase):
                 "action_analysis_kinetics_fit",
                 "action_analysis_global_kinetics_fit",
                 "action_analysis_peak_tracking",
+                "action_analysis_power_series",
             ],
         )
 

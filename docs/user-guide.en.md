@@ -2,7 +2,9 @@
 
 [简体中文](user-guide.md)
 
-Use a synthetic transient absorption (TA) sample to learn how to read a heatmap, compare kinetics traces, export results, and save a project. The steps use the English 7-menu bar (**File** · **Edit** · **View** · **Process** · **Analysis** · **Curves** · **Settings**). Click the **`?`** button in the upper right (or press `F1` / choose **Settings → Shortcuts & Mouse Gestures (F1)**) anytime to open the shortcuts & mouse gestures quick-reference card, or use the adjacent language button (or **Settings → Language**) to switch languages.
+Start with the synthetic transient absorption (TA) sample to read a heatmap, compare traces and save a project. Press `F1` for shortcuts or use the language button in the upper right to switch languages.
+
+[Compare samples](#compare-samples) · [Difference and polarization](#difference-and-polarization) · [Polarization decay](#relative-time-zero-noise-and-polarization-decay) · [Power dependence](#power-dependence) · [Multiexcitons and Auger](#multiexciton-kinetics-and-auger-lifetime) · [Copy data](#copy-analysis-data-to-excel-or-origin)
 
 ## Getting started
 
@@ -46,7 +48,7 @@ To compare decay shapes or spectral line shapes, use the split **Norm | ▾** bu
 
 ### Subtract the background and correct chirp
 
-1. Select the dataset in the lower-right list—you can **right-click any dataset row** for direct in-place actions (**Background Correction…**, **Chirp Correction (T0)…**, **Time Zero Correction…**, **Smooth Data…**, **Scaled Difference…**, expand/collapse group, **Operation History…**, **Export CSV…**, or delete)—or work top-to-bottom in the **Process** menu (**Process → Background Correction...** first) to subtract a pre-pump baseline. Choose either **Time Window** (recommended, e.g., `t ≤ -0.5 ps`, safe across files with different time grids) or **First N** spectra, and pick an estimator: **Mean**, **Median**, or **3σ Clipped** (robust against cosmic rays or single-frame spikes). Inspect the dual background/residual preview, then click **Apply**.
+1. Select the dataset in the lower-right list—you can **right-click any dataset row** for direct in-place actions (**Background Correction…**, **Chirp Correction (T0)…**, **Time Zero Correction…**, **Smooth Data…**, **Difference & Polarization…**, expand/collapse group, **Operation History…**, **Export CSV…**, or delete)—or work top-to-bottom in the **Process** menu (**Process → Background Correction...** first) to subtract a pre-pump baseline. Choose either **Time Window** (recommended, e.g., `t ≤ -0.5 ps`, safe across files with different time grids) or **First N** spectra, and pick an estimator: **Mean**, **Median**, or **3σ Clipped** (robust against cosmic rays or single-frame spikes). Inspect the dual background/residual preview, then click **Apply**.
 2. To correct for wavelength-dependent time zero, select the dataset and click **Chirp...** next to **Open file** in the lower-right panel (or right-click the dataset row / open **Process → Chirp Correction (T0)...**). Start with **Half-Peak Fit** or **Noise-Jump Fit**. If the fitted chirp curve looks off, fine-tune the fit parameters or use **Manual Fit** (or **Process → Manual Chirp Fit (T0)...**) to pick points yourself. Review the fitted curve and use **Preview** to inspect the corrected result, then click **Apply**. **Use the tool as an aid and judge for yourself whether the correction makes sense. If your supervisor tells you off for a bad correction, that's on you.**
 3. Select the processed dataset in the lower-right list and inspect the signal around time zero in the heatmap. Use **Edit → Operation History...** (or right-click the dataset row) to review the processing steps. Press `Ctrl+Z` or choose **Edit → Undo** (`Ctrl+Y` / `Ctrl+Shift+Z` to redo).
 
@@ -58,10 +60,91 @@ Fit and apply a chirp correction to the reference file, then open **Process → 
 2. If a file needs its own background subtracted first, check **Subtract** in that row and set **First N**. To use the same number of initial spectra for every file, set the number and click **Subtract first N for all**.
 3. Check **Add to project** to add the results to the dataset list, or check **Export CSV** to write them to a folder. Click **Apply Chirp** and review the result counts.
 
-### Average over a range or subtract two datasets
+### Average over a range
 
 - **Interactive shaded-band averaging**: Click **Avg** on the spectrum or kinetics toolbar (or open **Analysis → Average Wavelength Kinetics... / Average Time Spectrum...**), drag the shaded band on the plot to preview the averaged trace live on the orthogonal plot, refine bounds in the inline bar, press `Enter` or click **Retain** to keep it, or press `Esc` to exit.
-- To subtract two open datasets with scaling, `Ctrl`-select two datasets in the lower-right list and click **Difference...** (or right-click **Scaled Difference (A − B)…** / open **Process → Scaled Difference (A − B)...**) to jump straight into the comparison preview without a second selection prompt; otherwise, choose A and B in the pre-populated dialog. Set **Scale A** and **Scale B**, then click **Update Difference** to preview `Scale A × A − Scale B × B`. The calculation uses A's grid. Click **Add Difference to Project** to add the result to the dataset list.
+
+### Copy analysis data to Excel or Origin
+
+Open **Copy data** in an analysis dialog, choose a dataset and paste with Ctrl+V. In the power results, multiexciton by-power table and polarization lifetime table, **Ctrl+C** copies just the selected rows. Menu actions copy the full requested dataset. Both include headers.
+
+| Dialog | Available data |
+| --- | --- |
+| Power Dependence | Acquisitions and excitation, grouped means and residuals, visible kinetics, normalized traces, spectra, fit curve and parameters |
+| Multiexciton / Auger | Current or all fitted curves, results by power, lifetimes and parameters, plus populations and component spectra for cascades |
+| Difference and polarization | Current kinetics, spectrum and full output matrix with the active scales and output mode |
+| Relative time zero, noise and polarization decay | Current or all traces, errors, lifetimes, amplitudes and residual matrix |
+| Compare Heatmaps | Cursor readings, kinetics and spectra at the cursor, or an individual sample matrix |
+
+For one point per power, choose **By power, fit and residuals**. This combines repeats and includes hidden acquisitions marked for fitting. Choose **Acquisitions and excitation** to inspect individual measurements.
+
+- **Axes**. Tab-separated data retain physical delays in ps even on a log display. Missing cells stay empty. Matrices use wavelength rows and delay columns.
+- **Units**. Difference and heatmap comparison windows follow the displayed units. Power, multiexciton and polarization fitting windows copy ΔA traces in mOD and export CSV data in OD. Spectral integrals include a factor of nm. P and r are dimensionless. Check headers and unit columns for fitted parameters.
+- **Saving**. Use CSV with metadata or save a `.tas` project to keep fit settings. Power analysis reruns from source data. Polarization replay rebuilds the matrix and keeps the applied fit summary.
+
+### Difference and polarization
+
+1. Select two files with `Ctrl`, then right-click **Difference & Polarization**. The default is `aA − bB`. Check the file names. Use Co then Cross for circular TA, parallel then perpendicular for linear TA. **Swap A/B** resets gains and windows and uses the new A grid. Grid alignment does not correct time zero or chirp.
+2. If the two signals should coincide in a particular late-time bleach region, choose **Draw ROI** and drag on any map or **Enter limits** in nm and ps. Pick **Ratio of means** or **Least squares**, then **Calibrate B**. Skip calibration if the difference may persist. The footer shows the number of paired samples and residual statistics.
+3. Type gains or fine-tune with the wheel, arrow keys or B slider. **Sensitivity** switches to difference kinetics and compares b with two variations (default ±1%, preview only). **Profiles** sets wavelength and delay windows.
+4. With `X = aA` and `Y = bB`, select difference, sum or average. Circular TA adds `P = (X − Y)/(X + Y)`. Linear TA adds `r = (X − Y)/(X + 2Y)` and the isotropic signal `(X + 2Y)/3`. P and r are dimensionless. Absolute denominators at or below the cutoff are masked. Adjust the default of 0 mOD to match the noise level. Window profiles average both channels on paired samples before forming the ratio.
+5. **Add Result to Project** adds the full output matrix. Save a `.tas` project to retain provenance and final gains. CSV preserves numeric values only. Reimporting it will not identify P or r.
+
+### Relative time zero, noise and polarization decay
+
+Open **Difference & Polarization**, select Circular or Linear TA and check the channel order, background and chirp. Open **T₀ / Noise / Fit**. Normal mode also provides alignment and noise estimates.
+
+1. **Alignment & noise** uses the trace or band selected in the comparison. Choose a clear common onset, specify the time window on A and the maximum lag, then click **Estimate T₀**. Check the preview. Enter +0.2 ps if B arrives 0.2 ps later. The proposed shift applies to all wavelengths. Avoid automatic alignment when the channels have different physical onsets.
+2. Choose **Apply to comparison** before recalibrating B. A shift clears the previous calibration record and retains the numeric gains. Swapping inputs resets the shift. Cancel discards unapplied changes.
+3. Select at least three paired negative delays for noise estimation. Error bars show first-order ±1σ. **Use 3σ** sets one common cutoff from the denominator noise of the preview trace. First-order propagation is unreliable near zero denominators.
+4. In **Fit settings**, select the window and one, two or three exponential components. Leave the seeds blank or enter one distinct positive lifetime in ps per component, separated by commas. Amplitudes may have either sign. The offset defaults to zero. Each row requires at least `2 × components + 3` valid distinct delays, plus one for a fitted offset. Without IRF, start after the response.
+5. For the onset region, enable **Gaussian IRF**, enter a measured FWHM and the IRF center in ps. The editable 0.15 ps value is a placeholder. Each channel is convolved before forming P or r. Population τ = 0 models a common step. A positive value specifies a known exponential population lifetime.
+6. Press **Fit** or **Stop**. Start with one exponential, inspect the residuals, local standard errors and warnings before adding components. The contrast lifetime alone cannot identify a spin mechanism.
+7. **Check sensitivity to T₀.** Export the result, then move the fit start past the instrument response and refit with all other settings unchanged. If the lifetimes change by much more than their local standard errors, check T₀, the IRF and the channel onsets. Local standard errors exclude alignment uncertainty. A fast component may be hard to resolve if it has already decayed by the later start.
+
+| Selection | Interpretation |
+| --- | --- |
+| Current trace / band average | Average both channels on paired samples before calculating contrast. |
+| Independent lifetimes | Fit each wavelength separately to check wavelength dependence. |
+| Shared lifetimes | Fit a wavelength range with shared lifetimes and separate amplitudes and offsets. |
+
+Spectral fitting requires at least two usable wavelengths. Double-click a **Lifetimes** row for its traces. The **Residual map** shows measured minus fitted contrast against wavelength and Lin-Log time. Empty cells mark excluded or unresolved points. Inspect systematic residuals and compare with independent lifetimes. Export before switching modes to preserve each result.
+
+**Export CSV** saves traces, errors, fits and residuals in OD and ps, indexed by wavelength for spectral fits. The first line contains JSON metadata prefixed by #. **Apply to comparison**, then **Add Result to Project** to include the summary in processing history. Repeat after changing band, gains, mode, shift or cutoff. Project replay rebuilds matrices without refitting.
+
+### Compare samples
+
+- Under **View → Keep When Switching Datasets**, choose the color limits, heatmap zoom, either profile’s Y range, or the active averaging interval. These choices last for the session. If a dataset does not cover the interval, the preview closes with a notice.
+- Ctrl-click or Shift-click datasets, then right-click **Overlay Selected Datasets**. Extract kinetics at the current wavelength, spectra at the current delay, or averages over a wavelength or time interval. The legend identifies the sample and nearest measured coordinate. Intervals must be fully covered and contain at least one sample. Out-of-range datasets are skipped. Comparisons use the common time axis.
+- **Overlay and normalize all visible curves by |peak|** divides each visible curve, including earlier traces, by its own full-range absolute peak. Signs and raw data are preserved. Press Ctrl+Z once to undo the batch. Hover over a legend entry to focus its curve temporarily.
+- Select 2–6 datasets and choose **Compare Heatmaps** from the context menu or **View**. Click or drag to inspect the nearest sampled coordinates and ΔA on every map. Out-of-range readings are hidden. Double-click the plot background to reset zoom or double-click a colorbar to edit shared limits. Changes in this window leave the main plots unchanged.
+
+### Power dependence
+
+1. Multi-select a power series and right-click **Power Dependence**, or open **Analysis → Power Dependence** and import CSV or UFS files. Without a multi-selection the dialog includes all project ΔA datasets. Removing a row leaves the source untouched.
+2. Check the power column. Double-click to enter a meter reading such as `0.2 mW` or `200` (µW). Resolve blank or ambiguous powers. **Show** controls visibility of individual traces and points. **Use** controls inclusion in group statistics and fitting.
+3. In **Process**, optionally subtract a common raw-delay background and apply chirp coefficients. The per-file T₀ is subtracted last. Avoid applying corrections twice.
+4. For a 1 ns bleach, set both delay bounds to 1000 ps, choose a band and enable **Bleach as −ΔA**. Click a trace or spectrum to pick a delay or wavelength. Shift-click to extend the interval. Single points use the nearest sample within coverage. Windows use enclosed samples without extrapolation. Check actual ranges in the table. The time-averaged spectrum provides the band mean, signed peak of greatest magnitude or wavelength integral.
+5. In **Fit**, select at least three distinct meter readings. Check the low-power linear range before fitting saturation. Each group mean has equal weight. Error bars show sample standard deviations across replicates. Log–log display hides nonpositive values without changing the linear-space fit. Normalization affects only the lower right plot.
+6. **Saturation** returns P₀ directly. **Poisson saturation** requires pump wavelength, pulse rate, radius and transmission in **Beam**. Use the duty fraction only for an uncorrected reading that includes chopper off time. Enter 1/e² intensity radii for Gaussian beams. Probe weighting averages local excitation probabilities over concentric circular beams.
+7. Inspect the **Signal, residuals & excitation** table. A manual or fitted σ enables ⟨N⟩ and Poisson probabilities. P(≥2) includes P(2). Check that the signal tracks the fraction excited at least once and compare σ in adjacent delay windows. Local standard errors exclude calibration and model uncertainties.
+8. **Export CSV** writes a JSON comment followed by per-file data and group statistics. Plots use mOD, fits and CSV use OD, and spectral integrals include a factor of nm. Click **Add to project**, close the dialog and save the `.tas` file. Select a saved series at the top to recompute it from the sources.
+
+### Multiexciton kinetics and Auger lifetime
+
+Set the band and power limits, include the positive powers to analyze and open **Multiexciton / Auger…**. The dialog uses signed ΔA traces after background, chirp and per-file T₀ corrections. It averages repeats at each power and uses the band mean by default. The scalar delay, bleach sign and display normalization do not affect this fit.
+
+| Mode | Procedure |
+| --- | --- |
+| Single subtraction | Choose a weak reference and a higher target. Set a tail after the fit window with at least two common points where only a clear single-exciton signal remains. Leave Scale × at 1 for least-squares matching. Fit the difference to obtain an apparent XX lifetime. |
+| Shared XX lifetime | Include at least two powers above the reference. Each has its own scale and amplitude. Compare the dashed shared lifetime with individual fits and their standard errors. Double-click a **By power** row to inspect residuals. |
+| Cascade | Supply beam parameters and σ in the power dialog. A Poisson fit takes precedence over manual σ. Enter 2–5 seeds in X, XX, XXX order, e.g. `1200, 100, 20` ps. Cover the slow decay. **Resolve spectra** fits a separate response per wavelength. **Refine σ** requires three or more powers. |
+
+The preview marks the fit window in blue and the tail in orange. Exclude unmodeled cooling. Zero IRF FWHM disables convolution and requires a fit starting at or after time zero. The cascade folds higher initial populations into the top state. If the excess exceeds 2% at any power, add a state or lower the maximum power. With IRF enabled, plots and CSV show convolved populations. The table reports the initial Poisson probabilities before convolution.
+
+Check sensitivity to the reference and time windows. Standard errors are local estimates conditional on calibration. Subtraction excludes uncertainty in the reference and scaling. For an Auger estimate, use an independent **biexciton** QY or radiative lifetime. The rate is (1 − QYXX)/τXX − kOther or 1/τXX − 1/τᵣ,XX − kOther. A zero other rate assigns all nonradiative losses to Auger. Leave **Total lifetime only** selected if no independent measurement is available.
+
+Use **Export CSV** for settings, data, fits and residuals. Use **Add to project**, close the dialogs and save the `.tas` project. Select the saved entry in the power dialog to rerun it.
 
 ### Fit a kinetics trace
 
