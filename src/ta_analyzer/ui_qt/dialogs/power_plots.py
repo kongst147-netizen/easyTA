@@ -5,6 +5,7 @@ from PySide6 import QtCore, QtWidgets as Q
 
 from ...core import power
 from ...core.analysis_tables import power_fit_curve
+from .analysis_plot import PlotActions, time_value
 from ..plotting import (apply_plot_style, apply_time_axis, linlog_inverse,
                         set_axis_label, transform_time_axes)
 
@@ -24,6 +25,8 @@ class PowerResults(Q.QTabWidget):
         self.time_scale = "linlog"
         graph = Q.QWidget()
         layout = Q.QGridLayout(graph)
+        self.grid = layout
+        self.cross = False
         layout.setContentsMargins(0, 4, 0, 0)
         self.plots = []
         for i, title in enumerate((tr("动力学", "Kinetics"), tr("光谱", "Spectra"),
@@ -35,15 +38,20 @@ class PowerResults(Q.QTabWidget):
             for axis in ("left", "bottom"):
                 plot.getAxis(axis).enableAutoSIPrefix(False)
             plot.setMinimumSize(200, 165)
-            layout.addWidget(plot, i//2, i%2)
+            pos = (0, 2, 3, 1)[i]
+            layout.addWidget(plot, pos//2, pos%2)
             self.plots.append(plot)
-            if i != 2:
-                plot.scene().sigMouseClicked.connect(
-                    lambda event, index=i: self.pick(index, event))
             if i in (0, 3):
                 plot.sigXRangeChanged.connect(
                     lambda _, bounds, item=plot.getPlotItem():
                     apply_time_axis(item, *bounds, self.time_scale, self.spec))
+        self.diagnostics = []
+        for title in [tr("拟合残差", "Fit residuals"), tr("平均激子数", "Mean exciton number")]:
+            plot = pg.PlotWidget(graph)
+            apply_plot_style(plot, spec, boxed=spec["boxed"])
+            plot.setTitle(title, color=spec["text"], size="10pt")
+            plot.hide()
+            self.diagnostics.append(plot)
         self.addTab(graph, tr("四图联动", "Plots"))
         self.table = Q.QTableWidget()
         self.table.setEditTriggers(Q.QAbstractItemView.NoEditTriggers)
@@ -51,22 +59,59 @@ class PowerResults(Q.QTabWidget):
         self.table.setSelectionBehavior(Q.QAbstractItemView.SelectRows)
         self.addTab(self.table, tr("信号、残差与激发密度", "Signal, residuals & excitation"))
 
-    def pick(self, index, event):
-        if event.button() != QtCore.Qt.LeftButton or event.double():
-            return
-        view = self.plots[index].getViewBox()
-        if not view.sceneBoundingRect().contains(event.scenePos()):
-            return
-        value = view.mapSceneToView(event.scenePos()).x()
-        if index != 1 and self.time_scale == "linlog":
-            value = float(linlog_inverse([value])[0])
-        if np.isfinite(value):
-            self.picked.emit("band" if index == 1 else "window", value,
-                             bool(event.modifiers() & QtCore.Qt.ShiftModifier))
+    def change_layout(self, cross):
+        self.cross = cross
+        for plot in self.plots+self.diagnostics:
+            self.grid.removeWidget(plot)
+            plot.hide()
+        if cross:
+            self.grid.addWidget(self.plots[2], 0, 0, 2, 1)
+            self.plots[2].show()
+            for i, plot in enumerate(self.diagnostics):
+                self.grid.addWidget(plot, i, 1)
+                plot.show()
+        else:
+            for i, plot in enumerate(self.plots):
+                pos = (0, 2, 3, 1)[i]
+                self.grid.addWidget(plot, pos//2, pos%2)
+                plot.show()
+        self.grid.setColumnStretch(0, 3 if cross else 2)
+        self.grid.setColumnStretch(1, 2)
+
+    def bind(self, dialog):
+        def options(menu, key):
+            box = dialog.fields[key]
+            for i in range(box.count()):
+                action = menu.addAction(box.itemText(i))
+                action.setCheckable(True)
+                action.setChecked(i == box.currentIndex())
+                action.triggered.connect(lambda checked=False, row=i: box.setCurrentIndex(row))
+            if key == "model":
+                menu.addAction(self.t("开始拟合", "Fit"), dialog.run_fit)
+
+        for i, key in enumerate(("kinetics", "spectrum", "groups", "normalized")):
+            is_band = i == 1
+            which = "band" if is_band else "window"
+            convert = (lambda x: x) if is_band else lambda x: time_value(x, self.time_scale)
+            extra = ("norm", None, "model", "norm")[i]
+            PlotActions(self.plots[i], dialog.app, key, lambda k=key: dialog.copy_table(k),
+                        drag=(lambda a, b, k=which, f=convert: dialog.select_window(k, f(a), f(b))) if i != 2 else None,
+                        click=(lambda x, shift, k=which, f=convert: self.picked.emit(k, f(x), shift)) if i != 2 else None,
+                        extras=(lambda menu, k=extra: options(menu, k)) if extra else None)
+        for plot, key in zip(self.diagnostics, ("residual", "mean_N")):
+            PlotActions(plot, dialog.app, key, lambda k=key: self.diagnostic_table(dialog, k))
+
+    def diagnostic_table(self, dialog, key):
+        table = dialog.copy_table("groups")
+        if not table:
+            return None
+        headers, rows = table
+        idx = next(i for i, name in enumerate(headers) if name.startswith(key))
+        return [headers[0], headers[idx]], ([r[0], r[idx]] for r in rows if r[idx] is not None)
 
     def reset(self):
         self.table.setRowCount(0)
-        for plot in self.plots:
+        for plot in self.plots+self.diagnostics:
             plot.clear()
 
     def labels(self, plot, x, y):
@@ -88,6 +133,10 @@ class PowerResults(Q.QTabWidget):
         response.setLogMode(x=log, y=log)
         delays = transform_time_axes(opts["window"], self.time_scale)
         for plot, bounds in ((kinetics, delays), (normalized, delays), (spectra, opts["band"])):
+            if bounds[0] != bounds[1]:
+                area = pg.LinearRegionItem(bounds, movable=False, pen=None, brush=pg.mkBrush(52, 125, 235, 32))
+                area.setZValue(-5)
+                plot.addItem(area, ignoreBounds=True)
             for pos in set(bounds):
                 pen = pg.mkPen(self.spec["text"], width=1, style=QtCore.Qt.DashLine)
                 plot.addItem(pg.InfiniteLine(pos=pos, pen=pen), ignoreBounds=True)
@@ -136,6 +185,24 @@ class PowerResults(Q.QTabWidget):
             if log:
                 ys[ys <= 0] = np.nan
             response.plot(xs, ys, pen=pg.mkPen(self.spec["text"], width=1.8), connect="finite")
+        if self.cross:
+            residual, occupancy = self.diagnostics
+            self.labels(residual, "µW", unit)
+            self.labels(occupancy, "µW", "⟨N⟩")
+            use = {r["power_uW"]: r.get("mean_N") for r in rows if r["used"] and r.get("mean_N") is not None}
+            residual.addLine(y=0., pen=pg.mkPen(self.spec["text"], style=QtCore.Qt.DashLine))
+            if fit:
+                residual.plot(fit["powers_uW"], np.array(fit["residual"])*1000,
+                              pen=None, symbol="o", symbolBrush=self.spec["palette"][1])
+            if use:
+                occupancy.plot(list(use), list(use.values()), pen=pg.mkPen(self.spec["palette"][0], width=2),
+                               symbol="o", symbolBrush=self.spec["palette"][0])
+            for chart, empty, title, hint in (
+                    (residual, not fit, self.t("拟合残差", "Fit residuals"), self.t("拟合后显示残差", "Fit to view residuals")),
+                    (occupancy, not use, self.t("平均激子数", "Mean exciton number"),
+                     self.t("输入或拟合 σ 后显示 ⟨N⟩", "Enter or fit σ to view ⟨N⟩"))):
+                chart.setTitle(hint if empty else title, color=self.spec["text"], size="10pt")
+                chart.autoRange()
         for plot in self.plots:
             plot.autoRange()
         for plot in (kinetics, normalized):

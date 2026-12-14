@@ -7,6 +7,8 @@ from PySide6 import QtCore, QtGui, QtWidgets as Q
 
 from ...core import analysis_tables as tables, power
 from .copy_data import CopyDataButton
+from .analysis_plot import task_bar, snapped
+from .beam_presets import BeamPresets
 from ..multi_dataset import _gradient
 from ..strings import ui_text
 from .power_plots import PowerResults
@@ -55,9 +57,10 @@ class PowerDialog(Q.QDialog):
         root.addLayout(header)
         header.addWidget(self.button(t("导入 CSV / UFS", "Import CSV / UFS"), self.add_files))
         header.addWidget(self.button(t("加入项目数据", "Add project data"), self.add_project))
-        self.mx_button = self.button(t("多激子 / Auger…", "Multiexciton / Auger…"),
-                                     self.open_multiexciton)
-        header.addWidget(self.mx_button)
+        self.mx_page = None
+        self.tasks = task_bar([t("功率对比", "Compare"), t("吸收截面", "Cross section"),
+                               t("多激子 / Auger", "Multiexciton / Auger")], app._plot_spec())
+        header.insertWidget(0, self.tasks)
         header.addStretch()
         self.history = Q.QComboBox()
         self.history.setMinimumWidth(230)
@@ -66,10 +69,16 @@ class PowerDialog(Q.QDialog):
         header.addWidget(self.history)
         header.addWidget(self.button(t("删除记录", "Delete record"), self.delete_record))
 
+        self.workspace = Q.QStackedWidget()
+        root.addWidget(self.workspace, 1)
+        self.main_page = Q.QWidget()
+        self.workspace.addWidget(self.main_page)
+        root = Q.QVBoxLayout(self.main_page)
+        root.setContentsMargins(0, 0, 0, 0)
         split = Q.QSplitter()
         root.addWidget(split, 1)
         left = Q.QWidget()
-        left.setMinimumWidth(354)
+        left.setMinimumWidth(300)
         col = Q.QVBoxLayout(left)
         col.setContentsMargins(0, 0, 6, 0)
         split.addWidget(left)
@@ -91,18 +100,31 @@ class PowerDialog(Q.QDialog):
         self.table.setMinimumHeight(125)
         self.table.itemChanged.connect(self.edit)
         col.addWidget(self.table, 3)
-        note = Q.QLabel(t("双击修改功率和 T₀。空白功率待确认，可输入 0.2 mW。",
-                          "Edit power or T₀ by double-clicking. Blank powers need review."))
+        note = Q.QLabel(t("双击编辑功率。可输入 0.2 mW 或 200 µW。",
+                          "Double-click to edit power, e.g. 0.2 mW or 200 µW."))
         note.setWordWrap(True)
         col.addWidget(note)
+        self.selection = Q.QFormLayout()
+        self.selection.setFieldGrowthPolicy(Q.QFormLayout.AllNonFixedFieldsGrow)
+        col.addLayout(self.selection)
+        self.advanced = Q.QCheckBox(t("更多设置 · T₀ 与预处理", "More settings · T₀ and processing"))
+        col.addWidget(self.advanced)
         self.tabs = Q.QTabWidget()
-        col.addWidget(self.tabs, 4)
+        col.addWidget(self.tabs, 6)
         self.controls()
         self.results = PowerResults(app._plot_spec(), t)
+        self.results.tabBar().hide()
+        self.results.setDocumentMode(True)
+        self.table_toggle = Q.QCheckBox(t("结果表", "Results table"))
+        self.table_toggle.setToolTip(self.results.tabText(1))
+        self.table_toggle.toggled.connect(lambda checked: self.results.setCurrentIndex(int(checked)))
+        self.results.currentChanged.connect(lambda index: self.table_toggle.setChecked(index == 1))
+        bar.insertWidget(1, self.table_toggle)
         self.results.picked.connect(self.pick)
+        self.results.bind(self)
         split.addWidget(self.results)
         split.setStretchFactor(1, 1)
-        split.setSizes([424, 840])
+        split.setSizes([342, 920])
         self.summary = Q.QLabel()
         self.summary.setTextFormat(QtCore.Qt.PlainText)
         self.summary.setTextInteractionFlags(QtCore.Qt.TextSelectableByMouse)
@@ -131,9 +153,68 @@ class PowerDialog(Q.QDialog):
                                (t("关闭", "Close"), self.close)]:
             button = self.button(text, callback)
             if callback == self.run_fit:
+                self.fit_button = button
                 button.setProperty("primary", True)
             footer.addWidget(button)
+        self.beams = BeamPresets(self)
+        self.beam_form.insertRow(0, self.beams)
+        self.tasks.currentChanged.connect(self.change_task)
+        self.advanced.toggled.connect(self.show_options)
+        self.show_options()
         self.append(datasets)
+
+    def show_options(self):
+        cross = self.tasks.currentIndex() == 1
+        expanded = self.advanced.isChecked()
+        self.table.setColumnHidden(4, not expanded)
+        self.tabs.setVisible(expanded or cross)
+        self.tabs.setTabVisible(0, expanded)
+        self.tabs.setTabVisible(3, expanded)
+        self.tabs.setTabVisible(1, expanded or cross)
+        self.tabs.setTabVisible(2, expanded or cross)
+        if cross and not expanded:
+            self.tabs.setCurrentIndex(2)
+        self.selection.setRowVisible(self.fields["norm"], not cross)
+        self.show_reference()
+
+    def change_task(self, index):
+        if index == 2:
+            if self.mx_page is None:
+                self.mx_page = self.open_multiexciton(embedded=True)
+                if self.mx_page is None:
+                    with QtCore.QSignalBlocker(self.tasks):
+                        self.tasks.setCurrentIndex(int(self.results.cross))
+                    return
+                self.workspace.addWidget(self.mx_page)
+            self.workspace.setCurrentWidget(self.mx_page)
+            return
+        self.workspace.setCurrentWidget(self.main_page)
+        cross = index == 1
+        self.results.change_layout(cross)
+        self.results.setCurrentIndex(0)
+        self.show_options()
+        if cross:
+            self.tabs.setCurrentIndex(2)
+            if not self.fit and self.fields["model"].currentData() == "linear":
+                self.fields["model"].setCurrentIndex(self.fields["model"].findData("poisson"))
+        self.refresh()
+
+    def discard_mx(self):
+        if self.mx_page is None:
+            return
+        child, self.mx_page = self.mx_page, None
+        self.workspace.removeWidget(child)
+        child.done(0)
+        child.deleteLater()
+        if self.tasks.currentIndex() == 2:
+            with QtCore.QSignalBlocker(self.tasks):
+                self.tasks.setCurrentIndex(int(self.results.cross))
+            self.workspace.setCurrentWidget(self.main_page)
+
+    def done(self, code):
+        self.beams.remember()
+        self.discard_mx()
+        super().done(code)
 
     def t(self, zh, en):
         return zh if self.app.lang == "ZH" else en
@@ -189,28 +270,31 @@ class PowerDialog(Q.QDialog):
 
     def controls(self):
         t = self.t
-        self.page(t("提取", "Signal"))
+        self.form = self.selection
         wl, delay = self.app._current_selection_values()
         ds = self.app.data.dataset
         if ds is not None and min(ds.times) <= 1000 <= max(ds.times):
             delay = 1000.
         self.pair("band", t("波长 (nm)", "Band (nm)"), wl, wl)
         self.pair("window", t("延迟 (ps)", "Delay (ps)"), delay, delay)
+        self.page(t("提取", "Signal"))
         self.form.addRow(t("时间轴", "Time axis"), self.field("time_scale", [
             ("linlog", "Lin-Log"), ("linear", "Lin")]))
         self.form.addRow(t("特征", "Feature"), self.field("method", [
             ("mean", t("波段均值", "Band mean")), ("peak", t("绝对峰值（保留符号）", "Signed peak")),
             ("area", t("波长积分", "Spectral integral"))]))
         self.form.addRow(self.field("bleach", True, t("漂白取 −ΔA", "Bleach as −ΔA")))
-        self.form.addRow(t("归一化", "Normalize"), self.field("norm", [
+        self.selection.addRow(t("归一化", "Normalize"), self.field("norm", [
             ("peak", t("绝对峰对应值", "Signed peak")), ("time", t("指定延迟", "At time")),
             ("power", t("功率", "Power"))]))
-        self.form.addRow(t("参考 (ps)", "Reference (ps)"), self.field("ref", delay))
+        self.selection.addRow(t("参考 (ps)", "Reference (ps)"), self.field("ref", delay))
+        self.fields["norm"].currentIndexChanged.connect(self.show_reference)
+        self.show_reference()
         self.hint(t("点击光谱或动力学选点，Shift + 点击扩展区间。两端相同取最近采样点。",
                     "Click a spectrum or trace to pick a sample. Shift-click to extend the interval."))
 
         self.page(t("拟合", "Fit"))
-        self.form.addRow(t("模型", "Model"), self.field("model", [
+        self.selection.addRow(t("模型", "Model"), self.field("model", [
             ("linear", t("线性", "Linear")), ("power", t("幂律", "Power law")),
             ("saturation", t("经验饱和", "Saturation")), ("poisson", t("泊松饱和", "Poisson saturation"))]))
         self.pair("limits", t("读数 (µW)", "Range (µW)"), 0, None)
@@ -221,6 +305,7 @@ class PowerDialog(Q.QDialog):
                     "Poisson requires beam settings. Check σ using neighboring delays."))
 
         self.page(t("光束", "Beam"))
+        self.beam_form = self.form
         self.form.addRow(t("光斑模型", "Profile"), self.field("profile", [
             ("center", t("高斯泵浦中心", "Gaussian center")),
             ("probe", t("高斯探测光加权", "Probe-weighted Gaussian")),
@@ -248,6 +333,10 @@ class PowerDialog(Q.QDialog):
             self.form.addRow(name, self.field(name, 0))
         self.hint(t("沿用项目 chirp 模型 a + b/λ² + c/λ⁴（nm、ps）。最后逐文件减去表中 T₀。处理仅作用于本窗口。",
                     "Project chirp model a + b/λ² + c/λ⁴ (nm, ps). Subtract each T₀ last. Source files are unchanged."))
+
+    def show_reference(self):
+        show = self.tasks.currentIndex() != 1 and self.fields["norm"].currentData() == "time"
+        self.selection.setRowVisible(self.fields["ref"], show)
 
     def read_fields(self):
         result = {}
@@ -373,7 +462,18 @@ class PowerDialog(Q.QDialog):
         lo, hi = sorted((snapped, anchor))
         self.fields[key+"_lo"].setText(str(lo))
         self.fields[key+"_hi"].setText(str(hi))
-        self.tabs.setCurrentIndex(0)
+        if self.advanced.isChecked():
+            self.tabs.setCurrentIndex(0)
+
+    def select_window(self, key, a, b):
+        if not self.entries:
+            return
+        first = self.entries[0]
+        source = self.datasets[first["node"]]
+        axis = source.wavelengths if key == "band" else source.times - (first["shift_ps"] or 0.)
+        lo, hi = snapped(axis, a, b)
+        self.fields[key+"_lo"].setText(str(lo))
+        self.fields[key+"_hi"].setText(str(hi))
 
     def populate(self, rows, colors):
         self.counter.setText(self.t("功率序列", "Power series")+f" · {len(rows)}")
@@ -425,6 +525,7 @@ class PowerDialog(Q.QDialog):
         return self.t(*messages.get(code, messages["number"]))
 
     def invalidate(self, *args, keep_fit=False):
+        self.discard_mx()
         sender = self.sender()
         if not keep_fit and sender not in (self.fields["log"], self.fields["norm"],
                                            self.fields["ref"], self.fields["time_scale"]):
@@ -466,8 +567,15 @@ class PowerDialog(Q.QDialog):
         return rows, traces
 
     def run_fit(self):
+        self.discard_mx()
         self.fit = None
-        return self.refresh(fitting=True)
+        ok = self.refresh(fitting=True)
+        if ok:
+            self.beams.remember()
+        elif self.fields["model"].currentData() == "poisson":
+            self.advanced.setChecked(True)
+            self.tabs.setCurrentIndex(2)
+        return ok
 
     def copy_table(self, key):
         if not self.record:
@@ -478,9 +586,9 @@ class PowerDialog(Q.QDialog):
             return tables.power_fit(self.record, curve=key == "fit")
         return tables.power_curves(self.record, self.copy_traces, key)
 
-    def open_multiexciton(self, _checked=False, *, saved=None):
+    def open_multiexciton(self, _checked=False, *, saved=None, embedded=False):
         from .multiexciton import open_analysis
-        return open_analysis(self, saved)
+        return open_analysis(self, saved, embedded=embedded)
 
     def refresh(self, fitting=False):
         self.timer.stop()
@@ -547,9 +655,12 @@ class PowerDialog(Q.QDialog):
                       for k, v, s in zip(f["labels"], f["params"], f["se"])]
             self.summary.setText(f"{self.fields['model'].currentText()}   ·   {unit}, µW     "
                                  + "     ".join(values) + f"     RMS = {f['rms']:.4g} {unit}")
+        elif self.results.cross:
+            self.summary.setText(t("核对光束参数，选择泊松饱和并拟合，得到吸收截面 σ。",
+                                   "Check beam settings and fit Poisson saturation to estimate σ."))
         else:
-            self.summary.setText(t("○ 单次测量    × 未入选    ◆ 均值 ± SD    ·    归一化仅影响右下图",
-                                   "○ Acquisition    × Excluded    ◆ Mean ± SD    ·    Normalization affects only the lower right plot"))
+            self.summary.setText(t("点击选点，拖选波段或时间窗。    ○ 单次测量    × 未入选    ◆ 均值 ± SD",
+                                   "Click a point or drag a band or delay window.    ○ Acquisition    × Excluded    ◆ Mean ± SD"))
         issues = Counter(r["issue"] for r in rows if r.get("issue"))
         notes.extend(f"{self.issue(k)} × {n}" for k, n in issues.items())
         if omitted:
@@ -602,6 +713,7 @@ class PowerDialog(Q.QDialog):
         except (KeyError, ValueError, TypeError):
             self.status.setText(self.t("记录无效", "Invalid series"))
             return
+        self.discard_mx()
         self.entries, self.datasets = entries, lookup
         for key, w in self.fields.items():
             val = settings[key]
@@ -613,10 +725,16 @@ class PowerDialog(Q.QDialog):
                 else:
                     w.setText(str(val))
         self.fit = None
+        self.beams.edited = False
+        self.beams.choices.setCurrentIndex(0)
+        self.show_reference()
         self.refresh(fitting=bool(record.get("fit")))
         saved = record.get("multiexciton")
         if isinstance(saved, dict):
-            self.open_multiexciton(saved=saved)
+            self.mx_page = self.open_multiexciton(saved=saved, embedded=True)
+            if self.mx_page is not None:
+                self.workspace.addWidget(self.mx_page)
+                self.tasks.setCurrentIndex(2)
 
     def save(self):
         if self.record is None and not self.refresh():

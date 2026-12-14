@@ -2,11 +2,14 @@
 from dataclasses import replace
 
 import numpy as np
+import pyqtgraph as pg
 from PySide6 import QtCore, QtWidgets
 
 from ...core.data import Dataset
 from ..panels.heat import HeatPanel
 from ..state import AppState, RangeState
+from ..plotting import apply_plot_style, set_axis_label
+from .analysis_plot import PlotActions
 
 
 class SpectralResults(QtWidgets.QWidget):
@@ -31,12 +34,81 @@ class SpectralResults(QtWidgets.QWidget):
         self.map.picked.connect(self.map_picked)
         pages.addTab(self, self.key("rows"))
         pages.addTab(self.map, self.key("map"))
+        PlotActions(self.map.plot, dialog.source.app, "residual_map", lambda: dialog.copy_table("residuals"))
+        self.trends = QtWidgets.QWidget()
+        grid = QtWidgets.QGridLayout(self.trends)
+        grid.setContentsMargins(0, 0, 0, 0)
+        self.charts = []
+        self.trend_data = {}
+        for i, name in enumerate(("lifetimes", "amplitudes", "contrast")):
+            chart = pg.PlotWidget()
+            apply_plot_style(chart, dialog.colors, boxed=dialog.colors["boxed"])
+            chart.getAxis("left").enableAutoSIPrefix(False)
+            chart.getAxis("bottom").enableAutoSIPrefix(False)
+            set_axis_label(chart.getPlotItem(), "bottom", "nm", dialog.colors)
+            legend = chart.addLegend(offset=(-8, 6), brush=dialog.colors["legend_bg"])
+            legend.setLabelTextColor(dialog.colors["text"])
+            grid.addWidget(chart, 0 if i == 0 else 1, int(i == 2), 1, 2 if i == 0 else 1)
+            PlotActions(chart, dialog.source.app, name, lambda j=i: self.trend_table(j),
+                        click=self.pick_wavelength)
+            self.charts.append(chart)
+        pages.addTab(self.trends, dialog.source.t("波长依赖", "Spectral trends"))
         self.reset()
+
+    def trend_table(self, index):
+        if index not in self.trend_data:
+            return None
+        labels, columns = self.trend_data[index]
+        return labels, zip(*columns)
+
+    def pick_wavelength(self, x, extend):
+        if self.dialog.series:
+            self.inspect(int(np.argmin(abs(np.asarray(self.dialog.series["wavelengths"])-x))), 0)
+
+    def render_trends(self, series, wl):
+        d = self.dialog
+        t = d.source.t
+        fits = dict(zip(series["wavelengths"], series["results"]))
+        results = [fits.get(w) for w in wl]
+        count = len(next(f for f in results if f)["taus"])
+        label = series["traces"][0]["label"]
+        for i, (title, field, tag) in enumerate((
+                (t("寿命 · 点击查看动力学", "Lifetimes · click to inspect"), "taus", "τ"),
+                (t("分量振幅", "Amplitudes"), "amplitudes", "A"),
+                (t("模型参考时刻的偏振", "Contrast at model reference"), None, label))):
+            chart = self.charts[i]
+            chart.clear()
+            chart.setTitle(title, color=d.colors["text"], size="10pt")
+            set_axis_label(chart.getPlotItem(), "left", "ps" if i == 0 else label, d.colors)
+            headers = ["wavelength_nm"]
+            cols = [wl]
+            for j in range(count if field else 1):
+                y = np.array([(f[field][j] if field else sum(f["amplitudes"])+f["offset"])
+                              if f else np.nan for f in results])
+                color = d.colors["palette"][j]
+                name = f"{tag}{j+1}" if field else label
+                chart.plot(wl, y, name=name, pen=pg.mkPen(color, width=1.6), connect="finite",
+                           symbol="o", symbolSize=5, symbolBrush=color)
+                headers.append(name+("_ps" if i == 0 else ""))
+                cols.append(y)
+                if not i:
+                    se = np.array([f["errors"][j] if f else np.nan for f in results])
+                    valid = np.isfinite(se)
+                    chart.addItem(pg.ErrorBarItem(x=wl[valid], y=y[valid], top=se[valid],
+                                                   bottom=se[valid], pen=pg.mkPen(color)))
+                    headers.append(f"SE{j+1}_ps")
+                    cols.append(se)
+            if i == 2:
+                headers.append("reference_ps")
+                cols.append([f["start"] if f else None for f in results])
+            self.trend_data[i] = headers, cols
+            chart.autoRange()
 
     def reset(self):
         self.residual_data = None
         self.pages.setCurrentIndex(0)
-        for i in (1, 2):
+        self.trend_data.clear()
+        for i in (1, 2, 3):
             self.pages.setTabVisible(i, False)
 
     def inspect(self, index, column):
@@ -54,6 +126,7 @@ class SpectralResults(QtWidgets.QWidget):
             self.table.selectRow(row)
 
     def populate(self, series):
+        self.pages.setTabVisible(3, True)
         self.pages.setTabVisible(1, True)
         self.pages.setTabVisible(2, True)
         d = self.dialog
@@ -87,6 +160,7 @@ class SpectralResults(QtWidgets.QWidget):
         t, wl = d.pair["times"], d.pair["wavelengths"]
         lo, hi = d.fit_band()
         wl = wl[(wl >= lo) & (wl <= hi)]
+        self.render_trends(series, wl)
         use = (t >= d.window[0]) & (t <= d.window[1])
         matrix = np.full((len(wl), int(use.sum())), np.nan)
         by_wl = {value: i for i, value in enumerate(wl)}

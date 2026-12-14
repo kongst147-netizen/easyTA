@@ -8,6 +8,7 @@ from PySide6 import QtCore, QtWidgets as Q
 
 from ...core import analysis_tables as tables, multiexciton as mx
 from .copy_data import CopyDataButton
+from .analysis_plot import PlotActions, snapped, time_value
 from ..plotting import apply_plot_style, apply_time_axis, set_axis_label, transform_time_axes
 from ..multi_dataset import _gradient
 from .power_plots import fmt
@@ -37,7 +38,7 @@ def _worker(job, cancel, signals):
         pass  # Parent already closed.
 
 
-def open_analysis(parent, saved=None):
+def open_analysis(parent, saved=None, *, embedded=False):
     """Re-use processed grids, independently of the static power-plot delay."""
     if parent.timer.isActive():
         parent.refresh()
@@ -79,22 +80,27 @@ def open_analysis(parent, saved=None):
         if sigma is not None and (not isinstance(sigma, (float, int)) or not np.isfinite(sigma) or sigma <= 0):
             parent.status.setText(parent.issue("sigma"))
             return None
-    dialog = MultiexcitonDialog(parent, inputs, nodes, options, sigma)
-    parent.app._polish_dialog(dialog)
-    dialog.show()
+    dialog = MultiexcitonDialog(parent, inputs, nodes, options, sigma, embedded=embedded)
+    if not embedded:
+        parent.app._polish_dialog(dialog)
+        dialog.show()
     if saved is not None:
         dialog.restore(saved)
     return dialog
 
 
 class MultiexcitonDialog(Q.QDialog):
-    def __init__(self, parent, inputs, nodes, options, sigma):
+    def __init__(self, parent, inputs, nodes, options, sigma, *, embedded=False):
         super().__init__(parent)
-        self.setWindowModality(QtCore.Qt.WindowModal)
-        self.setAttribute(QtCore.Qt.WA_DeleteOnClose)
-        self.setWindowFlag(QtCore.Qt.WindowMaximizeButtonHint)
+        if embedded:
+            self.setWindowFlags(QtCore.Qt.Widget)
+        else:
+            self.setWindowModality(QtCore.Qt.WindowModal)
+            self.setAttribute(QtCore.Qt.WA_DeleteOnClose)
+            self.setWindowFlag(QtCore.Qt.WindowMaximizeButtonHint)
         self.setObjectName("multiexciton_dialog")
         self.source = parent
+        self.embedded = embedded
         self.t = t = parent.t
         self.inputs, self.nodes = inputs, nodes
         self.options, self.sigma = options, sigma
@@ -107,7 +113,7 @@ class MultiexcitonDialog(Q.QDialog):
         self.setWindowTitle(t("多激子动力学与 Auger 寿命", "Multiexciton kinetics and Auger lifetime"))
         self.resize(1270, 815)
         layout = Q.QVBoxLayout(self)
-        layout.setContentsMargins(14, 12, 14, 12)
+        layout.setContentsMargins(0, 4, 0, 0) if embedded else layout.setContentsMargins(14, 12, 14, 12)
         bar = Q.QHBoxLayout()
         layout.addLayout(bar)
         band = "–".join(dict.fromkeys(fmt(v) for v in options["band"]))
@@ -158,6 +164,9 @@ class MultiexcitonDialog(Q.QDialog):
                     lambda _, bounds, item=plot.getPlotItem():
                     apply_time_axis(item, *bounds, self.time_scale(), self.spec))
             self.plots.append(plot)
+            PlotActions(plot, parent.app, ("reference", "kinetics", "residual", "states")[i],
+                        lambda j=i: self.plot_data(j),
+                        drag=self.drag_bounds if i < 3 else None)
             grid.addWidget(plot, i//2, i%2)
         self.pages.addTab(canvas, t("动力学与残差", "Kinetics and residuals"))
         self.table = Q.QTableWidget()
@@ -188,7 +197,7 @@ class MultiexcitonDialog(Q.QDialog):
         self.fit_button = parent.button(t("开始拟合", "Fit"), self.start)
         self.fit_button.setProperty("primary", True)
         for button in (self.export_button, self.save_button, self.fit_button,
-                       parent.button(t("关闭", "Close"), self.close)):
+                       parent.button(t("关闭", "Close"), parent.close if embedded else self.close)):
             bottom.addWidget(button)
         self.preview_key = None
         self.preview_timer = QtCore.QTimer(self)
@@ -248,15 +257,22 @@ class MultiexcitonDialog(Q.QDialog):
         items = [(v, f"{v:g} µW") for v in self.powers]
         add(t("低功率参考", "Reference"), self.field("reference", items))
         add(t("目标功率", "Target"), self.field("target", items[1:]))
+        self.drag_choice = Q.QComboBox()
+        self.drag_choice.addItem(t("拖选长尾", "Select tail"), "tail")
+        self.drag_choice.addItem(t("拖选拟合窗", "Select fit window"), "window")
+        add(t("图上拖动", "Drag to"), self.drag_choice)
         self.tail = self.bounds("tail", t("长尾 (ps)", "Tail (ps)"), tail, end)
-        add(t("比例微调 ×", "Scale ×"), self.field("factor", 1))
         self.bounds("window", t("拟合 (ps)", "Fit (ps)"), start, stop)
         self.default_ends = (self.fields["window_hi"].text(), str(end))
         self.fields["mode"].currentIndexChanged.connect(self.update_end)
-        add(t("时间零点 (ps)", "Zero (ps)"), self.field("zero", 0))
-        add("IRF FWHM (ps)", self.field("fwhm", 0))
         self.explain = self.label("")
         add(self.explain)
+        self.advanced = Q.QCheckBox(t("高级设置 · IRF 与模型", "Advanced · IRF and model"))
+        self.advanced.toggled.connect(self.show_options)
+        add(self.advanced)
+        add(t("比例微调 ×", "Scale ×"), self.field("factor", 1))
+        add(t("时间零点 (ps)", "Zero (ps)"), self.field("zero", 0))
+        add("IRF FWHM (ps)", self.field("fwhm", 0))
         add(t("初值 (ps)", "Seeds (ps)"), self.field("seeds", "1000, 100, 20"))
         add(t("逐波长联合", "Resolve spectra"), self.field("spectral", False))
         add(t("联合优化 σ", "Refine σ"), self.field("refine", False))
@@ -268,8 +284,59 @@ class MultiexcitonDialog(Q.QDialog):
         add("QY (0–1)", self.field("qy", ""))
         add("τᵣ,XX (ps)", self.field("radiative_ps", ""))
         add(t("其他速率 (ps⁻¹)", "Other rate (ps⁻¹)"), self.field("other_rate", 0))
-        add(self.label(t("仅使用双激子的独立测量。其他速率为 0 时假设非辐射损失全部来自 Auger。",
-                         "Use independent XX data. Zero other rate assigns all nonradiative losses to Auger.")))
+        self.warning = self.label(t("其他速率为 0 时假设非辐射损失全部来自 Auger。",
+                                    "Zero other rate assigns all nonradiative losses to Auger."))
+        add(self.warning)
+
+    def show_options(self):
+        cascade = self.mode() == "cascade"
+        more = self.advanced.isChecked()
+        self.form.setRowVisible(self.drag_choice, not cascade)
+        for key in ("zero", "fwhm", "factor", "seeds", "spectral", "refine"):
+            relevant = (cascade if key in ("seeds", "spectral", "refine")
+                        else not cascade if key == "factor" else True)
+            self.form.setRowVisible(self.fields[key], relevant and more)
+        self.form.setRowVisible(self.warning, self.fields["branch"].currentData() != "off")
+
+    def drag_bounds(self, a, b):
+        if self.cancel_event is not None:
+            return
+        key = "window" if self.mode() == "cascade" else self.drag_choice.currentData()
+        axis = self.preview_series["times"] if self.preview_key else self.inputs[0][2][1]-self.inputs[0][1]
+        lo, hi = snapped(axis, time_value(a, self.time_scale()), time_value(b, self.time_scale()))
+        if hi > lo:
+            self.fields[key+"_lo"].setText(str(lo))
+            self.fields[key+"_hi"].setText(str(hi))
+
+    def plot_data(self, index):
+        if not self.result:
+            if index != 0 or self.preview_key is None:
+                return None
+            s = self.preview_series
+            return (["delay_ps"]+[f"{p:g} µW (mOD)" for p in s["powers"]],
+                    zip(s["times"], *[row[:, 0]*1000 for row in s["data"]]))
+        r = self.result
+        i = self.inspect.currentIndex()
+        if index == 3:
+            if "spectra" in r:
+                if len(r["wl"]) == 1:
+                    return ["occupancy", "response_mOD"], enumerate(1000*r["spectra"][:, 0], 1)
+                return self.copy_table("spectra")
+            return (["power_uW", "tau_XX_ps", "SE_ps", "shared_ps"],
+                    ([row["power_uW"], row["tau_ps"], row["se_ps"], r["summary"]["tau_xx"]]
+                     for row in r["summary"]["rows"]))
+        if index == 0:
+            if "spectra" in r:
+                prefix = "IRF_P_" if self.opts["fwhm"] else "P_"
+                return (["delay_ps"]+[prefix+"X"*(j+1) for j in range(len(r["spectra"]))],
+                        zip(r["times"], *r["populations"][i].T))
+            return ["delay_ps", "target_mOD", "scaled_reference_mOD"], zip(
+                r["times"], 1000*r["raw"][i], 1000*r["scaled"][i])
+        key = (i, slice(None), self.wavelength.currentIndex()) if "spectra" in r else i
+        if index == 2:
+            return ["delay_ps", "residual_mOD"], zip(r["times"], 1000*r["residual"][key])
+        return ["delay_ps", "signal_mOD", "fit_mOD"], zip(
+            r["times"], 1000*r["signal"][key], 1000*r["model"][key])
 
     def mode(self):
         return self.fields["mode"].currentData()
@@ -288,6 +355,7 @@ class MultiexcitonDialog(Q.QDialog):
         t = self.t
         key = (self.mode(), self.fields["reference"].currentData(), self.fields["target"].currentData())
         if key != self.preview_key:
+            self.preview_key = None
             try:
                 selected = mx.select_inputs(self.inputs, *key)
                 self.preview_series = mx.collect(selected, self.options["band"])
@@ -353,9 +421,10 @@ class MultiexcitonDialog(Q.QDialog):
                                  radiative_ps=branch == "radiative_ps", other_rate=branch != "off").items():
             self.form.setRowVisible(self.fields[key], visible)
         t = self.t
+        self.show_options()
         if cascade:
-            text = t("依次输入 X、XX、XXX 等 2–5 个寿命初值。拟合原始 ΔA。须在功率窗口提供光束参数和 σ。",
-                     "Enter 2–5 lifetimes in X, XX, XXX… order. Fit raw ΔA using beam settings and σ from the parent.")
+            text = t("拖选拟合时间。默认拟合 X、XX、XXX。高级设置可填 2–5 个寿命初值。请先在吸收截面页设置光路和 σ。",
+                     "Drag to set the fit window. Default X, XX, XXX. Enter 2–5 seeds in Advanced. Set beam and σ in Cross section first.")
         else:
             text = t("长尾匹配后，用目标减去缩放的参考。长尾应在拟合窗之后。共享模式使用所有高于参考的入选功率。",
                      "Subtract the scaled reference. Place the tail after the fit window. Shared mode uses all selected powers above reference.")
@@ -410,6 +479,7 @@ class MultiexcitonDialog(Q.QDialog):
                         w.setChecked(bool(val))
                     else:
                         w.setText(str(val))
+            self.advanced.setChecked(True)
             self.invalidate()
             self.start()
         except (KeyError, ValueError, TypeError):
@@ -662,6 +732,12 @@ class MultiexcitonDialog(Q.QDialog):
             return False
         self.status.setText(self.t("已导出", "Exported"))
         return True
+
+    def reject(self):
+        if self.embedded:
+            self.source.tasks.setCurrentIndex(int(self.source.results.cross))
+        else:
+            super().reject()
 
     def done(self, code):
         self.closed = True

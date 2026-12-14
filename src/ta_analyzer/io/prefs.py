@@ -27,6 +27,7 @@ ALLOWED_PREFS_KEYS = frozenset({
     "plot_style",
     "show_legends",
     "onboarding_seen",
+    "power_beams",
     "last_open_dir",
     "last_project_dir",
     "last_export_dir",
@@ -169,6 +170,26 @@ def _sanitize_cmap(raw):
 
 def _sanitize_pref_value(key, val):
     """Validate one whitelisted preference field; return (accepted, clean_value)."""
+    if key == "power_beams":
+        if not isinstance(val, dict):
+            return False, None
+        allowed = {"profile", "meter", "wavelength_nm", "hz", "pump_um",
+                   "probe_um", "transmission", "duty"}
+        valid = {}
+        for name, config in val.items():
+            if (not isinstance(name, str) or not 0 < len(name) <= 60
+                    or not isinstance(config, dict) or set(config) != allowed
+                    or config["profile"] not in ("uniform", "center", "probe")
+                    or config["meter"] not in ("before", "after")):
+                continue
+            try:
+                if all(isinstance(v, str) and len(v) <= 40 and
+                       (not v or math.isfinite(float(v)))
+                       for k, v in config.items() if k not in ("profile", "meter")):
+                    valid[name] = dict(config)
+            except (ValueError, OverflowError):
+                continue
+        return True, valid
     if key == "prefs_version":
         return (True, PREFS_VERSION)
     if key == "theme":

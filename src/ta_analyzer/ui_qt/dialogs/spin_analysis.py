@@ -7,6 +7,7 @@ from PySide6 import QtCore, QtWidgets
 
 from ...core import analysis_tables as tables, spin
 from .copy_data import CopyDataButton
+from .analysis_plot import PlotActions, snapped
 from ...core.spin_models import estimate_shift
 from .spin_spectrum import SpectralResults
 from ...core.ops.difference import prepare_pair
@@ -35,11 +36,15 @@ def _worker(job, stopped, signals):
         result = _compute(job, stopped)
     except Exception:
         result = None, "bad_fit"
-    signals.done.emit(*result)
+    try:
+        signals.done.emit(*result)
+    except RuntimeError:
+        pass  # The containing analysis page has closed.
 
 
 class SpinAnalysisDialog(DialogBase):
-    def __init__(self, parent):
+    def __init__(self, parent, *, embedded=False):
+        self.embedded = embedded
         self.source = parent
         self.text_for = parent.tools.tr_key
         self.params = dict(parent._applied_scales)
@@ -62,13 +67,19 @@ class SpinAnalysisDialog(DialogBase):
                          f"    ·    Y = {b:.7g} × {names[1]}", minsize=(920, 660))
         self.setObjectName("spin_analysis")
         self.resize(1090, 740)
+        if embedded:
+            self.setWindowFlags(QtCore.Qt.Widget)
+            self.setMinimumSize(0, 0)
+            self.layout().setContentsMargins(0, 0, 0, 0)
+            self.title_label.hide()
+            self.subtitle_label.hide()
         self.timer = QtCore.QTimer(self, singleShot=True, interval=110)
         self.timer.timeout.connect(self.refresh)
         row = QtWidgets.QHBoxLayout()
         self.body_layout.addLayout(row, 1)
         row.setSpacing(22)
         self.controls = QtWidgets.QTabWidget()
-        self.controls.setFixedWidth(340)
+        self.controls.setFixedWidth(307)
         from ..theme import PALETTES
         palette = PALETTES[parent.app.theme_mode]
         self.setStyleSheet("""
@@ -102,6 +113,10 @@ class SpinAnalysisDialog(DialogBase):
                                     "linear": "r"}[self.mode], 3)
         self.residual = self._plot(self.text_for("spin_residual"), 2)
         self.residual.hide()
+        for index, chart in enumerate((self.channels, self.contrast, self.residual)):
+            PlotActions(chart, parent.app, ("channels", "contrast", "residual")[index],
+                        lambda i=index: self.plot_data(i),
+                        drag=lambda a, b, i=index: self.drag_region(i, a, b))
         self.summary = QtWidgets.QLabel()
         self.summary.setWordWrap(True)
         self.summary.setMinimumHeight(34)
@@ -124,6 +139,40 @@ class SpinAnalysisDialog(DialogBase):
         ], table=self.spectral.table, table_key="parameters")
         self._button_layout.insertWidget(1, self.copy_button)
         self.refresh()
+
+    def cancel(self):
+        if self.embedded:
+            self.source.tasks.setCurrentIndex(0)
+            self.source.discard_spectral_page()
+        else:
+            super().cancel()
+
+    def drag_region(self, index, a, b):
+        if self._cancel is not None or not self.trace:
+            return
+        lo, hi = snapped(self.trace["times"], a, b)
+        if hi <= lo:
+            return
+        if index == 0:
+            if hi >= 0:
+                self.set_status(self.key("base"))
+                return
+            self.pre_lo.setValue(lo)
+            self.pre_hi.setValue(hi)
+        elif self.ratio:
+            self.window_lo.setValue(lo)
+            self.window_hi.setValue(hi)
+
+    def plot_data(self, index):
+        tr = self.trace
+        if not tr:
+            return None
+        if index == 0:
+            return ["delay_ps", "X_mOD", "Y_mOD"], zip(tr["times"], tr["x"]*1000, tr["y"]*1000)
+        if index == 2:
+            return (["delay_ps", "residual_"+tr["label"]],
+                    zip(tr["times"], self.fit["residual"])) if self.fit else None
+        return self.copy_table("current")
 
     def _label(self, text, bold=False):
         label = QtWidgets.QLabel(text)
@@ -230,6 +279,9 @@ class SpinAnalysisDialog(DialogBase):
             self._label(key("fit_range"), True)
             self._row(self.window_lo, self.window_hi)
             self.left.addWidget(self.components)
+            self.advanced = QtWidgets.QCheckBox(parent.t("高级设置 · 初值、平台与 IRF", "Advanced · seeds, offset and IRF"))
+            self.left.addWidget(self.advanced)
+            self.advanced.toggled.connect(self.model_controls)
             self.left.addWidget(self.seeds)
             self.left.addWidget(self.offset)
             self.left.addSpacing(5)
@@ -259,6 +311,9 @@ class SpinAnalysisDialog(DialogBase):
 
     def model_controls(self):
         multi = self.scope.currentIndex() != 0
+        more = self.advanced.isChecked()
+        for element in (self.seeds, self.offset, self.irf, self.irf_width):
+            element.setVisible(more)
         for element in (self.wl_lo, self.wl_hi, self.band_label):
             element.setVisible(multi)
         enabled = self.irf.isChecked()
@@ -266,7 +321,7 @@ class SpinAnalysisDialog(DialogBase):
         self.irf_width.setEnabled(enabled)
         for widget in (self.center_label, self.center, self.pop_label, self.population,
                        self.irf_tip):
-            widget.setVisible(enabled)
+            widget.setVisible(more and enabled)
 
     def auto_align(self):
         try:
@@ -529,6 +584,8 @@ class SpinAnalysisDialog(DialogBase):
             with QtCore.QSignalBlocker(self.inspect):
                 self.inspect.setCurrentIndex(nearest)
             self.select_row(nearest)
+            if self.embedded:
+                self.pages.setCurrentIndex(3)
         else:
             self.fit = result
             self.show_result()
@@ -625,7 +682,20 @@ class SpinAnalysisDialog(DialogBase):
         if self.scope.currentIndex() and not self.series:
             record["preview_band_nm"] = list(self.preview_band)
         self.source.apply_analysis(self.pair, record)
-        self.cancel()
+        if self.fit and not self.series:
+            view = self.source.overview
+            for widget, value in zip(view.bounds, self.window):
+                with QtCore.QSignalBlocker(widget):
+                    widget.setMinimum(min(0., value))
+                    widget.setValue(value)
+            with QtCore.QSignalBlocker(view.components):
+                view.components.setCurrentIndex(len(self.fit["taus"])-1)
+            view.trace, view.fit = self.trace, self.fit
+            view.draw()
+        if self.embedded:
+            self.source.tasks.setCurrentIndex(0)
+        else:
+            self.cancel()
 
     def _cleanup(self):
         self._closed = True

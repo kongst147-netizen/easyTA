@@ -84,10 +84,14 @@ For one point per power, choose **By power, fit and residuals**. This combines r
 
 ### Difference and polarization
 
+**Kinetics** opens with four linked plots. Drag across the spectrum to select a band, the difference trace to average a time window, or the channel traces to mark a common tail for calibration. In circular or linear mode, drag over P or r to select the fit window and click **Fit**. Check the residuals and reference time. Right-click a plot to copy data, save PNG or send data to Origin.
+
+Use **Maps** for rectangular calibration regions and sensitivity checks. **Wavelength dependence** plots lifetimes, amplitudes and contrast at the model reference time. Click a point to inspect its trace. Choose independent fits to examine lifetime variation across wavelengths.
+
 1. Select two files with `Ctrl`, then right-click **Difference & Polarization**. The default is `aA − bB`. Check the file names. Use Co then Cross for circular TA, parallel then perpendicular for linear TA. **Swap A/B** resets gains and windows and uses the new A grid. Grid alignment does not correct time zero or chirp.
 2. If the two signals should coincide in a particular late-time bleach region, choose **Draw ROI** and drag on any map or **Enter limits** in nm and ps. Pick **Ratio of means** or **Least squares**, then **Calibrate B**. Skip calibration if the difference may persist. The footer shows the number of paired samples and residual statistics.
 3. Type gains or fine-tune with the wheel, arrow keys or B slider. **Sensitivity** switches to difference kinetics and compares b with two variations (default ±1%, preview only). **Profiles** sets wavelength and delay windows.
-4. With `X = aA` and `Y = bB`, select difference, sum or average. Circular TA adds `P = (X − Y)/(X + Y)`. Linear TA adds `r = (X − Y)/(X + 2Y)` and the isotropic signal `(X + 2Y)/3`. P and r are dimensionless. Absolute denominators at or below the cutoff are masked. Adjust the default of 0 mOD to match the noise level. Window profiles average both channels on paired samples before forming the ratio.
+4. With `X = aA` and `Y = bB`, select difference, sum or average. Circular TA adds `P = (X − Y)/(X + Y)`. Linear TA adds `r = (X − Y)/(X + 2Y)` and the isotropic signal `(X + 2Y)/3`. P and r are dimensionless. Absolute denominators at or below the cutoff are masked. Auto 3σ uses the selected band's pre-pump denominator noise as a common cutoff. With fewer than three valid pairs it falls back to 0 mOD with a warning. Uncheck Auto to enter a cutoff. Window profiles average both channels on paired samples before forming the ratio.
 5. **Add Result to Project** adds the full output matrix. Save a `.tas` project to retain provenance and final gains. CSV preserves numeric values only. Reimporting it will not identify P or r.
 
 ### Relative time zero, noise and polarization decay
@@ -121,18 +125,20 @@ Spectral fitting requires at least two usable wavelengths. Double-click a **Life
 
 ### Power dependence
 
+Use **Compare** to check the original and normalized kinetics above the spectra and power response. Drag on a trace or spectrum to select a time or wavelength range. Use **Cross section** to check the beam, fit Poisson saturation and inspect residuals and ⟨N⟩. Named beam setups and the last valid setup exclude sample σ. **Multiexciton / Auger** uses the selected powers and band. Right-click a plot to copy data, save PNG or send data to Origin.
+
 1. Multi-select a power series and right-click **Power Dependence**, or open **Analysis → Power Dependence** and import CSV or UFS files. Without a multi-selection the dialog includes all project ΔA datasets. Removing a row leaves the source untouched.
 2. Check the power column. Double-click to enter a meter reading such as `0.2 mW` or `200` (µW). Resolve blank or ambiguous powers. **Show** controls visibility of individual traces and points. **Use** controls inclusion in group statistics and fitting.
-3. In **Process**, optionally subtract a common raw-delay background and apply chirp coefficients. The per-file T₀ is subtracted last. Avoid applying corrections twice.
-4. For a 1 ns bleach, set both delay bounds to 1000 ps, choose a band and enable **Bleach as −ΔA**. Click a trace or spectrum to pick a delay or wavelength. Shift-click to extend the interval. Single points use the nearest sample within coverage. Windows use enclosed samples without extrapolation. Check actual ranges in the table. The time-averaged spectrum provides the band mean, signed peak of greatest magnitude or wavelength integral.
-5. In **Fit**, select at least three distinct meter readings. Check the low-power linear range before fitting saturation. Each group mean has equal weight. Error bars show sample standard deviations across replicates. Log–log display hides nonpositive values without changing the linear-space fit. Normalization affects only the lower right plot.
+3. Under **More settings → Process**, optionally subtract a common raw-delay background and apply chirp coefficients. The per-file T₀ is subtracted last. Avoid applying corrections twice.
+4. For a 1 ns bleach, set both delay bounds to 1000 ps, choose a band and check **Bleach as −ΔA** under **More settings → Signal**. Click a trace or spectrum to pick a delay or wavelength. Shift-click to extend the interval. Single points use the nearest sample within coverage. Windows use enclosed samples without extrapolation. Check actual ranges in the table. The time-averaged spectrum provides the band mean, signed peak of greatest magnitude or wavelength integral.
+5. In **Fit**, select at least three distinct meter readings. Check the low-power linear range before fitting saturation. Each group mean has equal weight. Error bars show sample standard deviations across replicates. Log–log display hides nonpositive values without changing the linear-space fit. Normalization affects only the upper right plot.
 6. **Saturation** returns P₀ directly. **Poisson saturation** requires pump wavelength, pulse rate, radius and transmission in **Beam**. Use the duty fraction only for an uncorrected reading that includes chopper off time. Enter 1/e² intensity radii for Gaussian beams. Probe weighting averages local excitation probabilities over concentric circular beams.
-7. Inspect the **Signal, residuals & excitation** table. A manual or fitted σ enables ⟨N⟩ and Poisson probabilities. P(≥2) includes P(2). Check that the signal tracks the fraction excited at least once and compare σ in adjacent delay windows. Local standard errors exclude calibration and model uncertainties.
+7. Inspect the **Results table**. A manual or fitted σ enables ⟨N⟩ and Poisson probabilities. P(≥2) includes P(2). Check that the signal tracks the fraction excited at least once and compare σ in adjacent delay windows. Local standard errors exclude calibration and model uncertainties.
 8. **Export CSV** writes a JSON comment followed by per-file data and group statistics. Plots use mOD, fits and CSV use OD, and spectral integrals include a factor of nm. Click **Add to project**, close the dialog and save the `.tas` file. Select a saved series at the top to recompute it from the sources.
 
 ### Multiexciton kinetics and Auger lifetime
 
-Set the band and power limits, include the positive powers to analyze and open **Multiexciton / Auger…**. The dialog uses signed ΔA traces after background, chirp and per-file T₀ corrections. It averages repeats at each power and uses the band mean by default. The scalar delay, bleach sign and display normalization do not affect this fit.
+Set the band and power limits, include the positive powers to analyze and open **Multiexciton / Auger**. The dialog uses signed ΔA traces after background, chirp and per-file T₀ corrections. It averages repeats at each power and uses the band mean by default. The scalar delay, bleach sign and display normalization do not affect this fit.
 
 | Mode | Procedure |
 | --- | --- |

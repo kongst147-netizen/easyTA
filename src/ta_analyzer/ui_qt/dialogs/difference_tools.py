@@ -69,12 +69,9 @@ class PairTools(QtWidgets.QWidget):
         self.mode.setObjectName("diff_mode")
         for key in pol.ROLES:
             self.mode.addItem(self.tr_key(key), key)
-        top.addWidget(self.mode)
-        top.addWidget(dialog.swap_btn)
         self.output = QtWidgets.QComboBox()
         self.output.setObjectName("diff_output")
         self.output.setSizeAdjustPolicy(QtWidgets.QComboBox.AdjustToContents)
-        top.addWidget(self.output)
         self.threshold = QtWidgets.QDoubleSpinBox()
         self.threshold.setDecimals(6)
         self.threshold.setRange(0, 1e6)
@@ -91,7 +88,7 @@ class PairTools(QtWidgets.QWidget):
             menu.addAction(self.tr_key(axis),
                            lambda _checked=False, k=axis: self.choose_interval(k))
         self.profile_menu.setMenu(menu)
-        top.addWidget(self.profile_menu)
+        top.insertWidget(0, self.profile_menu)
         top.addStretch()
         self.sensitivity = QtWidgets.QCheckBox(self.tr_key("sensitivity"))
         self.sensitivity.setToolTip(self.tr_key("sensitivity_hint"))
@@ -214,6 +211,8 @@ class PairTools(QtWidgets.QWidget):
             self.output.clear()
             for key in pol.OUTPUTS[mode]:
                 self.output.addItem(self.tr_key(key), key)
+            if mode != "normal":
+                self.output.setCurrentIndex(self.output.findData("polarization" if mode == "circular" else "anisotropy"))
         self.calibration = None
         self.output_changed()
 

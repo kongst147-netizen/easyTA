@@ -10,6 +10,8 @@ from PySide6 import QtCore, QtWidgets
 from ...core.data import Dataset
 from ...core import analysis_tables as tables
 from .copy_data import CopyDataButton
+from .analysis_plot import PlotActions, task_bar
+from .pair_overview import PairOverview
 from ...core.ops.difference import prepare_pair, result_from_pair
 from ...core.pipeline import dataset_from_op_result
 from .. import icons
@@ -157,6 +159,19 @@ class ScaledDifferenceDialog(DialogBase):
         self._state.data.wl_idx = int(np.argmin(np.abs(self._wavelengths - wavelength)))
         self._state.data.t_idx = int(np.argmin(np.abs(self._times - delay)))
 
+        self.title_label.hide()
+        self.subtitle_label.hide()
+        self.nav = QtWidgets.QHBoxLayout()
+        self.body_layout.addLayout(self.nav)
+        self.tasks = task_bar([self.t("动力学分析", "Kinetics"), self.t("二维分析", "Maps"),
+                               self.t("波长依赖", "Wavelength dependence")], self._colors)
+        self.nav.addWidget(self.tasks)
+        self.nav.addStretch()
+        self.pages = QtWidgets.QStackedWidget()
+        self.body_layout.addWidget(self.pages, 1)
+        self.maps_page = QtWidgets.QWidget()
+        maps_layout = QtWidgets.QVBoxLayout(self.maps_page)
+        maps_layout.setContentsMargins(0, 0, 0, 0)
         grid = QtWidgets.QGridLayout()
         grid.setSpacing(10)
         grid.setColumnStretch(0, 2)
@@ -164,7 +179,7 @@ class ScaledDifferenceDialog(DialogBase):
         grid.setColumnStretch(2, 3)
         grid.setRowStretch(0, 1)
         grid.setRowStretch(1, 1)
-        self.body_layout.addLayout(grid, 1)
+        maps_layout.addLayout(grid, 1)
 
         self._maps = tuple(PairHeat(self.body, lang=app.lang, show_overlays=False)
                            for _ in range(3))
@@ -189,7 +204,10 @@ class ScaledDifferenceDialog(DialogBase):
                                ui_text(lang, "diff_scale_b"), self.scale_b_edit)
         self.channel_titles = title_a, title_b
         self.tools = PairTools(self)
-        self.body_layout.insertWidget(0, self.tools)
+        maps_layout.insertWidget(0, self.tools)
+        self.output_label = QtWidgets.QLabel(self.t("项目输出", "Output"))
+        for control in (self.tools.mode, self.swap_btn, self.output_label, self.tools.output):
+            self.nav.addWidget(control)
         card_b.layout().itemAt(2).layout().insertWidget(0, self.tools.slider, 1)
         card_a.layout().itemAt(2).layout().insertWidget(0, self.tools.step)
         card_a.layout().itemAt(2).layout().insertStretch(1, 1)
@@ -226,13 +244,77 @@ class ScaledDifferenceDialog(DialogBase):
         self.footer_buttons[add_btn_label].setToolTip(
             ui_text(lang, "diff_add_tip"))
         self.copy_button = CopyDataButton(self, lang, self.copy_table, [
-            ("kinetics", "当前动力学", "Current kinetics"),
-            ("spectrum", "当前光谱", "Current spectrum"),
+            ("overview", "双通道、差分与拟合", "Channels, difference and fit"),
+            ("lifetimes", "寿命、振幅与标准误", "Lifetimes, amplitudes and SE"),
+            ("spectra", "双通道与差分光谱", "Channel and difference spectra"),
+            ("kinetics", "项目输出 · 动力学", "Output kinetics"),
+            ("spectrum", "项目输出 · 光谱", "Output spectrum"),
             ("matrix", "完整结果矩阵", "Full result matrix"),
         ])
         self._button_layout.insertWidget(1, self.copy_button)
+        self.copy_button.choices["lifetimes"].setEnabled(False)
 
+        self.overview = PairOverview(self)
+        self.pages.addWidget(self.overview)
+        self.pages.addWidget(self.maps_page)
+        self.spectral_page = None
+        self.tasks.currentChanged.connect(self.change_task)
+        self.tools.mode.currentIndexChanged.connect(self.mode_changed)
+        self.tools.region_btn.toggled.connect(lambda on: self.tasks.setCurrentIndex(1) if on else None)
+        self.mode_changed()
+        self.change_task(0)
+        for plot, key in ((self.spectrum_plot, "spectrum"), (self.kinetics_plot, "kinetics")):
+            PlotActions(plot, app, key, lambda k=key: self.copy_table(k))
+        for index, panel in enumerate(self._maps):
+            PlotActions(panel.plot, app, ("channel_A", "channel_B", "output")[index],
+                        lambda i=index: self.map_table(i))
         self._render_channels()
+
+    def t(self, zh, en):
+        return zh if self._lang == "ZH" else en
+
+    def mode_changed(self):
+        active = self.tools.mode.currentData() != "normal"
+        self.tasks.setTabEnabled(2, active)
+        self.tasks.setTabToolTip(2, "" if active else self.t("请先选圆偏振或线偏振", "Select circular or linear polarization"))
+
+    def map_table(self, index):
+        if index == 2:
+            return self.copy_table("matrix")
+        scale = self._state.view.unit_scale
+        return tables.matrix(self._wavelengths, self._times, self._pair[("data_a", "data_b")[index]],
+                             "mOD" if scale == 1000 else "OD", scale)
+
+    def discard_spectral_page(self):
+        page, self.spectral_page = self.spectral_page, None
+        if page is not None:
+            self.pages.removeWidget(page)
+            page._cleanup()
+            page.deleteLater()
+
+    def change_task(self, index):
+        if index == 2:
+            if self.update_difference(quiet=True) is None or self.tools.mode.currentData() == "normal":
+                self.tasks.setCurrentIndex(0)
+                return
+            if self.spectral_page is None:
+                from .spin_analysis import SpinAnalysisDialog
+                page = self.spectral_page = SpinAnalysisDialog(self, embedded=True)
+                page.scope.setCurrentIndex(2)
+                page.controls.setCurrentIndex(1)
+                self.init_fit_controls(page)
+                self.pages.addWidget(page)
+        elif self.spectral_page is not None and self.spectral_page.series is None:
+            self.discard_spectral_page()
+        self.pages.setCurrentIndex(index)
+        self._footer.setVisible(index != 2)
+        for w in (self.tools.mode, self.swap_btn, self.output_label, self.tools.output):
+            w.setEnabled(index != 2)
+        self.footer_buttons[ui_text(self._lang, "diff_update_btn")].setVisible(index == 1)
+        if index != 1:
+            self.tools.disarm()
+        if index == 0 and self._applied_scales:
+            self.overview.refresh()
 
     def copy_table(self, key):
         try:
@@ -242,6 +324,13 @@ class ScaledDifferenceDialog(DialogBase):
             return None
         if (dirty or self._result is None) and self.update_difference(quiet=True) is None:
             return None
+        view = self.overview
+        if key == "overview":
+            return tables.spin_curves(view.trace, view.fit) if view.trace else None
+        if key == "lifetimes":
+            return tables.spin_parameters(None, view.fit, self.tools.current_band())
+        if key == "spectra":
+            return view.data(3)
         scale = self._state.view.unit_scale
         ratio = self._result["ratio_label"]
         unit = ratio or ("mOD" if scale == 1000 else "OD")
@@ -262,15 +351,24 @@ class ScaledDifferenceDialog(DialogBase):
                 columns.append(values)
         return headers, zip(*columns)
 
+    def init_fit_controls(self, dialog):
+        dialog.components.setCurrentIndex(self.overview.components.currentIndex())
+        for w, value in zip((dialog.window_lo, dialog.window_hi), self.overview.fit_window()):
+            w.setValue(value)
+        dialog.refresh()
+
     def open_analysis(self):
         from .spin_analysis import SpinAnalysisDialog
         if self.update_difference() is None:
             return None
         dialog = SpinAnalysisDialog(self)
+        if self.tasks.currentIndex() == 0 and dialog.ratio:
+            self.init_fit_controls(dialog)
         dialog.setWindowModality(QtCore.Qt.WindowModal)
         return dialog.show()
 
     def apply_analysis(self, pair, record):
+        self.overview.invalidate_fit()
         zoom = self.preview_a._zoom_limits
         if pair["t0_b_ps"] != self._pair["t0_b_ps"]:
             self.tools.calibration = None
@@ -281,9 +379,10 @@ class ScaledDifferenceDialog(DialogBase):
             self._render_heatmap(self.preview_b, source)
             if zoom:
                 self.preview_b.set_linked_zoom(zoom)
-        self.tools.analysis = record
+        self.overview.auto.setChecked(False)
         self.tools.threshold.setValue(record["cutoff_mOD"])
         self.update_difference()
+        self.tools.analysis = record
 
     def swap_channels(self):
         inputs = self._inputs[::-1]
@@ -301,6 +400,7 @@ class ScaledDifferenceDialog(DialogBase):
         self.tools.disarm()
         self.tools.clear_region()
         self.tools.analysis = None
+        self.overview.registration = None
         self.tools.intervals = {"wl": None, "t": None}
         self.tools.update_titles()
         self.set_scales(1, 1)
@@ -484,7 +584,10 @@ class ScaledDifferenceDialog(DialogBase):
         selected.wl_idx, selected.t_idx = wl_idx, t_idx
         for panel in self._maps:
             panel.update_crosshair(wl_idx, t_idx)
-        self._update_profiles()
+        if self.overview.auto.isChecked() and self.tools.mode.currentData() != "normal" and not self.tools.intervals["wl"]:
+            self.update_difference(quiet=True)
+        else:
+            self._update_profiles()
 
     def _active_scales(self):
         scales = self._applied_scales or {}
@@ -699,6 +802,7 @@ class ScaledDifferenceDialog(DialogBase):
         self._update_curve_labels(scale_a, scale_b)
         self._update_spectrum_profile()
         self._update_kinetics_profile()
+        self.overview.refresh()
 
     def set_kinetics_scale(self, scale):
         """Switch the kinetics axis between linear, logarithmic and Lin-Log."""
@@ -1076,6 +1180,10 @@ class ScaledDifferenceDialog(DialogBase):
         super().keyPressEvent(event)
 
     def _cleanup(self):
+        if self.overview.worker is not None:
+            self.overview.worker.set()
+        if self.spectral_page:
+            self.spectral_page._cleanup()
         self._kinetics_box_cancelled = False
         self._clear_kinetics_box()
         self.tools.timer.stop()
@@ -1093,8 +1201,11 @@ class ScaledDifferenceDialog(DialogBase):
         self.tools.timer.stop()
         try:
             params = self.tools.parameters()
+            self.overview.estimate_noise(params)
             result = result_from_pair(self._pair, self._inputs, params)
         except ValueError as exc:
+            self.overview.trace = None
+            self.overview.invalidate_fit()
             self.set_status(self.tools.tr_key("invalid"))
             if not quiet:
                 show_error(self, TITLE, str(exc))
