@@ -691,6 +691,7 @@ class ManualFitDialog(DialogBase):
         # （verification-b3 NB2）。
         self._publish_wl_bounds(sync_host=True)
         if self.host_fit_state is not None:
+            self.host_fit_state.clear()
             self.host_fit_state["a"] = a
             self.host_fit_state["b"] = b
             self.host_fit_state["c"] = c

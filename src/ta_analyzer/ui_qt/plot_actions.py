@@ -3,12 +3,10 @@
 import numpy as np
 
 from ..core.kernel import (
-    CHIRP_HIGH_ORDER_DEFAULTS,
     VIEW_OPS,
     chirp_correct_common,
     chirp_correct_high_order,
     chirp_t0_curve,
-    json_safe,
 )
 from . import normalization as normalization_mod
 from .plotting import full_range, plot_to_data_y
@@ -1569,34 +1567,9 @@ def apply_chirp_correction_high_order(app, wavelengths, times, data,
 
 
 def chirp_step_params(app, fit_state, output_mode, heatmap_label):
-    """Collect reproducible chirp step parameters from a fit_state dict."""
-    if fit_state.get("manual_mode"):
-        method = "manual"
-    elif fit_state.get("method") == "Noise Jump Fit":
-        method = "noise_jump"
-    else:
-        method = "half_peak"
-    manual_points = [list(point)
-                     for point in (fit_state.get("manual_pts") or [])]
-    bounds = getattr(app, "_chirp_wl_bounds", None)
-    params = {
-        "method": method,
-        "detect": json_safe(fit_state.get("detect")),
-        "fit": {
-            "a": float(fit_state["a"]),
-            "b": float(fit_state["b"]),
-            "c": float(fit_state["c"]),
-            "rms": float(fit_state.get("rms", 0.0)),
-            "manual_points": json_safe(manual_points) or None,
-        },
-        "wl_bounds": ([float(bounds[0]), float(bounds[1])]
-                      if bounds else None),
-        "output_mode": output_mode,
-        "heatmap_mode": ("individual" if heatmap_label == "Per-wavelength"
-                         else "common"),
-    }
-    params.update(CHIRP_HIGH_ORDER_DEFAULTS)
-    return params
+    from .chirp_ops import _chirp_step_params
+    return _chirp_step_params(fit_state, output_mode, heatmap_label,
+                              getattr(app, "_chirp_wl_bounds", None))
 
 
 def uniformly_reduce_chirp_points(points, min_points=3):

@@ -29,6 +29,13 @@ class ChirpBatch(QtWidgets.QWidget):
             "Apply a Chirp Correction to the reference file to make its fit available.")
         self.hint.setWordWrap(True)
         layout.addWidget(self.hint)
+        zh = getattr(self.app, "lang", "EN") == "ZH"
+        self.auto_offset = QtWidgets.QCheckBox(
+            "按样品上升沿估算各文件整体偏移" if zh else "Estimate one offset per file from sample edges")
+        self.auto_offset.setToolTip(
+            "可能消除样品的真实延迟。仅在各文件具有共同瞬时响应时启用。" if zh else
+            "May remove real delays. Use only for samples with a common prompt response.")
+        layout.addWidget(self.auto_offset)
 
         target_row = QtWidgets.QHBoxLayout()
         for text, callback in (
@@ -183,6 +190,7 @@ class ChirpBatch(QtWidgets.QWidget):
         self._recorded_reference = None
         self._outdir = ""
         self.targets.setRowCount(0)
+        self.auto_offset.setChecked(False)
         self.workspace_check.setChecked(True)
         self.csv_check.setChecked(False)
         self.status.clear()
@@ -190,6 +198,7 @@ class ChirpBatch(QtWidgets.QWidget):
 
     def reuse(self, record):
         self._recorded_reference = record["shared_chirp"]
+        self.auto_offset.setChecked(bool(self._recorded_reference["params"].get("estimate_offset")))
         self.refresh_references()
         self.reference_combo.setCurrentIndex(self.reference_combo.findData("recorded"))
         self.targets.setRowCount(0)
@@ -219,6 +228,12 @@ class ChirpBatch(QtWidgets.QWidget):
                 return None
             self._outdir = outdir
         reference = self._references[self.reference_combo.currentIndex()]
+        params = dict(reference["params"])
+        if self.auto_offset.isChecked():
+            params["estimate_offset"] = True
+        else:
+            params.pop("estimate_offset", None)
+        reference = {**reference, "params": params}
         options = {"add_to_workspace": self.workspace_check.isChecked(),
                    "write_csv": write, "outdir": self._outdir if write else ""}
         self.setEnabled(False)
@@ -234,6 +249,8 @@ class ChirpBatch(QtWidgets.QWidget):
         result = outcome["result"]
         lines = ["%d added to project · %d CSV exported · %d failed" %
                  (outcome["added"], len(result["written"]), len(result["failed"]))]
+        lines.extend("%s  %+.1f fs" % (os.path.basename(r["data"]), 1000*r["offset_ps"])
+                     for r in result["results"][:5] if "offset_ps" in r)
         lines.extend(result["failed"][:5])
         self.status.setText("\n".join(lines))
         self.panel.refresh()

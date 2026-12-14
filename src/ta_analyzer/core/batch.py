@@ -380,12 +380,13 @@ def _chirp_fit(step):
         return None
     params = step.get("params") if isinstance(step.get("params"), dict) else {}
     fit = params.get("fit") if isinstance(params.get("fit"), dict) else {}
-    try:
-        a = float(fit["a"])
-        b = float(fit["b"])
-        c = float(fit["c"])
-    except (KeyError, TypeError, ValueError):
-        return None
+    if fit.get("model"):
+        a, b, c = (fit.get(k) for k in ("a", "b", "c"))
+    else:
+        try:
+            a, b, c = (float(fit[k]) for k in ("a", "b", "c"))
+        except (KeyError, TypeError, ValueError):
+            return None
     bounds = params.get("wl_bounds")
     if isinstance(bounds, (list, tuple)) and len(bounds) == 2:
         try:
@@ -418,9 +419,10 @@ def chirp_curve_choices(steps):
             "b": curve["b"],
             "c": curve["c"],
             "output_mode": output_mode,
-            "label": "Step %d: a=%s, b=%s, c=%s" % (
+            "label": ("Step %d: %s" % (index+1, curve["fit"]["model"]["kind"])
+                      if curve["fit"].get("model") else "Step %d: a=%s, b=%s, c=%s" % (
                 index + 1, _format_number(curve["a"]),
-                _format_number(curve["b"]), _format_number(curve["c"])),
+                _format_number(curve["b"]), _format_number(curve["c"]))),
         })
     return choices
 
@@ -683,6 +685,10 @@ def _run_shared_chirp_row(row, params, sources):
     first_n = None
     if row["bg_mode"] == "first_n":
         first_n = row["first_n"] or DEFAULT_FIRST_N
+    if params.get("estimate_offset"):
+        from .auto_chirp import reference_offset
+        offset = reference_offset(source, params)
+        params = {**params, "fit": {**params["fit"], "offset_ps": offset}}
     steps = shared_chirp_steps(params, first_n)
     created, _report = apply_pipeline_steps({"s1": source}, steps, check=False)
     return source, steps, created
@@ -941,6 +947,8 @@ def run_rows(rows, pipeline, outdir=None, chirp_step=None, progress=None,
                 "dataset": dataset if keep_dataset else None,
                 "products": row_products, "error": None,
             }
+            if shared_chirp is not None and shared_chirp.get("estimate_offset"):
+                entry["offset_ps"] = steps[-1]["params"]["fit"]["offset_ps"]
             if shared_chirp is not None and keep_dataset:
                 entry["chain"] = (source, steps, created)
             results.append(entry)
@@ -1012,6 +1020,8 @@ def batch_record(result, rows, pipeline, options, name="", at=None,
         entry["ok"] = bool(item.get("ok"))
         entry["target"] = item.get("target")
         entry["error"] = item.get("error")
+        if "offset_ps" in item:
+            entry["offset_ps"] = item["offset_ps"]
         if entry["ok"]:
             ok_count += 1
         record_rows.append(entry)

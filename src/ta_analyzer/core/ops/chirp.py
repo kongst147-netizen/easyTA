@@ -14,11 +14,14 @@ def apply(op, source, params):
     source_data = np.asarray(source.data, dtype=float).copy()
     fit = params.get("fit") if isinstance(params.get("fit"), dict) else {}
     missing = [key for key in ("a", "b", "c") if fit.get(key) is None]
-    if missing:
+    if missing and not fit.get("model"):
         raise ValueError("Chirp step is missing fitted coefficient(s): %s"
                          % ", ".join(missing))
-    a, b, c = float(fit["a"]), float(fit["b"]), float(fit["c"])
+    a, b, c = (float(fit.get(key, 0.)) for key in ("a", "b", "c"))
     wl_bounds = params.get("wl_bounds")
+    t0_curve = kernel.chirp_t0_curve(wavelengths, a, b, c, wl_bounds,
+                                     model=fit.get("model"))
+    t0_curve += float(fit.get("offset_ps", 0.))
     output_mode = params.get("output_mode", "common")
     if output_mode not in kernel.CHIRP_OUTPUT_MODES:
         output_mode = "common"
@@ -29,12 +32,11 @@ def apply(op, source, params):
             stop=float(params.get("stop", kernel.CHIRP_HIGH_ORDER_DEFAULTS["stop"])),
             extra_points=int(params.get(
                 "extra_points", kernel.CHIRP_HIGH_ORDER_DEFAULTS["extra_points"])),
-            wl_bounds=wl_bounds)
+            wl_bounds=wl_bounds, t0=t0_curve)
     else:
         common_times = times
         common_data = kernel.chirp_correct_common(
-            wavelengths, times, source_data, a, b, c, wl_bounds=wl_bounds)
-    t0_curve = kernel.chirp_t0_curve(wavelengths, a, b, c, wl_bounds)
+            wavelengths, times, source_data, a, b, c, wl_bounds=wl_bounds, t0=t0_curve)
     heatmap_mode = ("individual" if output_mode != "high_order"
                     and params.get("heatmap_mode") == "individual" else "common")
     return {

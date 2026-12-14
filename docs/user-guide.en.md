@@ -49,8 +49,23 @@ To compare decay shapes or spectral line shapes, use the split **Norm | ▾** bu
 ### Subtract the background and correct chirp
 
 1. Select the dataset in the lower-right list—you can **right-click any dataset row** for direct in-place actions (**Background Correction…**, **Chirp Correction (T0)…**, **Time Zero Correction…**, **Smooth Data…**, **Difference & Polarization…**, expand/collapse group, **Operation History…**, **Export CSV…**, or delete)—or work top-to-bottom in the **Process** menu (**Process → Background Correction...** first) to subtract a pre-pump baseline. Choose either **Time Window** (recommended, e.g., `t ≤ -0.5 ps`, safe across files with different time grids) or **First N** spectra, and pick an estimator: **Mean**, **Median**, or **3σ Clipped** (robust against cosmic rays or single-frame spikes). Inspect the dual background/residual preview, then click **Apply**.
-2. To correct for wavelength-dependent time zero, select the dataset and click **Chirp...** next to **Open file** in the lower-right panel (or right-click the dataset row / open **Process → Chirp Correction (T0)...**). Start with **Half-Peak Fit** or **Noise-Jump Fit**. If the fitted chirp curve looks off, fine-tune the fit parameters or use **Manual Fit** (or **Process → Manual Chirp Fit (T0)...**) to pick points yourself. Review the fitted curve and use **Preview** to inspect the corrected result, then click **Apply**. **Use the tool as an aid and judge for yourself whether the correction makes sense. If your supervisor tells you off for a bad correction, that's on you.**
+2. To correct for wavelength-dependent time zero, select the dataset and click **Chirp...** next to **Open file** in the lower-right panel (or right-click the dataset row / open **Process → Chirp Correction (T0)...**). Start with **Auto Chirp**. **Half-Peak Fit** and **Noise-Jump Fit** provide manual threshold controls. If the fitted chirp curve looks off, fine-tune the fit parameters or use **Manual Fit** (or **Process → Manual Chirp Fit (T0)...**) to pick points yourself. Review the fitted curve and use **Preview** to inspect the corrected result, then click **Apply**. **Use the tool as an aid and judge for yourself whether the correction makes sense. If your supervisor tells you off for a bad correction, that's on you.**
 3. Select the processed dataset in the lower-right list and inspect the signal around time zero in the heatmap. Use **Edit → Operation History...** (or right-click the dataset row) to review the processing steps. Press `Ctrl+Z` or choose **Edit → Undo** (`Ctrl+Y` / `Ctrl+Shift+Z` to redo).
+
+#### Auto Chirp
+
+Keep **Auto signal → Inverse first** and click **Auto Chirp**. The detector starts with **Sample edge** unless a quick scan finds short peaks moving across wavelengths. If the first method lacks support, it tries the other. Check the method and wavelength range in the status line.
+
+- **Inverse first** accepts an inverse-power curve when it passes blocked validation and stability checks. Otherwise it compares quadratic, cubic and smooth spline models. Select **Inverse** to fix the model. Changing only the model reuses local timing measurements.
+- For dense spectra with adequate signal, the detector samples candidate wavelengths first and fills in the remaining candidates if the fit is unstable. **Diagnostics** reports the sampling count. Correction still covers all wavelengths.
+
+- **Artifact peaks** tracks signed extrema within ±3 ps. Wavelength bins suppress noise while retaining one-frame peaks. The count refers to independent spectral bins. Explicit peak mode reports failure if the ridge is unreliable.
+- Use peaks for **relative chirp**. Inspect the raw map for changes of lobe or polarity. For a symmetric positive/negative pair check the zero crossing with a matched bipolar reference. Wavelength-dependent changes in shape may bias peak times.
+- **Sample edge** needs a quiet baseline and at least six usable wavelengths. Background estimation leaves the source unchanged. Green circles indicate strong observations, amber triangles weak ones and red crosses rejected candidates. **Diagnostics** reports residuals and the spread across omitted bands, which excludes systematic bias.
+
+Enter ranges such as `500-515, 620-630` under **Exclude (nm)** and refit. Exclusion affects calibration only. All wavelengths are corrected, using endpoint shifts outside the fit range (dashed lines). Compare **Raw** and **Preview** before applying.
+
+For a matched blank, select **Reference peak** for a Gaussian or **Bipolar reference** for a Gaussian derivative. Check the signal shape before applying. **Batch Apply Chirp** keeps the reference shape fixed. Enable **Estimate one offset per file** only for a shared prompt sample response. Otherwise the offset can remove real kinetic delays. Inconsistent files are reported separately.
 
 ### Apply a reference chirp to multiple files
 

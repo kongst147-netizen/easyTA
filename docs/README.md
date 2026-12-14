@@ -2,6 +2,8 @@
 
 [返回项目首页](../README.md) · [中文使用教程](user-guide.md) · [English User Guide](user-guide.en.md)
 
+[Auto Chirp 短期目标与验收](auto-chirp-plan.md)
+
 ## 处理实验数据
 
 | 手上的数据 | 建议从这里开始 | 重点检查 |

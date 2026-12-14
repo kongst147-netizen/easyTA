@@ -1,21 +1,5 @@
 # -*- coding: utf-8 -*-
-"""B3 chirp 数学：v1 TAApp 检测/拟合/校正方法的**逐行移植**（纯函数）。
-
-来源：冻结的 v1 main.py（行号见每个函数 docstring）。函数体与 v1 逐语句相同，
-只做两件事：
-
-1. self → 显式参数（例如 self.CHIRP_WINDOW_LO → window_lo，默认值取 v1 类
-   常量 -1.0 / 10.0，因此直接调用与 v1 行为一致）；
-2. self._chirp_wl_bounds → 显式 wl_bounds 参数（None 时与 v1 未拟合前一致）。
-
-本模块不 import matplotlib / Tk / PySide6，可独立单测；v2 的移植版参考
-ui/app.py:6684-7134（数值与 v1 相同，只差 self 前缀）。算法本身未做任何改写：
-检测阈值、MAD 噪声、中值滤波、Hampel 去野值、PAVA 单调化、Tukey bisquare
-鲁棒拟合、绝对时间锚定与 k^-2/k^-4 系数换算全部保持 v1 原样。
-
-对话框（ui_qt/dialogs/chirp.py、manual_fit.py）只组装参数并调用这里的函数；
-run_pipeline_op 的 params 口径由 :func:_chirp_step_params 保证与 v1 一致。
-"""
+"""Legacy detectors, manual fitting and serialization for all chirp modes."""
 import numpy as np
 
 from ..core.kernel import (CHIRP_HIGH_ORDER_DEFAULTS, chirp_correct_common,
@@ -59,23 +43,8 @@ def detect_signal_onsets(wavelengths, times, data, threshold=9.0, min_above=3,
         if finite.sum() < 8:
             continue
 
-        base_mask = finite & (ts <= 0.0)
-        if base_mask.sum() < 5:
-            k = max(5, nt // 4)
-            b = y[:k]
-        else:
-            b = y[base_mask]
-        b = b[np.isfinite(b)]
-        if b.size < 5:
-            continue
-
-        med = float(np.median(b))
-        mad = float(np.median(np.abs(b - med)))
-        noise = 1.4826 * mad
-        if noise <= 0:
-            noise = float(np.mean(np.abs(b - med)) + 1e-12)
-        if noise <= 0:
-            noise = 1e-12
+        from ..core.chirp_detection import baseline
+        med, noise, _ = baseline(ts[finite], y[finite])
 
         sig = y - med
         sm = np.convolve(sig, kernel, mode="same")
@@ -119,7 +88,7 @@ def detect_signal_onsets(wavelengths, times, data, threshold=9.0, min_above=3,
         hi = min(n, i + 3)
         win = on_sorted[lo:hi]
         win = win[np.isfinite(win)]
-        if win.size >= 3:
+        if win.size >= 3 and np.isfinite(on_sorted[i]):
             cleaned[i] = float(np.median(win))
     cleaned[~np.isfinite(cleaned)] = on_sorted[~np.isfinite(cleaned)]
     onset_out = np.full(nwl, np.nan, dtype=float)
@@ -155,14 +124,8 @@ def detect_baseline_jump_onsets(wavelengths, times, data, threshold=5.0,
     start_threshold = max(0.1, min(float(start_threshold), threshold))
     min_above = max(int(min_above), 1)
 
-    # This detector defines every negative-time sample as baseline-only.
-    # Searching starts at nominal 0 ps, so pre-zero noise cannot become a
-    # correction point. The original half-peak detector keeps its -1 ps
-    # search window for users who need that behaviour.
-    search_lo = 0.0
-    search = np.where((ts >= search_lo) & (ts <= window_hi))[0]
-    if search.size < min_above + 1:
-        search = np.where(ts >= search_lo)[0]
+    from ..core.chirp_detection import baseline
+    search = np.flatnonzero(ts <= window_hi)
 
     for i in range(nwl):
         y = np.asarray(data[i, order], dtype=float)
@@ -170,30 +133,12 @@ def detect_baseline_jump_onsets(wavelengths, times, data, threshold=5.0,
         if finite.sum() < max(8, min_above + 2):
             continue
 
-        # All finite negative-time samples belong to the flat baseline by
-        # definition of this method.
-        baseline_mask = finite & (ts < search_lo)
-        if baseline_mask.sum() < 3:
-            first = np.flatnonzero(finite)[:max(3, min(nt // 10, 10))]
-            baseline = y[first]
-        else:
-            baseline = y[baseline_mask]
-        baseline = baseline[np.isfinite(baseline)]
-        if baseline.size < 3:
-            continue
-
-        center = float(np.median(baseline))
-        mad = float(np.median(np.abs(baseline - center)))
-        noise = 1.4826 * mad
-        if not np.isfinite(noise) or noise <= 0:
-            noise = float(np.std(baseline))
-        if not np.isfinite(noise) or noise <= 0:
-            scale = float(np.nanmax(np.abs(y[finite]))) if finite.any() else 1.0
-            noise = max(scale * 1e-12, 1e-15)
+        center, noise, _ = baseline(ts[finite], y[finite])
+        search_lo = ts[finite][3]
 
         high_limit = threshold * noise
         low_limit = start_threshold * noise
-        candidates = search[(search < nt) & finite[search]]
+        candidates = search[(ts[search] > search_lo) & finite[search]]
         if candidates.size < min_above:
             continue
 
@@ -215,7 +160,7 @@ def detect_baseline_jump_onsets(wavelengths, times, data, threshold=5.0,
             # crossing, while retaining the requested number of genuine
             # signal samples and one high-confidence sample.
             if np.count_nonzero(run_dev >= low_limit) >= min_above:
-                confirm_idx = idx
+                confirm_idx = idx + int(np.argmax(run_dev >= low_limit))
                 break
         if confirm_idx is None:
             continue
@@ -463,6 +408,8 @@ def _chirp_step_params(fit_state, output_mode, heatmap_label, wl_bounds=None):
     """
     if fit_state.get("manual_mode"):
         method = "manual"
+    elif fit_state.get("model"):
+        method = "auto"
     elif fit_state.get("method") == "Noise Jump Fit":
         method = "noise_jump"
     else:
@@ -472,9 +419,7 @@ def _chirp_step_params(fit_state, output_mode, heatmap_label, wl_bounds=None):
         "method": method,
         "detect": json_safe(fit_state.get("detect")),
         "fit": {
-            "a": float(fit_state["a"]),
-            "b": float(fit_state["b"]),
-            "c": float(fit_state["c"]),
+            **{k: float(fit_state[k]) for k in ("a", "b", "c") if k in fit_state},
             "rms": float(fit_state.get("rms", 0.0)),
             "manual_points": json_safe(manual_points) or None,
         },
@@ -485,6 +430,8 @@ def _chirp_step_params(fit_state, output_mode, heatmap_label, wl_bounds=None):
         "heatmap_mode": ("individual" if heatmap_label == "Per-wavelength"
                          else "common"),
     }
+    if method == "auto":
+        params["fit"]["model"] = json_safe(fit_state["model"])
     params.update(CHIRP_HIGH_ORDER_DEFAULTS)
     return params
 

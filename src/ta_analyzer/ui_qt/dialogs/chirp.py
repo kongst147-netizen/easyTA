@@ -1,21 +1,10 @@
 # -*- coding: utf-8 -*-
-"""Chirp 校正对话框（Qt 版；v1 main.py:9518-9896 / ui/dialogs/chirp.py 移植）。
+"""Chirp calibration, quality review and correction preview."""
+from hashlib import blake2b
 
-布局与 v1 一致：DETECTION（Half-Peak / Baseline-Jump 两组检测参数 + 按钮）、
-OUTPUT（kinetics 时间轴 common/high-order/per-wavelength + heatmap common/
-per-wavelength）、中间是当前数据热图预览（叠加检测点/拟合曲线/校正后热图），
-footer 左侧状态栏显示拟合系数，右侧 Background Correction / Manual Fit /
-Preview / Cancel / Apply。
-
-应用路径（数值口径与 v1 逐项一致）：
-fit_state + 输出模式 → chirp_ops._chirp_step_params(...) → params →
-run_pipeline_op("chirp_correct", [source], params) → app._apply_op_result →
-app._record_op。检测/拟合/校正数学全部调用 ui_qt/chirp_ops.py（v1 逐行移植，
-已与 v1 方法做过 bit-exact 差分），本文件只做 UI 与状态编排。
-"""
 import numpy as np
 from numpy import ma
-from PySide6 import QtWidgets
+from PySide6 import QtCore, QtWidgets
 
 from ...core.kernel import CHIRP_MODE_BY_LABEL, CHIRP_MODE_LABELS, CHIRP_OUTPUT_MODES
 from . import (DialogBase, apply_pipeline_step, current_dataset, show_error,
@@ -42,6 +31,7 @@ class ChirpDialog(DialogBase):
     """Detect, fit and apply the chirp correction (v1 _open_chirp_dialog_inner)."""
 
     OBJECT_NAME = "dialog_chirp"
+    _auto_done = QtCore.Signal(object, object, str)
 
     def __init__(self, parent, app):
         table = strings(app)
@@ -57,6 +47,9 @@ class ChirpDialog(DialogBase):
         self._table = table
         self._spec = preview_theme_spec(theme_name(app))
         self.fit_state = {}
+        self._detection_cache = {}
+        self._heat_mesh = None
+        self._heat_key = None
         self._wl_bounds = None
         self._cbar = None
         # v3.3.4：色标/坐标轴双击编辑后按当前视图（原始热图或校正预览）重画
@@ -163,6 +156,7 @@ class ChirpDialog(DialogBase):
         note.setWordWrap(True)
         output_layout.addWidget(note, 1)
         ctl_layout.addWidget(output_group, 3, 0, 1, 2)
+        self.body_layout.addLayout(self._auto_controls())
         self.body_layout.addWidget(ctl)
 
         # ---- 热图预览 ----
@@ -196,13 +190,250 @@ class ChirpDialog(DialogBase):
             (ui_text(lang, "chirp_btn_manual"), self.open_manual_fit, False),
             (table["preview"], self.preview_corrected, False),
             (table["cancel"], self.close, False),
-            ("▶ " + table["apply"], self.apply, True),
+            (table["apply"], self.apply, True),
         ], status_text=table.get("chirp_hint", ""))
         self.draw_heat(False)
 
     # ------------------------------------------------------------------ #
     # 热图 / 色标
     # ------------------------------------------------------------------ #
+    def _tr(self, zh, en):
+        return zh if self._lang == "ZH" else en
+
+    def _auto_controls(self):
+        tr = self._tr
+        row = QtWidgets.QHBoxLayout()
+        self.auto_button = QtWidgets.QPushButton(tr("自动校正拟合", "Auto Chirp"))
+        self.auto_button.setObjectName("chirp_auto_button")
+        self.auto_button.setProperty("primary", True)
+        self.auto_button.setAutoDefault(False)
+        self._auto_done.connect(self._finish_auto, QtCore.Qt.QueuedConnection)
+        self.auto_button.clicked.connect(lambda: self.detect_auto(background=True))
+        row.addWidget(self.auto_button)
+        self.signal_combo = QtWidgets.QComboBox()
+        self.signal_combo.setObjectName("chirp_signal_combo")
+        self.signal_combo.setToolTip(tr(
+            "默认先拟合上升沿。预检发现连续短峰时优先追踪峰值，绝对零点需核对。",
+            "Auto starts with sample edges unless the scan suggests a peak ridge. Verify absolute time zero for peaks."))
+        for key, zh, en in [("auto", "自动识别", "Auto signal"),
+                            ("artifact", "相干伪影峰值", "Artifact peaks"),
+                            ("step", "样品上升沿", "Sample edge"),
+                            ("pulse", "参考单峰", "Reference peak"),
+                            ("bipolar", "参考双极峰", "Bipolar reference")]:
+            self.signal_combo.addItem(tr(zh, en), key)
+        self.model_combo = QtWidgets.QComboBox()
+        self.model_combo.setToolTip(tr(
+            "逆幂优先通过分波段验证后直接采用逆幂，否则比较其他模型。也可指定固定模型。",
+            "Inverse first stops when blocked validation passes, otherwise it compares other models. Select a specific model to fix it."))
+        for key, zh, en in [("auto", "逆幂优先", "Inverse first"),
+                            ("inverse", "逆幂", "Inverse"),
+                            ("quadratic", "二次", "Quadratic"),
+                            ("cubic", "三次", "Cubic"),
+                            ("spline", "平滑样条", "Smooth spline")]:
+            self.model_combo.addItem(tr(zh, en), key)
+        for combo in (self.signal_combo, self.model_combo):
+            row.addWidget(combo)
+            combo.currentIndexChanged.connect(self._invalidate_auto)
+        row.addWidget(QtWidgets.QLabel(tr("排除波段 (nm)", "Exclude (nm)")))
+        self.exclude_edit = QtWidgets.QLineEdit()
+        self.exclude_edit.setPlaceholderText("500-515, 620-630")
+        self.exclude_edit.textChanged.connect(self._invalidate_auto)
+        self.exclude_edit.installEventFilter(self)
+        row.addWidget(self.exclude_edit, 1)
+        self.diagnostics_button = QtWidgets.QPushButton(tr("残差与诊断", "Diagnostics"))
+        self.diagnostics_button.clicked.connect(self.show_diagnostics)
+        row.addWidget(self.diagnostics_button)
+        self.raw_button = QtWidgets.QPushButton(tr("原图", "Raw"))
+        self.raw_button.clicked.connect(lambda: self.draw_heat(bool(self.fit_state)))
+        row.addWidget(self.raw_button)
+        return row
+
+    def eventFilter(self, watched, event):
+        if (watched is getattr(self, "exclude_edit", None)
+                and event.type() == QtCore.QEvent.KeyPress
+                and event.key() in (QtCore.Qt.Key_Return, QtCore.Qt.Key_Enter)):
+            self.detect_auto(background=True)
+            return True
+        return super().eventFilter(watched, event)
+
+    def _invalidate_auto(self, *_):
+        if self.fit_state.get("model"):
+            self._reset_fit()
+            self.set_status(self._tr("设置已修改，请重新拟合。", "Settings changed. Refit to continue."))
+
+    def _reset_fit(self):
+        self.fit_state.clear()
+        self._set_wl_bounds(None)
+        self._default_ylim = (-self._t0_window, self._t0_window)
+        if self._showing_preview or self._view["with_overlay"]:
+            self.draw_heat(False)
+
+    def detect_auto(self, *, background=False):
+        from ...core.auto_chirp import fit
+        if getattr(self, "_fitting", False):
+            return
+        ds = self._dataset()
+        if ds is None:
+            return
+        self._reset_fit()
+        tr = self._tr
+        try:
+            excluded = []
+            for pair in self.exclude_edit.text().replace("，", ",").split(","):
+                if pair.strip():
+                    lo, hi = map(float, pair.replace("–", "-").split("-"))
+                    if not 0 < lo < hi or not np.isfinite(hi):
+                        raise ValueError()
+                    excluded.append([lo, hi])
+        except ValueError:
+            self.set_status(tr("排除波段格式示例 500-515, 620-630", "Use ranges such as 500-515, 620-630"))
+            return
+        args = (ds.wavelengths, ds.times, ds.data, self.signal_combo.currentData(),
+                excluded, self.model_combo.currentData())
+        cache = self._detection_cache
+        self._set_fitting(True)
+        self.set_status(tr("正在追踪零点附近的信号…", "Tracking signals near time zero…"))
+
+        def compute():
+            try:
+                return fit(*args, cache=cache), ""
+            except Exception as exc:
+                return None, str(exc)
+
+        if not background:
+            return self._finish_auto(ds, *compute())
+
+        def worker():
+            result = compute()
+            try:
+                self._auto_done.emit(ds, *result)
+            except RuntimeError:
+                pass  # Dialog was destroyed while computing.
+
+        QtCore.QThreadPool.globalInstance().start(worker)
+
+    def _set_fitting(self, busy):
+        self._fitting = busy
+        for widget in (self.auto_button, self.signal_combo, self.model_combo,
+                       self.exclude_edit, self.half_peak_button, self.noise_jump_button):
+            widget.setEnabled(not busy)
+        for label, button in self.footer_buttons.items():
+            if label != self._table["cancel"]:
+                button.setEnabled(not busy)
+
+    @QtCore.Slot(object, object, str)
+    def _finish_auto(self, ds, state, error):
+        if getattr(self, "_closed", False):
+            return
+        self._set_fitting(False)
+        tr = self._tr
+        if ds is not self._dataset():
+            self.set_status(tr("数据已变化，请重新拟合。", "Dataset changed. Please refit."))
+            return
+        if state is None:
+            if self.signal_combo.currentData() == "artifact":
+                self.set_status(tr("未找到可靠的短峰轨迹，请检查波段、色散模型或改用样品上升沿。",
+                                   "Peak tracking failed. " + error))
+            else:
+                self.set_status(tr("自动拟合失败，请检查背景、信号类型和有效波段。", "Auto fit failed. ") + error)
+            return
+        self.fit_state.update(state)
+        self._auto_source = ds
+        self._set_wl_bounds(state["bounds"])
+        if self._view["ylim"] is None:
+            onset = state["onset"]
+            lo, hi = np.nanmin(onset), np.nanmax(onset)
+            pad = max(.3, .4*(hi-lo))
+            self._default_ylim = (min(lo, 0.)-pad, max(hi, 0.)+pad)
+        d = state["detect"]
+        quality = (tr("需复查", "Review") if d["quality"] == "review"
+                   else tr("拟合稳定", "Stable fit"))
+        signal = self.signal_combo.itemText(self.signal_combo.findData(d["signal"]))
+        if d.get("sampled"):
+            signal += tr("（抽样）", " (sampled)")
+        model = self.model_combo.itemText(self.model_combo.findData(state["model"]["kind"]))
+        if d.get("relative_only"):
+            self.set_status(tr("峰值追踪 · %s · %d 个波段 · %.0f–%.0f nm · RMS %.1f fs · 需核对绝对零点",
+                               "Peaks · %s · %d bands · %.0f–%.0f nm · RMS %.1f fs · Verify time zero")
+                            % (model, d["count"], *state["bounds"], state["rms"]*1000))
+        else:
+            self.set_status("%s · %s · %s · %d/%d · RMS %.1f fs · %.0f–%.0f nm" % (
+                quality, signal, model, d["count"], d["total"], state["rms"]*1000, *state["bounds"]))
+        self.draw_heat(True)
+        return state
+
+    def _auto_current(self):
+        if self.fit_state.get("model") and self._auto_source is not self._dataset():
+            self._invalidate_auto()
+            return False
+        return True
+
+    def _draw_points(self, ax, w, points, status):
+        for group, color, marker, zh, en in [
+                ("strong", "#19b786", "o", "可信", "Strong"),
+                ("weak", "#eba62f", "^", "降权", "Weak"),
+                ("rejected", "#ef4858", "x", "剔除", "Rejected")]:
+            mask = status == group
+            if mask.any():
+                ax.scatter(w[mask], points[mask], s=18, c=color, marker=marker,
+                           label=self._tr(zh, en), zorder=5)
+
+    def show_diagnostics(self):
+        if not self._auto_current() or not self.fit_state.get("model"):
+            return
+        tr = self._tr
+        state = self.fit_state
+        d, ids = state["detect"], state["ids"]
+        w = np.asarray(self._dataset().wavelengths)[ids]
+        dlg = QtWidgets.QDialog(self)
+        dlg.setWindowTitle(tr("自动校正诊断", "Chirp diagnostics"))
+        dlg.resize(760, 510)
+        layout = QtWidgets.QVBoxLayout(dlg)
+        if d.get("relative_only"):
+            detail = tr("峰值追踪 %d/%d 个波段 · 正峰 %d · 负峰 %d · 局部采样间隔中位数 %.1f fs",
+                        "Peaks in %d/%d bands · %d positive · %d negative · median sampling %.1f fs")
+            desc = detail % (d["count"], d["total"], d["positive"], d["negative"],
+                             1000*d["median_step_ps"])
+        else:
+            detail = tr("有效跨度 %.0f%% · 最大空缺 %.0f%% · 互相关 %d 对 · 全部候选点 RMS %.1f fs",
+                        "Span %.0f%% · largest gap %.0f%% · %d pairs · all-candidate RMS %.1f fs")
+            desc = detail % (100*d["coverage"], 100*d["max_gap"], d["pairs"], 1000*d["raw_rms_ps"])
+            if d.get("sampled"):
+                desc += tr(" · 抽样 %d/%d", " · sampled %d/%d") % (d["total"], d["eligible"])
+        layout.addWidget(QtWidgets.QLabel(desc))
+        scores = "   ".join("%s %.1f" % (self.model_combo.itemText(self.model_combo.findData(k)), 1000*v)
+                            for k, v in d["cv_ps"].items())
+        layout.addWidget(QtWidgets.QLabel(tr("分波段验证误差 (fs)  ", "Blocked validation (fs)  ")+scores))
+        preview = FigurePreview(dlg)
+        layout.addWidget(preview, 1)
+        a, b = preview.figure.subplots(2, 1, sharex=True)
+        for ax in (a, b):
+            self._style_axes(ax)
+            for lo, hi in d["excluded"]:
+                ax.axvspan(lo, hi, color="#888888", alpha=.2)
+        a.axhline(0, color="#8695ac", lw=1)
+        self._draw_points(a, w, state["residual"]*1000, state["status"][ids])
+        self._style_legend(a.legend(fontsize=8))
+        a.set_ylabel(tr("原始残差 (fs)", "Residual (fs)"))
+        b.plot(w, state["spread"]*1000, color="#438beb")
+        b.set_ylabel(tr("曲线标准差 (fs)", "Curve SD (fs)"))
+        b.set_xlabel(tr("波长 (nm)", "Wavelength (nm)"))
+        b.set_ylim(bottom=0)
+        preview.figure.subplots_adjust(left=.14, right=.97, bottom=.17)
+        note = QtWidgets.QLabel(tr("下图显示逐段留出后预测的离散程度，不包含真实动力学导致的系统偏差。拟合范围外沿用边界值。",
+                                   "Spread across omitted bands excludes systematic kinetic bias. Times outside the fit span use endpoint values."))
+        if d.get("relative_only"):
+            note.setText(tr("峰值只能标定相对色散。若双极峰近似对称，请改用参考双极峰核对过零点。\n",
+                            "Peaks estimate relative chirp. For symmetric lobes, check the zero crossing with Bipolar reference.\n")
+                         + note.text())
+        note.setWordWrap(True)
+        layout.addWidget(note)
+        dlg.setAttribute(QtCore.Qt.WA_DeleteOnClose)
+        dlg.setWindowModality(QtCore.Qt.WindowModal)
+        dlg.show()
+        preview.redraw()
+        return dlg
+
     def _dataset(self):
         return current_dataset(self.app)
 
@@ -284,8 +515,39 @@ class ChirpDialog(DialogBase):
         self._cbar.set_label(self._ylabel())
         self._cbar.ax.tick_params(labelsize=8, length=2)
 
+    def _draw_mesh(self, wavelengths, times, values):
+        """Reuse the heatmap and colorbar when only fit annotations change."""
+        ax = self.ax
+        scale = view_state(self.app).unit_scale
+        cm = self._cmap()
+        values = np.asarray(values, dtype=float)
+        key = (wavelengths.tobytes(), np.asarray(times, float).tobytes(), scale,
+               cm.name, blake2b(np.ascontiguousarray(values), digest_size=16).digest())
+        if key == self._heat_key and self._heat_mesh in ax.collections:
+            pm = self._heat_mesh
+            for artist in [*ax.lines, *ax.collections, *ax.patches]:
+                if artist is not pm:
+                    artist.remove()
+            if ax.legend_ is not None:
+                ax.legend_.remove()
+            if self._clim["value"] is not None and pm.get_clim() != tuple(self._clim["value"]):
+                self._update_scale_bar(pm)
+                self._style_colorbar()
+            return pm
+        ax.clear()
+        self._style_axes(ax)
+        pm = ax.pcolormesh(wavelengths, times, ma.masked_invalid(values.T * scale),
+                           cmap=cm, shading="auto")
+        self._update_scale_bar(pm)
+        self._style_colorbar()
+        ax.set_xlabel(ui_text(self._lang, "bg_xlabel_nm"))
+        ax.set_ylabel(ui_text(self._lang, "t0_xlabel_ps"))
+        self._heat_key, self._heat_mesh = key, pm
+        return pm
+
     def draw_heat(self, with_overlay=False):
         """当前数据热图（可叠加检测点 + 拟合曲线，v1 _draw_heat）。"""
+        self.diagnostics_button.setEnabled(bool(self.fit_state.get("model")))
         self._view["with_overlay"] = with_overlay
         # 原始热图视图：任何新的检测/背景扣除/拟合都让旧的校正预览失效
         self._showing_preview = False
@@ -295,19 +557,12 @@ class ChirpDialog(DialogBase):
             return None
         times = np.asarray(dataset.times, dtype=float)
         wavelengths = np.asarray(dataset.wavelengths, dtype=float)
-        unit_scale = view_state(self.app).unit_scale
         ax = self.ax
-        ax.clear()
-        self._style_axes(ax)
-        Z = ma.masked_invalid(np.asarray(dataset.data, dtype=float).T
-                              * unit_scale)
-        cm = self._cmap()
-        pm = ax.pcolormesh(wavelengths, times, Z, cmap=cm, shading="auto")
-        self._update_scale_bar(pm)
-        self._style_colorbar()
-        ax.set_xlabel(ui_text(self._lang, "bg_xlabel_nm"))
-        ax.set_ylabel(ui_text(self._lang, "t0_xlabel_ps"))
-        ax.set_title(ui_text(self._lang, "chirp_raw_title"))
+        pm = self._draw_mesh(wavelengths, times, dataset.data)
+        if with_overlay and (self.fit_state.get("detect") or {}).get("relative_only"):
+            ax.set_title(self._tr("相干伪影峰值与相对色散", "Artifact peaks and relative chirp"))
+        else:
+            ax.set_title(ui_text(self._lang, "chirp_raw_title"))
         if self._view["xlim"] is not None:
             ax.set_xlim(*self._view["xlim"])
         if self._view["ylim"] is not None:
@@ -321,20 +576,32 @@ class ChirpDialog(DialogBase):
                 ax.scatter(pts[:, 0], pts[:, 1], s=24,
                            color=self._spec["chirp_manual"],
                            label=ui_text(self._lang, "chirp_legend_manual"), zorder=5)
+            elif fit_state.get("model"):
+                self._draw_points(ax, wavelengths, fit_state["onset"], fit_state["status"])
+                for lo, hi in fit_state["detect"]["excluded"]:
+                    ax.axvspan(lo, hi, color="#888888", alpha=.2)
             elif "onset" in fit_state:
                 on = np.asarray(fit_state["onset"], dtype=float)
                 m = np.isfinite(on)
                 ax.scatter(wavelengths[m], on[m], s=20,
                            color=self._spec["chirp_onset"],
                            label=ui_text(self._lang, "chirp_legend_onset"), zorder=5)
-            if "a" in fit_state:
+            if "a" in fit_state or fit_state.get("model"):
                 wl_fit = np.linspace(float(wavelengths.min()),
                                      float(wavelengths.max()), 400)
-                t0_fit = chirp_ops.chirp_t0(
-                    wl_fit, fit_state["a"], fit_state["b"], fit_state["c"],
-                    self._wl_bounds)
-                ax.plot(wl_fit, t0_fit, color=self._spec["chirp_fit"], lw=2,
-                        label=ui_text(self._lang, "chirp_legend_fit"), zorder=6)
+                t0_fit = chirp_ops.chirp_t0_curve(
+                    wl_fit, fit_state.get("a"), fit_state.get("b"), fit_state.get("c"),
+                    self._wl_bounds, model=fit_state.get("model"))
+                color = "#7c4ada" if fit_state.get("model") else self._spec["chirp_fit"]
+                if fit_state.get("model") and self._wl_bounds:
+                    lo, hi = self._wl_bounds
+                    inside = (wl_fit >= lo) & (wl_fit <= hi)
+                    if not inside.all():
+                        ax.plot(wl_fit, np.where(inside, np.nan, t0_fit), "--", lw=1.4,
+                                color=color, label=self._tr("沿用边界值", "Endpoint shift"), zorder=4)
+                    t0_fit = np.where(inside, t0_fit, np.nan)
+                ax.plot(wl_fit, t0_fit, color=color, lw=1.7,
+                        label=ui_text(self._lang, "chirp_legend_fit"), zorder=4)
             self._style_legend(ax.legend(loc="upper right", fontsize=8))
         self.preview_widget.redraw()
         return pm
@@ -391,6 +658,7 @@ class ChirpDialog(DialogBase):
             pass
 
     def detect_half_peak(self):
+        self._reset_fit()
         try:
             thr = float(self.thr_edit.text().strip())
         except ValueError:
@@ -409,6 +677,7 @@ class ChirpDialog(DialogBase):
         return self._fit_detected_onsets(onset, "Half-Peak Fit")
 
     def detect_noise_jump(self):
+        self._reset_fit()
         try:
             thr = float(self.jump_thr_edit.text().strip())
             start_thr = float(self.start_thr_edit.text().strip())
@@ -435,34 +704,20 @@ class ChirpDialog(DialogBase):
     # ------------------------------------------------------------------ #
     def preview_corrected(self):
         """把拟合结果按当前输出模式画成校正后热图（v1 _preview_corrected）。"""
-        if "a" not in self.fit_state:
+        if not self._auto_current():
+            return None
+        if "a" not in self.fit_state and not self.fit_state.get("model"):
             show_info(self, ui_text(self._lang, "chirp_title"), self._table.get(
                 "detect_first", "Please run Detect & Fit first."))
             return None
         dataset = self._dataset()
         if dataset is None:
             return None
-        wavelengths = np.asarray(dataset.wavelengths, dtype=float)
-        times = np.asarray(dataset.times, dtype=float)
-        data = np.asarray(dataset.data, dtype=float)
-        fit = self.fit_state
-        output_mode = (self.apply_mode_combo.currentData()
-                       or CHIRP_MODE_BY_LABEL.get(
-                           self.apply_mode_combo.currentText(), "common"))
-        high_order = (output_mode == "high_order")
-        if high_order:
-            preview_times, corrected = (
-                chirp_ops.apply_chirp_correction_high_order(
-                    wavelengths, times, data,
-                    fit["a"], fit["b"], fit["c"],
-                    wl_bounds=self._wl_bounds))
-        else:
-            preview_times = times
-            corrected = chirp_ops.apply_chirp_correction(
-                wavelengths, times, data,
-                fit["a"], fit["b"], fit["c"],
-                wl_bounds=self._wl_bounds)
-        self._draw_preview(preview_times, corrected, high_order)
+        from ...core.ops.chirp import apply
+        params = self.build_params()
+        result = apply("chirp_correct", dataset, params)
+        corrected = result["data"]
+        self._draw_preview(result["times"], corrected, params["output_mode"] == "high_order")
         return corrected
 
     def _draw_preview(self, preview_times, corrected, high_order):
@@ -471,18 +726,8 @@ class ChirpDialog(DialogBase):
         if dataset is None:
             return None
         wavelengths = np.asarray(dataset.wavelengths, dtype=float)
-        unit_scale = view_state(self.app).unit_scale
         ax = self.ax
-        ax.clear()
-        Z = ma.masked_invalid(np.asarray(corrected, dtype=float).T
-                              * unit_scale)
-        cm = self._cmap()
-        pm = ax.pcolormesh(wavelengths, preview_times, Z, cmap=cm,
-                           shading="auto")
-        self._update_scale_bar(pm)
-        self._style_colorbar()
-        ax.set_xlabel(ui_text(self._lang, "bg_xlabel_nm"))
-        ax.set_ylabel(ui_text(self._lang, "t0_xlabel_ps"))
+        pm = self._draw_mesh(wavelengths, preview_times, corrected)
         ax.set_title(ui_text(
             self._lang,
             "chirp_preview_ho_title" if high_order else "chirp_preview_title"))
@@ -607,6 +852,7 @@ class ChirpDialog(DialogBase):
             pass
         if not self.isVisible():
             return
+        self._detection_cache = {}
         self.fit_state.clear()
         self._set_wl_bounds(None)
         dataset = self._dataset()
@@ -638,7 +884,9 @@ class ChirpDialog(DialogBase):
 
     def apply(self):
         """应用 chirp 校正（v1 do_apply：params 与 v1 完全一致）。"""
-        if "a" not in self.fit_state:
+        if not self._auto_current():
+            return None
+        if "a" not in self.fit_state and not self.fit_state.get("model"):
             show_info(self, ui_text(self._lang, "chirp_title"), self._table.get(
                 "detect_first", "Please run Detect & Fit first."))
             return None

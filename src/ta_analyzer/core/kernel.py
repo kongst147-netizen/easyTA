@@ -178,6 +178,7 @@ CHIRP_MODE_LABELS = {
 }
 CHIRP_MODE_BY_LABEL = {label: mode for mode, label in CHIRP_MODE_LABELS.items()}
 CHIRP_METHOD_LABELS = {
+    "auto": "Auto Chirp",
     "half_peak": "Half-Peak Fit",
     "noise_jump": "Noise-Jump Fit",
     "manual": "Manual Fit",
@@ -286,10 +287,14 @@ def describe_chirp_step(params):
         pieces.append(str(method))
     elif detect:
         pieces.append(detect)
-    if any(fit.get(key) is not None for key in ("a", "b", "c")):
+    if fit.get("model"):
+        pieces.append("model=%s" % fit["model"]["kind"])
+    elif any(fit.get(key) is not None for key in ("a", "b", "c")):
         pieces.append("a=%s b=%s c=%s" % (format_param_number(fit.get("a")),
                                           format_param_number(fit.get("b")),
                                           format_param_number(fit.get("c"))))
+    if "offset_ps" in fit:
+        pieces.append("offset=%+.5g ps" % fit["offset_ps"])
     if fit.get("rms") is not None:
         pieces.append("RMS=%s ps" % format_param_number(fit.get("rms")))
     mode = CHIRP_OUTPUT_MODE_SHORT.get(params.get("output_mode"),
@@ -1049,8 +1054,11 @@ def shifted_time_axis(times, t0):
     return np.asarray(times, dtype=float) - float(t0)
 
 
-def chirp_t0_curve(wavelengths, a, b, c, wl_bounds=None):
-    """t0(x) = a + b x^-2 + c x^-4, clipped to the fitted wavelength span."""
+def chirp_t0_curve(wavelengths, a, b, c, wl_bounds=None, *, model=None):
+    """Evaluate a recorded model, retaining monotone clipping only for legacy fits."""
+    if model is not None:
+        from .auto_chirp import evaluate
+        return evaluate(wavelengths, model, wl_bounds)
     wl = np.asarray(wavelengths, dtype=float)
     eval_wl = wl
     if wl_bounds is not None:
@@ -1110,11 +1118,18 @@ def chirp_dense_time_axis(times, start=-2.0, stop=10.0, extra_points=60):
     return np.unique(np.concatenate((base, extra)))
 
 
-def chirp_correct_common(wavelengths, times, data, a, b, c, wl_bounds=None):
+def chirp_correct_common(wavelengths, times, data, a, b, c, wl_bounds=None, *, t0=None):
     """按绝对 t0 平移每个波长，并将其信号起点对齐到 0 ps。"""
     times = np.asarray(times, dtype=float).ravel()
     data = np.asarray(data, dtype=float)
-    t0 = chirp_t0_curve(wavelengths, a, b, c, wl_bounds)
+    if t0 is None:
+        t0 = chirp_t0_curve(wavelengths, a, b, c, wl_bounds)
+    if np.any(np.diff(times) < 0):
+        order = np.argsort(times)
+        times, data = times[order], data[:, order]
+        restore = np.argsort(order)
+    else:
+        restore = slice(None)
     nwl, nt = data.shape
     corrected = np.full((nwl, nt), np.nan, dtype=float)
     for i in range(nwl):
@@ -1122,18 +1137,19 @@ def chirp_correct_common(wavelengths, times, data, a, b, c, wl_bounds=None):
         # corrected(t) = original(t + tau)，即把长波信号提前
         corrected[i, :] = np.interp(times + tau, times, data[i, :],
                                     left=np.nan, right=np.nan)
-    return corrected
+    return corrected[:, restore]
 
 
 def chirp_correct_high_order(wavelengths, times, data, a, b, c, start=-2.0,
-                             stop=10.0, extra_points=60, wl_bounds=None):
+                             stop=10.0, extra_points=60, wl_bounds=None, *, t0=None):
     """Correct all wavelengths on a denser common axis using cubic interpolation."""
     wavelengths = np.asarray(wavelengths, dtype=float).ravel()
     times = np.asarray(times, dtype=float).ravel()
     data = np.asarray(data, dtype=float)
     output_times = chirp_dense_time_axis(times, start=start, stop=stop,
                                          extra_points=extra_points)
-    t0 = chirp_t0_curve(wavelengths, a, b, c, wl_bounds)
+    if t0 is None:
+        t0 = chirp_t0_curve(wavelengths, a, b, c, wl_bounds)
     corrected = np.full((data.shape[0], output_times.size), np.nan, dtype=float)
     for i, tau in enumerate(t0):
         corrected[i, :] = cubic_interpolate_1d(times, data[i, :], output_times + tau)
