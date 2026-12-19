@@ -160,6 +160,88 @@ class BatchCliTests(unittest.TestCase):
             self.assertEqual(rev["count"], 2)
             self.assertEqual([i["source"] for i in rev["items"]], ["b.csv", "c.csv"])
 
+    def test_batch_checkpoint_saved_on_chirp_failure_and_resumable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            # 1. Single file: background succeeds, pure-noise signal fails auto_chirp.
+            rng = np.random.default_rng(7)
+            wl = np.linspace(480.0, 620.0, 25)
+            times = np.linspace(-2.0, 5.0, 40)
+            noise = rng.normal(0.003, 1e-4, size=(wl.size, times.size))
+            noise_csv = tmp_path / "noisy_only.csv"
+            write_dataset_csv(str(noise_csv), Dataset.derived(times, wl, noise, noise_csv.name))
+
+            out_buf = io.StringIO()
+            with contextlib.redirect_stdout(out_buf):
+                code = run_batch_cli([
+                    "run", str(noise_csv),
+                    "--bg-mode", "time_window",
+                    "--bg-t-max", "-0.5",
+                    "--bg-estimator", "mean",
+                    "--chirp", "auto",
+                ])
+            self.assertEqual(code, 1)
+            payload = json.loads(out_buf.getvalue())
+            item = payload["items"][0]
+            self.assertEqual(item["status"], "failed")
+            self.assertEqual(item["failed_stage"], "chirp")
+            self.assertIsNotNone(item["bg_after_mod"])
+            self.assertLess(abs(item["bg_after_mod"]), 0.05)
+
+            ckpt_path = Path(item["checkpoint_tas"])
+            self.assertTrue(ckpt_path.is_file())
+            ckpt = json.loads(ckpt_path.read_text(encoding="utf-8"))
+            self.assertEqual(ckpt["format"], "TA Analyzer Project")
+            self.assertEqual(len(ckpt["pipeline"]), 1)
+            self.assertEqual(ckpt["pipeline"][0]["op"], "background_subtract")
+            self.assertEqual(ckpt["current_node"], "n1")
+
+            # Checkpoint replays cleanly via existing --recipe CLI.
+            replay_dir = tmp_path / "ckpt_replay"
+            self.assertEqual(
+                run_recipe_cli(["--recipe", str(ckpt_path), "--out", str(replay_dir)]),
+                0,
+            )
+
+            # review-list exposes resume_target pointing to checkpoint_tas.
+            rev_buf = io.StringIO()
+            with contextlib.redirect_stdout(rev_buf):
+                rc = run_batch_cli(["review-list", payload["summary_json"]])
+            self.assertEqual(rc, 0)
+            rev = json.loads(rev_buf.getvalue())
+            self.assertEqual(rev["items"][0]["resume_target"], str(ckpt_path))
+
+            # 2. Paired manifest: bg + chirp succeed, polarization calibration fails -> saves both channels.
+            co = _write_chirped_csv(tmp_path / "pair_Co.csv", scale=1.2)
+            cr = _write_chirped_csv(tmp_path / "pair_Cross.csv", scale=0.8)
+            manifest = tmp_path / "bad_pairs.csv"
+            # Calibration window far outside measured time range (100..200 ps) triggers failure.
+            manifest.write_text(
+                "a,b,mode,output,calibrate_region,calibrate_method\n"
+                f"{co.name},{cr.name},circular,polarization,500;580;100.0;200.0,mean\n",
+                encoding="utf-8",
+            )
+            pair_buf = io.StringIO()
+            with contextlib.redirect_stdout(pair_buf):
+                pcode = run_batch_cli([
+                    "run",
+                    "--pairs-manifest", str(manifest),
+                    "--bg-mode", "time_window",
+                    "--bg-t-max", "-0.5",
+                    "--chirp", "auto",
+                ])
+            self.assertEqual(pcode, 1)
+            pitem = json.loads(pair_buf.getvalue())["items"][0]
+            self.assertEqual(pitem["failed_stage"], "polarization")
+            pckpt_path = Path(pitem["checkpoint_tas"])
+            self.assertTrue(pckpt_path.is_file())
+            pckpt = json.loads(pckpt_path.read_text(encoding="utf-8"))
+            self.assertEqual(len(pckpt["sources"]), 2)
+            self.assertEqual([s["op"] for s in pckpt["pipeline"]], [
+                "background_subtract", "chirp_correct",
+                "background_subtract", "chirp_correct",
+            ])
+
 
 if __name__ == "__main__":
     unittest.main()

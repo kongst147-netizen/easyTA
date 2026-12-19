@@ -27,6 +27,7 @@ from .core.kernel import (
     CHIRP_HIGH_ORDER_DEFAULTS,
     VIEW_OPS,
     compute_background_preview,
+    ensure_not_source_file,
     json_safe,
     matrix_fingerprint,
     pipeline_suffix_chain,
@@ -35,9 +36,38 @@ from .core.ops import difference as diff_op
 from .core.ops import polarization as pol_op
 from .core.pipeline import apply_pipeline_steps
 from .core.workflow_export import (
+    _write_json_file,
+    build_headless_project_payload,
     export_workflow_bundle,
     normalize_source_records,
 )
+
+
+class _StageError(Exception):
+    """Carry completed upstream steps when a later pipeline stage fails."""
+
+    def __init__(self, stage, steps, current_node, diag, cause):
+        super().__init__(str(cause))
+        self.stage = str(stage)
+        self.steps = list(steps or [])
+        self.current_node = current_node
+        self.diag = dict(diag or {})
+        self.cause = cause
+
+
+def _write_checkpoint_tas(primary_dir, stem, source_records, steps, current_node):
+    """Save completed upstream steps as a resumable `<stem>_checkpoint.tas`."""
+    if not steps:
+        return None
+    norm_sources = normalize_source_records(source_records)
+    source_paths = [rec["path"] for rec in norm_sources if rec.get("path")]
+    target = os.path.join(os.path.abspath(str(primary_dir)), f"{stem}_checkpoint.tas")
+    ensure_not_source_file(target, source_paths)
+    payload = build_headless_project_payload(
+        norm_sources, steps, target, current_node=current_node,
+    )
+    _write_json_file(target, payload)
+    return os.path.abspath(target)
 
 SUPPORTED_EXTS = (".csv", ".ufs")
 
@@ -184,91 +214,97 @@ def _process_single_dataset(
     seq = int(node_seq_start)
 
     # --- Background subtraction ---
-    bg_params = _default_bg_params(ds, bg_mode, bg_estimator, bg_t_min, bg_t_max, bg_n_first)
-    if bg_params is not None:
-        node_id = f"n{seq}"
-        seq += 1
-        if bg_params.get("mode") == "dataset":
-            if bg_ds is None:
-                raise ValueError("bg_mode='file' requires --bg-file.")
-            bg_node_id = batch_core.BACKGROUND_NODE_ID
-            node_map[bg_node_id] = bg_ds
-            inputs = [current_id, bg_node_id]
-        else:
-            inputs = [current_id]
-            preview = compute_background_preview(
-                ds.times, ds.wavelengths, ds.data,
-                mode=bg_params.get("mode", "first_n"),
-                n_first=bg_params.get("n_first"),
-                t_min=bg_params.get("t_min"),
-                t_max=bg_params.get("t_max"),
-                estimator=bg_params.get("estimator", "mean"),
-            )
-            diag["bg"] = {
-                "mode": bg_params.get("mode", "first_n"),
-                "estimator": preview["effective_estimator"],
-                "n_frames": int(preview["n_frames"]),
-                "outlier_count": int(preview["outlier_count"]),
-                "before_mean_mod": float(preview["raw_mean"] * 1000.0) if np.isfinite(preview["raw_mean"]) else None,
-                "after_mean_mod": float(preview["residual_mean"] * 1000.0) if np.isfinite(preview["residual_mean"]) else None,
-                "after_rms_mod": float(preview["residual_rms"] * 1000.0) if np.isfinite(preview["residual_rms"]) else None,
-            }
-        step = {"id": node_id, "op": "background_subtract", "inputs": inputs, "params": bg_params}
-        created, _ = apply_pipeline_steps(node_map, [step], check=False)
-        out = created[-1]
-        step["verify"] = matrix_fingerprint(out.times, out.wavelengths, out.data)
-        steps.append(step)
-        current_id = node_id
+    try:
+        bg_params = _default_bg_params(ds, bg_mode, bg_estimator, bg_t_min, bg_t_max, bg_n_first)
+        if bg_params is not None:
+            node_id = f"n{seq}"
+            seq += 1
+            if bg_params.get("mode") == "dataset":
+                if bg_ds is None:
+                    raise ValueError("bg_mode='file' requires --bg-file.")
+                bg_node_id = batch_core.BACKGROUND_NODE_ID
+                node_map[bg_node_id] = bg_ds
+                inputs = [current_id, bg_node_id]
+            else:
+                inputs = [current_id]
+                preview = compute_background_preview(
+                    ds.times, ds.wavelengths, ds.data,
+                    mode=bg_params.get("mode", "first_n"),
+                    n_first=bg_params.get("n_first"),
+                    t_min=bg_params.get("t_min"),
+                    t_max=bg_params.get("t_max"),
+                    estimator=bg_params.get("estimator", "mean"),
+                )
+                diag["bg"] = {
+                    "mode": bg_params.get("mode", "first_n"),
+                    "estimator": preview["effective_estimator"],
+                    "n_frames": int(preview["n_frames"]),
+                    "outlier_count": int(preview["outlier_count"]),
+                    "before_mean_mod": float(preview["raw_mean"] * 1000.0) if np.isfinite(preview["raw_mean"]) else None,
+                    "after_mean_mod": float(preview["residual_mean"] * 1000.0) if np.isfinite(preview["residual_mean"]) else None,
+                    "after_rms_mod": float(preview["residual_rms"] * 1000.0) if np.isfinite(preview["residual_rms"]) else None,
+                }
+            step = {"id": node_id, "op": "background_subtract", "inputs": inputs, "params": bg_params}
+            created, _ = apply_pipeline_steps(node_map, [step], check=False)
+            out = created[-1]
+            step["verify"] = matrix_fingerprint(out.times, out.wavelengths, out.data)
+            steps.append(step)
+            current_id = node_id
+    except Exception as exc:
+        raise _StageError("background", steps, current_id, diag, exc) from exc
 
     # --- Chirp correction ---
     c_mode = str(chirp_mode or "auto").strip().lower()
     if c_mode != "none":
-        cur_ds = node_map[current_id]
-        node_id = f"n{seq}"
-        seq += 1
-        if c_mode == "auto":
-            fit_state = auto_chirp.fit(
-                cur_ds.wavelengths, cur_ds.times, cur_ds.data,
-                mode=chirp_signal, excluded=chirp_excluded or (), choice=chirp_model,
-            )
-            c_params = _build_auto_chirp_params(
-                fit_state, output_mode=chirp_output_mode, heatmap_mode=chirp_heatmap_mode,
-            )
-            detect = fit_state.get("detect") or {}
-            diag["chirp"] = {
-                "mode": "auto",
-                "quality": detect.get("quality"),
-                "model_kind": (fit_state.get("model") or {}).get("kind"),
-                "rms_ps": float(fit_state["rms"]),
-                "coverage": float(detect.get("coverage")) if detect.get("coverage") is not None else None,
-                "count": detect.get("count"),
-                "total": detect.get("total"),
-            }
-        elif c_mode == "ref":
-            if not isinstance(ref_chirp_params, dict):
-                raise ValueError("--chirp ref requires --chirp-ref <workflow.tas>.")
-            c_params = json_safe(ref_chirp_params)
-            offset_ps = 0.0
-            if chirp_ref_offset:
-                offset_ps = float(auto_chirp.reference_offset(cur_ds, c_params))
-                c_params.setdefault("fit", {})["offset_ps"] = offset_ps
-            diag["chirp"] = {
-                "mode": "ref",
-                "quality": "good",
-                "model_kind": ((c_params.get("fit") or {}).get("model") or {}).get("kind", "polynomial"),
-                "rms_ps": (c_params.get("fit") or {}).get("rms"),
-                "coverage": None,
-                "offset_ps": offset_ps,
-            }
-        else:
-            raise ValueError(f"Unknown chirp mode: {chirp_mode}")
+        try:
+            cur_ds = node_map[current_id]
+            node_id = f"n{seq}"
+            seq += 1
+            if c_mode == "auto":
+                fit_state = auto_chirp.fit(
+                    cur_ds.wavelengths, cur_ds.times, cur_ds.data,
+                    mode=chirp_signal, excluded=chirp_excluded or (), choice=chirp_model,
+                )
+                c_params = _build_auto_chirp_params(
+                    fit_state, output_mode=chirp_output_mode, heatmap_mode=chirp_heatmap_mode,
+                )
+                detect = fit_state.get("detect") or {}
+                diag["chirp"] = {
+                    "mode": "auto",
+                    "quality": detect.get("quality"),
+                    "model_kind": (fit_state.get("model") or {}).get("kind"),
+                    "rms_ps": float(fit_state["rms"]),
+                    "coverage": float(detect.get("coverage")) if detect.get("coverage") is not None else None,
+                    "count": detect.get("count"),
+                    "total": detect.get("total"),
+                }
+            elif c_mode == "ref":
+                if not isinstance(ref_chirp_params, dict):
+                    raise ValueError("--chirp ref requires --chirp-ref <workflow.tas>.")
+                c_params = json_safe(ref_chirp_params)
+                offset_ps = 0.0
+                if chirp_ref_offset:
+                    offset_ps = float(auto_chirp.reference_offset(cur_ds, c_params))
+                    c_params.setdefault("fit", {})["offset_ps"] = offset_ps
+                diag["chirp"] = {
+                    "mode": "ref",
+                    "quality": "good",
+                    "model_kind": ((c_params.get("fit") or {}).get("model") or {}).get("kind", "polynomial"),
+                    "rms_ps": (c_params.get("fit") or {}).get("rms"),
+                    "coverage": None,
+                    "offset_ps": offset_ps,
+                }
+            else:
+                raise ValueError(f"Unknown chirp mode: {chirp_mode}")
 
-        step = {"id": node_id, "op": "chirp_correct", "inputs": [current_id], "params": c_params}
-        created, _ = apply_pipeline_steps(node_map, [step], check=False)
-        out = created[-1]
-        step["verify"] = matrix_fingerprint(out.times, out.wavelengths, out.data)
-        steps.append(step)
-        current_id = node_id
+            step = {"id": node_id, "op": "chirp_correct", "inputs": [current_id], "params": c_params}
+            created, _ = apply_pipeline_steps(node_map, [step], check=False)
+            out = created[-1]
+            step["verify"] = matrix_fingerprint(out.times, out.wavelengths, out.data)
+            steps.append(step)
+            current_id = node_id
+        except Exception as exc:
+            raise _StageError("chirp", steps, current_id, diag, exc) from exc
 
     return node_map[current_id], steps, diag, seq
 
@@ -318,9 +354,10 @@ def _write_summary(summary_dir, items):
         handle.write("\n")
 
     fieldnames = [
-        "source", "status", "bg_before_mod", "bg_after_mod",
+        "source", "status", "failed_stage", "bg_before_mod", "bg_after_mod",
         "chirp_mode", "chirp_quality", "chirp_model", "chirp_rms_ps",
-        "chirp_coverage", "primary_csv", "processed_csv", "workflow_tas", "error",
+        "chirp_coverage", "primary_csv", "processed_csv", "workflow_tas",
+        "checkpoint_tas", "error",
     ]
     with open(csv_path, "w", encoding="utf-8", newline="") as handle:
         writer = csv.DictWriter(handle, fieldnames=fieldnames)
@@ -348,6 +385,21 @@ def _cmd_run(args):
         for row in pair_rows:
             label = f"{row['a']} + {row['b']}"
             first_dir = first_dir or os.path.dirname(row["a"])
+            mode = row["mode"]
+            output = row["output"] or (
+                "polarization" if mode == "circular"
+                else "anisotropy" if mode == "linear"
+                else "difference"
+            )
+            primary_dir = os.path.abspath(args.out_dir) if args.out_dir else os.path.dirname(row["a"])
+            stem = os.path.splitext(os.path.basename(row["a"]))[0] + f"_{output}"
+            source_records = [
+                {"id": "s1", "path": row["a"], "name": os.path.basename(row["a"])},
+                {"id": "s2", "path": row["b"], "name": os.path.basename(row["b"])},
+            ]
+            completed_steps = []
+            last_node = "s1"
+            diag_a = {}
             try:
                 ds_a = Dataset(row["a"])
                 ds_b = Dataset(row["b"])
@@ -361,6 +413,8 @@ def _cmd_run(args):
                     ref_chirp_params=ref_chirp_params, chirp_ref_offset=args.chirp_ref_offset,
                     node_seq_start=1,
                 )
+                completed_steps = list(steps_a)
+                last_node = steps_a[-1]["id"] if steps_a else "s1"
                 # For paired channel B, reuse channel A's chirp curve when auto-chirp was used.
                 b_chirp_mode = "ref" if args.chirp == "auto" else args.chirp
                 b_ref_params = (
@@ -378,57 +432,51 @@ def _cmd_run(args):
                     ref_chirp_params=b_ref_params, chirp_ref_offset=args.chirp_ref_offset,
                     node_seq_start=seq,
                 )
-                mode = row["mode"]
-                output = row["output"] or (
-                    "polarization" if mode == "circular"
-                    else "anisotropy" if mode == "linear"
-                    else "difference"
-                )
-                pair = diff_op.prepare_pair(out_a, out_b, t0_b_ps=row["t0_b_ps"])
-                sa, sb = row["scale_a"], row["scale_b"]
-                calibration = None
-                if row["calibrate_region"] is not None:
-                    sb = pol_op.calibrate(pair, tuple(row["calibrate_region"]), row["calibrate_method"], sa)
-                    calibration = {"method": row["calibrate_method"], "scale_a": sa, "scale_b": sb}
-                p_params = {
-                    "mode": mode,
-                    "output": output,
-                    "channels": list(pol_op.ROLES[mode]),
-                    "scale_a": sa,
-                    "scale_b": sb,
-                    "threshold_od": row["threshold_od"] if output in pol_op.RATIOS else 0.0,
-                }
-                if row["t0_b_ps"]:
-                    p_params["t0_b_ps"] = row["t0_b_ps"]
-                if row["calibrate_region"] is not None:
-                    p_params["region"] = row["calibrate_region"]
-                    p_params["calibration"] = calibration
+                completed_steps = list(steps_a) + list(steps_b)
+                last_node = steps_b[-1]["id"] if steps_b else "s2"
+                try:
+                    pair = diff_op.prepare_pair(out_a, out_b, t0_b_ps=row["t0_b_ps"])
+                    sa, sb = row["scale_a"], row["scale_b"]
+                    calibration = None
+                    if row["calibrate_region"] is not None:
+                        sb = pol_op.calibrate(pair, tuple(row["calibrate_region"]), row["calibrate_method"], sa)
+                        calibration = {"method": row["calibrate_method"], "scale_a": sa, "scale_b": sb}
+                    p_params = {
+                        "mode": mode,
+                        "output": output,
+                        "channels": list(pol_op.ROLES[mode]),
+                        "scale_a": sa,
+                        "scale_b": sb,
+                        "threshold_od": row["threshold_od"] if output in pol_op.RATIOS else 0.0,
+                    }
+                    if row["t0_b_ps"]:
+                        p_params["t0_b_ps"] = row["t0_b_ps"]
+                    if row["calibrate_region"] is not None:
+                        p_params["region"] = row["calibrate_region"]
+                        p_params["calibration"] = calibration
 
-                node_a_id = steps_a[-1]["id"] if steps_a else "s1"
-                node_b_id = steps_b[-1]["id"] if steps_b else "s2"
-                pol_node_id = f"n{seq}"
-                pol_step = {
-                    "id": pol_node_id,
-                    "op": "scaled_difference",
-                    "inputs": [node_a_id, node_b_id],
-                    "params": p_params,
-                }
-                node_map = {node_a_id: out_a, node_b_id: out_b}
-                created, _ = apply_pipeline_steps(node_map, [pol_step], check=False)
-                out_pol = created[-1]
-                pol_step["verify"] = matrix_fingerprint(out_pol.times, out_pol.wavelengths, out_pol.data)
+                    node_a_id = steps_a[-1]["id"] if steps_a else "s1"
+                    node_b_id = steps_b[-1]["id"] if steps_b else "s2"
+                    pol_node_id = f"n{seq}"
+                    pol_step = {
+                        "id": pol_node_id,
+                        "op": "scaled_difference",
+                        "inputs": [node_a_id, node_b_id],
+                        "params": p_params,
+                    }
+                    node_map = {node_a_id: out_a, node_b_id: out_b}
+                    created, _ = apply_pipeline_steps(node_map, [pol_step], check=False)
+                    out_pol = created[-1]
+                    pol_step["verify"] = matrix_fingerprint(out_pol.times, out_pol.wavelengths, out_pol.data)
+                except Exception as exc:
+                    raise _StageError("polarization", completed_steps, last_node, diag_a, exc) from exc
 
                 full_steps = steps_a + steps_b + [pol_step]
-                stem = os.path.splitext(os.path.basename(row["a"]))[0] + f"_{output}"
-                primary_dir = os.path.abspath(args.out_dir) if args.out_dir else os.path.dirname(row["a"])
                 manifest = export_workflow_bundle(
                     primary_dir=primary_dir,
                     stem=stem,
                     datasets_to_export=[(out_pol, f"_{output}")],
-                    source_records=[
-                        {"id": "s1", "path": row["a"], "name": os.path.basename(row["a"])},
-                        {"id": "s2", "path": row["b"], "name": os.path.basename(row["b"])},
-                    ],
+                    source_records=source_records,
                     pipeline=full_steps,
                     keep_processed_copy=keep_processed,
                     diagnostics={"channel_a": diag_a, "polarization": p_params},
@@ -439,6 +487,7 @@ def _cmd_run(args):
                 summary_items.append({
                     "source": label,
                     "status": status,
+                    "failed_stage": None,
                     "bg_before_mod": bg_d.get("before_mean_mod"),
                     "bg_after_mod": bg_d.get("after_mean_mod"),
                     "chirp_mode": c_diag.get("mode"),
@@ -453,12 +502,36 @@ def _cmd_run(args):
                         else None
                     ),
                     "workflow_tas": manifest["primary"]["tas_path"],
+                    "checkpoint_tas": None,
                     "error": None,
                 })
-            except Exception as exc:    # noqa: BLE001
+            except _StageError as exc:
+                saved_steps = completed_steps + list(exc.steps) if exc.stage != "polarization" and completed_steps else list(exc.steps)
+                checkpoint_path = _write_checkpoint_tas(
+                    primary_dir, stem, source_records, saved_steps, exc.current_node,
+                )
+                bg_d = (diag_a or exc.diag).get("bg") or {}
                 summary_items.append({
                     "source": label,
                     "status": "failed",
+                    "failed_stage": exc.stage,
+                    "bg_before_mod": bg_d.get("before_mean_mod"),
+                    "bg_after_mod": bg_d.get("after_mean_mod"),
+                    "checkpoint_tas": checkpoint_path,
+                    "error": str(exc),
+                })
+            except Exception as exc:    # noqa: BLE001
+                checkpoint_path = _write_checkpoint_tas(
+                    primary_dir, stem, source_records, completed_steps, last_node,
+                )
+                bg_d = diag_a.get("bg") or {}
+                summary_items.append({
+                    "source": label,
+                    "status": "failed",
+                    "failed_stage": "load",
+                    "bg_before_mod": bg_d.get("before_mean_mod"),
+                    "bg_after_mod": bg_d.get("after_mean_mod"),
+                    "checkpoint_tas": checkpoint_path,
                     "error": str(exc),
                 })
     else:
@@ -467,6 +540,9 @@ def _cmd_run(args):
             raise ValueError("No matching CSV/UFS input files found.")
         first_dir = os.path.dirname(inputs[0])
         for path in inputs:
+            stem = os.path.splitext(os.path.basename(path))[0]
+            primary_dir = os.path.abspath(args.out_dir) if args.out_dir else os.path.dirname(path)
+            source_records = normalize_source_records([{"id": "s1", "path": path, "name": os.path.basename(path)}])
             try:
                 ds = Dataset(path)
                 out_ds, steps, diag, _seq = _process_single_dataset(
@@ -479,14 +555,12 @@ def _cmd_run(args):
                     ref_chirp_params=ref_chirp_params, chirp_ref_offset=args.chirp_ref_offset,
                     node_seq_start=1,
                 )
-                stem = os.path.splitext(os.path.basename(path))[0]
                 suffix = pipeline_suffix_chain(steps) or "_processed"
-                primary_dir = os.path.abspath(args.out_dir) if args.out_dir else os.path.dirname(path)
                 manifest = export_workflow_bundle(
                     primary_dir=primary_dir,
                     stem=stem,
                     datasets_to_export=[(out_ds, suffix)],
-                    source_records=normalize_source_records([{"id": "s1", "path": path, "name": os.path.basename(path)}]),
+                    source_records=source_records,
                     pipeline=steps,
                     keep_processed_copy=keep_processed,
                     diagnostics=diag,
@@ -497,6 +571,7 @@ def _cmd_run(args):
                 summary_items.append({
                     "source": path,
                     "status": status,
+                    "failed_stage": None,
                     "bg_before_mod": bg_d.get("before_mean_mod"),
                     "bg_after_mod": bg_d.get("after_mean_mod"),
                     "chirp_mode": c_diag.get("mode"),
@@ -511,12 +586,29 @@ def _cmd_run(args):
                         else None
                     ),
                     "workflow_tas": manifest["primary"]["tas_path"],
+                    "checkpoint_tas": None,
                     "error": None,
+                })
+            except _StageError as exc:
+                checkpoint_path = _write_checkpoint_tas(
+                    primary_dir, stem, source_records, exc.steps, exc.current_node,
+                )
+                bg_d = exc.diag.get("bg") or {}
+                summary_items.append({
+                    "source": path,
+                    "status": "failed",
+                    "failed_stage": exc.stage,
+                    "bg_before_mod": bg_d.get("before_mean_mod"),
+                    "bg_after_mod": bg_d.get("after_mean_mod"),
+                    "checkpoint_tas": checkpoint_path,
+                    "error": str(exc),
                 })
             except Exception as exc:    # noqa: BLE001
                 summary_items.append({
                     "source": path,
                     "status": "failed",
+                    "failed_stage": "load",
+                    "checkpoint_tas": None,
                     "error": str(exc),
                 })
 
@@ -540,7 +632,16 @@ def _cmd_review_list(args):
     with open(args.summary_json, "r", encoding="utf-8") as handle:
         data = json.load(handle)
     items = data.get("items") or []
-    flagged = [item for item in items if item.get("status") in ("review", "failed")]
+    flagged = []
+    for item in items:
+        if item.get("status") in ("review", "failed"):
+            entry = dict(item)
+            entry["resume_target"] = (
+                item.get("checkpoint_tas")
+                or item.get("workflow_tas")
+                or item.get("source")
+            )
+            flagged.append(entry)
     _emit({
         "ok": True,
         "summary_json": os.path.abspath(args.summary_json),
