@@ -33,4 +33,4 @@
 
 - **拟合开发**　[动力学拟合设计](kinetics-fitting-plan.md) · [开发交接](kinetics-fitting-handoff.md)
 - **界面与工程**　[交互与架构优化](project-optimization-plan.md) · [主界面交互](main-ui-ux-plan.md) · [菜单重构](menu-bar-redesign-plan.md) · [首次启动导览](onboarding-tour-plan.md)
-- **尚在规划**　[AI 助手接入方案](ai-assistant-plan.md)
+- **尚在规划**　[AI 助手接入方案](ai-assistant-plan.md) · [Agent 工作流集成计划](agent-workflow-plan.md)
