@@ -712,18 +712,29 @@ def restore_project_views(app, settings):
         app.ranges.lock_all_bl = False
 
 
-def write_project(app, path):
-    """Serialize the current project payload to disk and record the save."""
-    safe_payload = json_safe(app._project_payload(path))
-    with open(path, "w", encoding="utf-8") as handle:
+def write_project_snapshot(app, path, *, update_project_path=False):
+    """Serialize the current project payload without mutating workspace metadata."""
+    abs_path = os.path.abspath(str(path))
+    parent = os.path.dirname(abs_path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    safe_payload = json_safe(app._project_payload(abs_path))
+    with open(abs_path, "w", encoding="utf-8") as handle:
         _write_compact_json(safe_payload, handle)
         handle.write("\n")
-    app.project_path = os.path.abspath(path)
-    mark_workspace_clean(app)
-    prefs_mod.add_recent_path(prefs_mod.RECENT_PROJECTS_KEY, app.project_path)
-    rebuild_recent = getattr(app, "_rebuild_recent_menu", None)
-    if callable(rebuild_recent):
-        rebuild_recent()
+    if update_project_path:
+        app.project_path = abs_path
+        mark_workspace_clean(app)
+        prefs_mod.add_recent_path(prefs_mod.RECENT_PROJECTS_KEY, app.project_path)
+        rebuild_recent = getattr(app, "_rebuild_recent_menu", None)
+        if callable(rebuild_recent):
+            rebuild_recent()
+    return abs_path
+
+
+def write_project(app, path):
+    """Serialize the current project payload to disk and record the save."""
+    write_project_snapshot(app, path, update_project_path=True)
     app._journal("project", "save_project",
                  "Saved project %s" % os.path.basename(str(path)),
                  {"path": app.project_path,

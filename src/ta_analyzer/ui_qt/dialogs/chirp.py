@@ -943,6 +943,31 @@ class ChirpDialog(DialogBase):
         self.draw_heat(True)
         return self.fit_state
 
+    def configure_auto(self, *, signal=None, model_choice=None, excluded=None,
+                       output_mode=None, heatmap_mode=None):
+        """Programmatically configure auto-chirp controls without modal popups."""
+        if signal is not None:
+            idx = self.signal_combo.findData(str(signal))
+            if idx >= 0:
+                self.signal_combo.setCurrentIndex(idx)
+        if model_choice is not None:
+            idx = self.model_combo.findData(str(model_choice))
+            if idx >= 0:
+                self.model_combo.setCurrentIndex(idx)
+        if excluded is not None:
+            if isinstance(excluded, str):
+                self.exclude_edit.setText(excluded)
+            else:
+                parts = []
+                for item in excluded:
+                    if isinstance(item, (list, tuple)) and len(item) == 2:
+                        parts.append("%g-%g" % (float(item[0]), float(item[1])))
+                self.exclude_edit.setText(", ".join(parts))
+        if output_mode is not None:
+            self.set_kinetics_mode(output_mode)
+        if heatmap_mode is not None:
+            self.set_heatmap_mode(heatmap_mode)
+
     def set_kinetics_mode(self, mode_or_label):
         """程序化选择 kinetics 输出模式（mode 名或 v1 下拉文字）。"""
         canonical = CHIRP_MODE_BY_LABEL.get(mode_or_label, mode_or_label)

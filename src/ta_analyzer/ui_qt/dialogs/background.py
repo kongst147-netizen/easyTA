@@ -474,6 +474,84 @@ class BackgroundDialog(DialogBase):
             self.app._chirp_main_view_snapshot = None
         self.cancel()
 
+    def configure(self, *, mode=None, estimator=None, t_min=None, t_max=None,
+                  n_first=None):
+        """Programmatically configure inputs and render a silent preview."""
+        self._auto_timer.stop()
+        if mode is not None:
+            self.set_mode(mode)
+        if estimator is not None:
+            self.set_estimator(estimator)
+        if mode == "first_n" or (mode is None and self.mode() == "first_n"):
+            if n_first is not None:
+                self.n_edit.setText(str(int(n_first)))
+        else:
+            if t_min is not None:
+                self.t_min_edit.setText("" if t_min == "" else format_param_number(t_min))
+            if t_max is not None:
+                self.t_max_edit.setText(format_param_number(t_max))
+        if n_first is not None and mode == "first_n":
+            self.n_edit.setText(str(int(n_first)))
+        self._sync_mode_visibility()
+        return self._preview(silent=True)
+
+    def preview_summary(self):
+        """Return structured diagnostics from the latest preview, or None."""
+        state = self._fit_state or {}
+        if "params" not in state or "preview" not in state:
+            return None
+        preview = state["preview"]
+        parsed = state.get("parsed") or {}
+        raw_mean = preview.get("raw_mean", np.nan)
+        raw_rms = preview.get("raw_rms", np.nan)
+        res_mean = preview.get("residual_mean", np.nan)
+        res_rms = preview.get("residual_rms", np.nan)
+        t_span = preview.get("t_span")
+        return {
+            "params": dict(state["params"]),
+            "mode": parsed.get("mode"),
+            "estimator": preview.get("effective_estimator") or parsed.get("estimator"),
+            "requested_estimator": parsed.get("estimator"),
+            "fallback_to_median": bool(preview.get("fallback_to_median", False)),
+            "n_frames": int(preview.get("n_frames", 0)),
+            "t_span_ps": [float(t_span[0]), float(t_span[1])] if t_span else None,
+            "n_total_cells": int(np.asarray(preview.get("outlier_mask", [])).size),
+            "outlier_count": int(preview.get("outlier_count", 0)),
+            "before_mean_od": float(raw_mean) if np.isfinite(raw_mean) else None,
+            "before_rms_od": float(raw_rms) if np.isfinite(raw_rms) else None,
+            "after_mean_od": float(res_mean) if np.isfinite(res_mean) else None,
+            "after_rms_od": float(res_rms) if np.isfinite(res_rms) else None,
+            "before_mean_mod": float(raw_mean * 1000.0) if np.isfinite(raw_mean) else None,
+            "before_rms_mod": float(raw_rms * 1000.0) if np.isfinite(raw_rms) else None,
+            "after_mean_mod": float(res_mean * 1000.0) if np.isfinite(res_mean) else None,
+            "after_rms_mod": float(res_rms * 1000.0) if np.isfinite(res_rms) else None,
+            "dataset_node_id": getattr(state.get("dataset"), "node_id", None),
+        }
+
+    def apply_silent(self):
+        """Apply current settings without showing modal QMessageBox dialogs."""
+        source = self._current_dataset()
+        if source is None:
+            raise ValueError("No dataset loaded.")
+        needs_refresh = (
+            self._auto_timer.isActive()
+            or "params" not in self._fit_state
+            or self._fit_state.get("dataset") is not source
+            or self._fit_state.get("inputs_key") != self._current_inputs_key()
+        )
+        if needs_refresh:
+            if self._preview(silent=True) is None:
+                raise ValueError(self.status_label.text() or "Invalid background settings.")
+            source = self._current_dataset()
+            if source is None or "params" not in self._fit_state:
+                raise ValueError("Invalid background settings.")
+        params = dict(self._fit_state["params"])
+        summary = self.preview_summary()
+        dataset = apply_pipeline_step(
+            self.app, "background_subtract", source, params)
+        self._close(applied=True)
+        return dataset, params, summary
+
     def apply(self):
         """应用背景扣除；先按当前控件与当前数据集同步校验，避免记录过期参数。"""
         title = ui_text(self._lang, "bg_title")

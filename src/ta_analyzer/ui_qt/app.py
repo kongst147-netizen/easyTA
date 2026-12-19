@@ -216,6 +216,34 @@ class QtApp(QtWidgets.QMainWindow):
             self.load_paths(list(load_paths), show_errors=False)
         self._mark_workspace_clean()
         smoke_hooks.attach(self)
+        self._bridge_server = None
+        self._bridge_bg_dialog = None
+        self._bridge_diff_dialog = None
+        self._maybe_start_bridge()
+
+    def _maybe_start_bridge(self):
+        """Start localhost agent-control bridge unless disabled or in smoke mode."""
+        try:
+            from ..bridge import is_bridge_disabled
+            if is_bridge_disabled():
+                return
+            import atexit
+            from ..bridge.server import BridgeServer
+            server = BridgeServer(self)
+            server.start()
+            self._bridge_server = server
+            atexit.register(server.stop)
+        except Exception:               # noqa: BLE001 - never block GUI launch
+            self._bridge_server = None
+
+    def _stop_bridge(self):
+        server = getattr(self, "_bridge_server", None)
+        if server is not None:
+            try:
+                server.stop()
+            except Exception:           # noqa: BLE001
+                pass
+            self._bridge_server = None
 
     # ------------------------------------------------------------------ #
     # Window assembly, geometry, native title bar, and floating legends
@@ -325,6 +353,7 @@ class QtApp(QtWidgets.QMainWindow):
             hide = getattr(panel, "hide_floating_legend", None)
             if callable(hide):
                 hide()
+        self._stop_bridge()
         super().closeEvent(event)
 
     def _build_statusbar(self):

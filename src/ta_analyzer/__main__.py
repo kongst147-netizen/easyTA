@@ -117,6 +117,20 @@ def main(argv=None):
     args = list(sys.argv[1:] if argv is None else argv)
     if args:
         first = args[0]
+        if first == "--bridge":
+            os.environ["TA_BRIDGE"] = "1"
+            return _run_gui_qt()
+        if first == "ctl":
+            _enable_cli_output()
+            from .ctl import run_ctl_cli
+            return run_ctl_cli(args[1:])
+        if first == "batch":
+            _enable_cli_output()
+            from .batch_cli import run_batch_cli
+            return run_batch_cli(args[1:])
+        if first == "mcp":
+            from .mcp_server import run_mcp_stdio
+            return run_mcp_stdio(args[1:])
         if first == "--qt":                 # 兼容 B4 前的显式 Qt 开关
             return _run_gui_qt()
         if first.startswith("-"):

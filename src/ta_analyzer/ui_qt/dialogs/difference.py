@@ -1253,6 +1253,96 @@ class ScaledDifferenceDialog(DialogBase):
     def resampled_data_b(self):
         return self._pair["data_b"].copy()
 
+    def configure(self, *, mode=None, output=None, scale_a=None, scale_b=None,
+                  t0_b_ps=None, threshold_od=None, calibrate_region=None,
+                  calibrate_method=None):
+        """Programmatically configure polarization/difference controls and preview."""
+        self.tools.timer.stop()
+        if t0_b_ps is not None:
+            shift = float(t0_b_ps)
+            if shift != float(self._pair.get("t0_b_ps", 0.0)):
+                self._pair = prepare_pair(self._inputs[0], self._inputs[1], t0_b_ps=shift)
+                self._times = self._pair["times"]
+                self._wavelengths = self._pair["wavelengths"]
+                self._render_channels()
+        if mode is not None:
+            idx = self.tools.mode.findData(str(mode))
+            if idx < 0:
+                raise ValueError(f"Unknown mode: {mode}")
+            self.tools.mode.setCurrentIndex(idx)
+        if output is not None:
+            idx = self.tools.output.findData(str(output))
+            if idx < 0:
+                raise ValueError(f"Unknown output '{output}' for mode '{self.tools.mode.currentData()}'")
+            self.tools.output.setCurrentIndex(idx)
+        if threshold_od is not None:
+            self.tools.threshold.setValue(float(threshold_od) * 1000.0)
+        if scale_a is not None or scale_b is not None:
+            cur_a, cur_b = self._scales()
+            self.set_scales(
+                cur_a if scale_a is None else float(scale_a),
+                cur_b if scale_b is None else float(scale_b),
+            )
+        if calibrate_method is not None:
+            idx = self.tools.method.findData(str(calibrate_method))
+            if idx >= 0:
+                self.tools.method.setCurrentIndex(idx)
+        calibrated = None
+        if calibrate_region is not None:
+            if len(calibrate_region) != 4:
+                raise ValueError("calibrate_region must be [wl_min, wl_max, t_min, t_max].")
+            self.tools.set_region(tuple(float(v) for v in calibrate_region))
+            calibrated = bool(self.tools.calibrate())
+        data = self.update_difference(quiet=True)
+        if data is None:
+            raise ValueError(self.status_label.text() or "Invalid polarization/difference configuration.")
+        params = dict(self._applied_scales or {})
+        arr = np.asarray(data, dtype=float)
+        summary = {
+            "params": params,
+            "mode": params.get("mode", self.tools.mode.currentData()),
+            "output": params.get("output", self.tools.output.currentData()),
+            "scale_a": float(params.get("scale_a", 1.0)),
+            "scale_b": float(params.get("scale_b", 1.0)),
+            "t0_b_ps": float(self._pair.get("t0_b_ps", 0.0)),
+            "threshold_od": float(params.get("threshold_od", 0.0)),
+            "resampled": bool(self._pair.get("resampled", False)),
+            "nan_ratio": float(np.count_nonzero(~np.isfinite(arr)) / arr.size) if arr.size else 1.0,
+            "finite_count": int(np.count_nonzero(np.isfinite(arr))),
+            "total_count": int(arr.size),
+            "ratio_label": self._result.get("ratio_label", "") if self._result else "",
+            "calibrated": calibrated,
+            "calibration": dict(self.tools.calibration) if self.tools.calibration else None,
+        }
+        if self.tools.region:
+            try:
+                from ...core.ops import polarization as pol
+                n, mean, rms = pol.residual_stats(
+                    self._pair, self.tools.region,
+                    summary["scale_a"], summary["scale_b"],
+                )
+                summary["residual_stats"] = {
+                    "count": int(n),
+                    "mean_mod": float(mean * 1000.0),
+                    "rms_mod": float(rms * 1000.0),
+                }
+            except ValueError:
+                pass
+        return summary
+
+    def apply_silent(self):
+        """Commit the current previewed result without modal QMessageBox dialogs."""
+        if self.update_difference(quiet=True) is None:
+            raise ValueError(self.status_label.text() or "Invalid polarization/difference settings.")
+        params = dict(self._applied_scales)
+        record = self.tools.matching_analysis(params)
+        if record:
+            params["trace_analysis"] = record
+        saved_with_project = self.app._add_scaled_difference(
+            self._inputs, params, self._result)
+        dataset = self.app.data.dataset
+        return dataset, bool(saved_with_project), params
+
     def set_scales(self, scale_a, scale_b):
         self.scale_a_edit.setText("%g" % float(scale_a))
         self.scale_b_edit.setText("%g" % float(scale_b))
