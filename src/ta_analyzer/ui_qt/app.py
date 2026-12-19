@@ -177,6 +177,7 @@ class QtApp(QtWidgets.QMainWindow):
         self.tr_box_zoom = False
         self.bl_box_zoom = False
         self._avg_band_state = None
+        self._last_avg_range = {}
         self._export_smoke_result = None
         self._origin_export_busy = False
         self._origin_last_result = None

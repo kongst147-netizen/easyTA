@@ -109,8 +109,10 @@ def _request_overlay(app, datasets, which, value, average, title, normalize):
         if app.is_avg_band_active(source):
             bounds = app._avg_band_state["range"]
         else:
-            _, bounds = retained_ops._axis_bounds_and_initial_window(
+            axis_bounds, default_bounds = retained_ops._axis_bounds_and_initial_window(
                 app, source, app.data.dataset)
+            bounds = (retained_ops._saved_avg_range_if_valid(
+                app, source, app.data.dataset, axis_bounds) or default_bounds)
         if not bounds:
             return
         interval = app._ask_range(title, bounds)

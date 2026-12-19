@@ -43,7 +43,7 @@ class MultiDatasetTests(unittest.TestCase):
     def test_switch_preserves_limits_and_average_for_both_profiles(self):
         w = self.w
         for k in ("color", "zoom", "tr", "bl", "avg"):
-            w._actions["action_view_switch_" + k].trigger()
+            w._actions["action_view_switch_" + k].setChecked(True)
         w.heat_panel._zoom_to(((510., 555.), (-.12, .83)))
         w.start_avg_band("bl")
         w.bl_panel._avg_region.setRegion((509., 539.))
@@ -139,7 +139,7 @@ class MultiDatasetTests(unittest.TestCase):
         from ta_analyzer.ui_qt.dialogs.compare_maps import CompareMapsDialog
 
         w = self.w
-        w._actions["action_view_switch_avg"].trigger()
+        w._actions["action_view_switch_avg"].setChecked(True)
         w.start_avg_band("bl")
         w.bl_panel._avg_region.setRegion((500., 520.))
         w.set_current(1, keep_tr=True)
@@ -165,6 +165,42 @@ class MultiDatasetTests(unittest.TestCase):
         menu.findChild(QtGui.QAction, "action_ds_overlay_bl").trigger()
         self.assertEqual(len(w.retained.spectra), 2)
         np.testing.assert_allclose(w.retained.spectra[1][1], self.second.data[:, 7])
+
+    def test_switch_preserves_avg_band_by_default_and_reopen_remembers_last_range(self):
+        w = self.w
+        # Active averaging interval lock is enabled by default for batch work.
+        self.assertTrue(w._actions["action_view_switch_avg"].isChecked())
+        w.start_avg_band("bl")
+        w.bl_panel._avg_region.setRegion((509., 539.))
+        self.qt.processEvents()
+
+        # Switching datasets preserves both active state and exact interval.
+        w.set_current(1)
+        self.qt.processEvents()
+        self.assertTrue(w.is_avg_band_active("bl"))
+        self.assertEqual(w._avg_band_state["range"], (509., 539.))
+        self.assertIs(w._avg_band_state["dataset"], self.second)
+
+        # Canceling and re-opening on another dataset restores the last interval.
+        w.cancel_avg_band()
+        w.set_current(0)
+        self.qt.processEvents()
+        w.start_avg_band("bl")
+        self.qt.processEvents()
+        self.assertEqual(w._avg_band_state["range"], (509., 539.))
+
+        # Opting out cancels the band on switch, while still remembering the last range.
+        w._actions["action_view_switch_avg"].setChecked(False)
+        w.set_current(1)
+        self.qt.processEvents()
+        self.assertFalse(w.is_avg_band_active())
+        w.start_avg_band("bl")
+        self.qt.processEvents()
+        self.assertEqual(w._avg_band_state["range"], (509., 539.))
+
+        # Resetting project clears remembered intervals.
+        w.new_project(confirm=False)
+        self.assertEqual(w._last_avg_range, {})
 
     def test_compare_six_panels_link_both_directions(self):
         w = self.w

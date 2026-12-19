@@ -445,6 +445,7 @@ def average_kinetics_range(app, lo, hi):
         app.show_toast(str(exc))
         return None
     label = app._unique_retained_label("tr", product["label"], dataset)
+    _remember_avg_range(app, "bl", lo, hi)
     app._push_undo("Average Wavelength Kinetics")
     app.retained.curves.append(
         (product["x"].copy(), product["y"].copy(), label))
@@ -494,6 +495,7 @@ def average_spectrum_range(app, lo, hi):
         app.show_toast(str(exc))
         return None
     label = app._unique_retained_label("bl", product["label"], dataset)
+    _remember_avg_range(app, "tr", lo, hi)
     app._push_undo("Average Time Spectrum")
     app.retained.spectra.append(
         (product["x"].copy(), product["y"].copy(), label))
@@ -707,6 +709,45 @@ def export_spectrum_by_label(app, key):
 # --------------------------------------------------------------------------- #
 # Topic 3: Interactive Dragged Shaded Band for Live Interval Averaging
 # --------------------------------------------------------------------------- #
+def _remember_avg_range(app, which, lo, hi):
+    """Remember the latest physical averaging interval chosen on ``which``."""
+    try:
+        pair = tuple(sorted((float(lo), float(hi))))
+    except (TypeError, ValueError):
+        return
+    if not all(np.isfinite(pair)):
+        return
+    store = getattr(app, "_last_avg_range", None)
+    if not isinstance(store, dict):
+        store = {}
+        app._last_avg_range = store
+    store[which] = pair
+
+
+def _saved_avg_range_if_valid(app, which, source_ds, bounds):
+    """Return the remembered [lo, hi] interval if it fits ``source_ds``."""
+    store = getattr(app, "_last_avg_range", None)
+    saved = store.get(which) if isinstance(store, dict) else None
+    if not saved or len(saved) != 2 or not bounds or len(bounds) != 2 or source_ds is None:
+        return None
+    try:
+        lo, hi = sorted((float(saved[0]), float(saved[1])))
+        data_lo, data_hi = float(bounds[0]), float(bounds[1])
+    except (TypeError, ValueError):
+        return None
+    if not (np.isfinite(lo) and np.isfinite(hi) and np.isfinite(data_lo) and np.isfinite(data_hi)):
+        return None
+    tr_scale = normalize_time_scale(getattr(app.view, "tr_scale", "linear"))
+    if which == "tr" and tr_scale == "log" and lo <= 0.0:
+        return None
+    if not (data_lo <= lo <= hi <= data_hi):
+        return None
+    axis = np.asarray(source_ds.wavelengths if which == "bl" else source_ds.times, dtype=float)
+    if not np.any(np.isfinite(axis) & (axis >= lo) & (axis <= hi)):
+        return None
+    return (lo, hi)
+
+
 def is_avg_band_active(app, which=None):
     """Return True if an interactive averaging band is active (optionally for ``which``)."""
     state = getattr(app, "_avg_band_state", None)
@@ -875,7 +916,8 @@ def start_avg_band(app, which, focus_input=False):
             app.show_toast(ui_text(getattr(app, "lang", "EN"), "avg_no_pos_times"))
         return False
 
-    lo, hi = initial
+    reused = _saved_avg_range_if_valid(app, which, source_ds, bounds)
+    lo, hi = reused if reused is not None else initial
     if panel is not None and hasattr(panel, "start_avg_band"):
         ok = panel.start_avg_band(lo, hi, bounds=bounds, focus_input=focus_input)
         if not ok:
@@ -904,6 +946,7 @@ def on_avg_band_changed(app, which, lo, hi):
         cancel_avg_band(app)
         return
     lo, hi = sorted((float(lo), float(hi)))
+    _remember_avg_range(app, which, lo, hi)
     app._avg_band_state["range"] = (lo, hi)
     app._avg_band_state["dataset"] = source_ds
 
