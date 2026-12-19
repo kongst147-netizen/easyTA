@@ -100,8 +100,13 @@ class McpProtocolTests(unittest.TestCase):
         list_resp = handle_rpc_message({"jsonrpc": "2.0", "id": 3, "method": "tools/list"}, client, auto_launch=False)
         names = [t["name"] for t in list_resp["result"]["tools"]]
         self.assertEqual(len(names), len(TOOLS))
-        self.assertEqual(len(names), 10)
-        for required in ("ta_open_data", "ta_get_state", "ta_background", "ta_chirp", "ta_polarization", "ta_capture_view", "ta_export_workflow", "ta_batch_run"):
+        self.assertEqual(len(names), 15)
+        for required in (
+            "ta_open_data", "ta_get_state", "ta_background", "ta_chirp",
+            "ta_polarization", "ta_capture_view", "ta_export_workflow", "ta_batch_run",
+            "ta_average_curve", "ta_fit_kinetics", "ta_fit_spin",
+            "ta_analyze_advanced", "ta_export_external",
+        ):
             self.assertIn(required, names)
 
         # Verify both newline and Content-Length framing round-trip.

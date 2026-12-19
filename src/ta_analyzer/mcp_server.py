@@ -195,6 +195,139 @@ TOOLS = [
             },
         },
     },
+    {
+        "name": "ta_average_curve",
+        "description": "Extract or retain an interval-averaged kinetics curve (wavelength range in nm) or spectrum (time range in ps).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "node_id": {"type": "string"},
+                "kind": {"type": "string", "enum": ["kinetics", "spectrum"], "default": "kinetics"},
+                "lo": {"type": "number"},
+                "hi": {"type": "number"},
+                "retain": {"type": "boolean", "default": True},
+                "show_band": {"type": "boolean", "default": False},
+                "out_csv": {"type": "string"},
+                "include_arrays": {"type": "boolean", "default": False},
+            },
+            "required": ["lo", "hi"],
+        },
+    },
+    {
+        "name": "ta_fit_kinetics",
+        "description": "Run single-curve multi-exponential kinetics fit (scope='single') or SVD/global multi-wavelength kinetics fit (scope='global'), saving results into the workspace.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "scope": {"type": "string", "enum": ["single", "global"], "default": "single"},
+                "node_id": {"type": "string"},
+                "wavelength": {"type": "number"},
+                "wl_range": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2},
+                "components": {"type": "integer", "enum": [1, 2, 3], "default": 1},
+                "range_ps": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2},
+                "range_nm": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2},
+                "exclude_ps": {"type": "array", "items": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2}},
+                "exclude_nm": {"type": "array", "items": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2}},
+                "irf": {"type": "boolean", "default": False},
+                "background": {"type": "boolean", "default": False},
+                "t0": {"type": "number", "default": 0.0},
+                "fwhm": {"type": "number"},
+                "fix_t0": {"type": "boolean", "default": True},
+                "fix_fwhm": {"type": "boolean", "default": False},
+                "svd_only": {"type": "boolean", "default": False},
+                "overlay": {"type": "boolean", "default": False},
+                "save_to_workspace": {"type": "boolean", "default": True},
+                "show_dialog": {"type": "boolean", "default": False},
+                "out_csv": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "ta_fit_spin",
+        "description": "Run joint or spectral-resolved two-channel polarization/anisotropy decay fitting.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "node_a": {"type": "string"},
+                "node_b": {"type": "string"},
+                "mode": {"type": "string", "enum": ["normal", "circular", "linear"], "default": "circular"},
+                "wavelength_range": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2},
+                "baseline": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2},
+                "fit_window": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2},
+                "scale_a": {"type": "number", "default": 1.0},
+                "scale_b": {"type": "number", "default": 1.0},
+                "t0_b_ps": {"type": "number", "default": 0.0},
+                "threshold_od": {"type": "number", "default": 0.0},
+                "components": {"type": "integer", "enum": [1, 2], "default": 1},
+                "offset": {"type": "boolean", "default": False},
+                "fwhm": {"type": "number", "default": 0.0},
+                "irf_zero": {"type": "number", "default": 0.0},
+                "spectral": {"type": "boolean", "default": False},
+                "independent": {"type": "boolean", "default": False},
+                "out_csv": {"type": "string"},
+            },
+            "required": ["node_a", "node_b", "wavelength_range", "baseline", "fit_window"],
+        },
+    },
+    {
+        "name": "ta_analyze_advanced",
+        "description": "Run advanced TA analyses: peak shift/FWHM tracking (kind='peak_tracking'), power dependence (kind='power'), or multiexciton/Auger lifetime analysis (kind='multiexciton').",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "kind": {"type": "string", "enum": ["peak_tracking", "power", "multiexciton"]},
+                "node_id": {"type": "string"},
+                "node_ids": {"type": "array", "items": {"type": "string"}},
+                "powers_uW": {"type": "array", "items": {"type": "number"}},
+                "wl_range": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2},
+                "time_range": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2},
+                "band": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2},
+                "window": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2},
+                "tail": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2},
+                "polarity": {"type": "string"},
+                "method": {"type": "string"},
+                "model": {"type": "string"},
+                "mode": {"type": "string"},
+                "reference": {"type": "number"},
+                "target": {"type": "number"},
+                "factor": {"type": "number"},
+                "zero": {"type": "number"},
+                "fwhm": {"type": "number"},
+                "seeds": {"type": "array", "items": {"type": "number"}},
+                "refine": {"type": "boolean"},
+                "spectral": {"type": "boolean"},
+                "qy": {"type": "number"},
+                "radiative_ps": {"type": "number"},
+                "other_rate": {"type": "number"},
+                "beam": {"type": "object"},
+                "sigma": {"type": "number"},
+                "min_amplitude": {"type": "number"},
+                "baseline_t_max": {"type": "number"},
+                "snr_sigma": {"type": "number"},
+                "shift": {"type": "number"},
+                "bleach": {"type": "boolean"},
+                "show_dialog": {"type": "boolean", "default": False},
+                "out_csv": {"type": "string"},
+                "include_arrays": {"type": "boolean", "default": False},
+            },
+            "required": ["kind"],
+        },
+    },
+    {
+        "name": "ta_export_external",
+        "description": "Export current plots to PowerPoint (.pptx, new or append) or to Origin via the isolated COM helper subprocess (supports plot_key='selftest').",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "target": {"type": "string", "enum": ["pptx", "origin"]},
+                "node_id": {"type": "string"},
+                "path": {"type": "string", "description": "Output .pptx path (for target='pptx')."},
+                "append": {"type": "boolean", "default": False},
+                "plot_key": {"type": "string", "enum": ["all", "spectrum", "kinetics", "heatmap", "selftest"], "default": "all"},
+            },
+            "required": ["target"],
+        },
+    },
 ]
 
 
@@ -304,6 +437,32 @@ def _call_tool(client, name, arguments, *, auto_launch=True):
         result = client.call("export_workflow", args, auto_launch=auto_launch)
     elif name == "ta_batch_run":
         result = _run_batch_tool(args)
+    elif name == "ta_average_curve":
+        result = client.call("average", args, auto_launch=auto_launch)
+    elif name == "ta_fit_kinetics":
+        scope = str(args.get("scope") or "single").strip().lower()
+        action = "global_fit" if scope == "global" else "kinetics_fit"
+        result = client.call(action, args, auto_launch=auto_launch)
+    elif name == "ta_fit_spin":
+        result = client.call("spin_fit", args, auto_launch=auto_launch)
+    elif name == "ta_analyze_advanced":
+        kind = str(args.get("kind") or "").strip().lower()
+        mapping = {
+            "peak_tracking": "peak_tracking",
+            "power": "power_analysis",
+            "multiexciton": "multiexciton",
+        }
+        if kind not in mapping:
+            raise ValueError(f"Unsupported analysis kind: {kind!r}")
+        result = client.call(mapping[kind], args, auto_launch=auto_launch)
+    elif name == "ta_export_external":
+        target = str(args.get("target") or "").strip().lower()
+        if target == "pptx":
+            result = client.call("export_ppt", args, auto_launch=auto_launch)
+        elif target == "origin":
+            result = client.call("export_origin", args, auto_launch=auto_launch)
+        else:
+            raise ValueError(f"Unsupported external export target: {target!r}")
     else:
         raise ValueError(f"Unknown MCP tool: {name}")
 

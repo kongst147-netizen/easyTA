@@ -131,6 +131,130 @@ def _build_parser():
     p_exp.add_argument("--no-md", action="store_true")
     p_exp.add_argument("--no-log", action="store_true")
 
+    # avg
+    p_avg = sub.add_parser("avg", help="Extract/retain interval-averaged kinetics or spectrum.")
+    p_avg.add_argument("--kind", choices=("kinetics", "spectrum"), default="kinetics")
+    p_avg.add_argument("--lo", type=float, required=True)
+    p_avg.add_argument("--hi", type=float, required=True)
+    p_avg.add_argument("--node", dest="node_id", default=None)
+    p_avg.add_argument("--preview-only", action="store_true")
+    p_avg.add_argument("--out", dest="out_csv", default=None)
+    p_avg.add_argument("--include-arrays", action="store_true")
+
+    # fit-kinetics
+    p_fk = sub.add_parser("fit-kinetics", help="Run single-curve multi-exponential kinetics fit.")
+    p_fk.add_argument("--node", dest="node_id", default=None)
+    p_fk.add_argument("--wl", dest="wavelength", type=float, default=None)
+    p_fk.add_argument("--wl-range", nargs=2, type=float, metavar=("LO", "HI"), default=None)
+    p_fk.add_argument("--components", type=int, choices=(1, 2, 3), default=1)
+    p_fk.add_argument("--range", dest="range_ps", nargs=2, type=float, metavar=("LO", "HI"), default=None)
+    p_fk.add_argument("--exclude", dest="exclude_ps", nargs=2, type=float, action="append", metavar=("LO", "HI"), default=None)
+    p_fk.add_argument("--irf", action="store_true")
+    p_fk.add_argument("--t0", type=float, default=0.0)
+    p_fk.add_argument("--fwhm", type=float, default=None)
+    p_fk.add_argument("--free-t0", action="store_true")
+    p_fk.add_argument("--fix-fwhm", action="store_true")
+    p_fk.add_argument("--background", action="store_true")
+    p_fk.add_argument("--overlay", action="store_true")
+    p_fk.add_argument("--no-save", action="store_true")
+    p_fk.add_argument("--show-dialog", action="store_true")
+    p_fk.add_argument("--out", dest="out_csv", default=None)
+
+    # fit-global
+    p_fg = sub.add_parser("fit-global", help="Run SVD preview and/or global multi-wavelength kinetics fit.")
+    p_fg.add_argument("--node", dest="node_id", default=None)
+    p_fg.add_argument("--components", type=int, choices=(1, 2, 3), default=2)
+    p_fg.add_argument("--range-ps", nargs=2, type=float, metavar=("LO", "HI"), default=None)
+    p_fg.add_argument("--range-nm", nargs=2, type=float, metavar=("LO", "HI"), default=None)
+    p_fg.add_argument("--irf", action="store_true")
+    p_fg.add_argument("--t0", type=float, default=0.0)
+    p_fg.add_argument("--fwhm", type=float, default=None)
+    p_fg.add_argument("--background", action="store_true")
+    p_fg.add_argument("--svd-only", action="store_true")
+    p_fg.add_argument("--no-save", action="store_true")
+    p_fg.add_argument("--show-dialog", action="store_true")
+    p_fg.add_argument("--out", dest="out_csv", default=None)
+
+    # fit-spin
+    p_fs = sub.add_parser("fit-spin", help="Run two-channel polarization/anisotropy decay fitting.")
+    p_fs.add_argument("--a", dest="node_a", required=True)
+    p_fs.add_argument("--b", dest="node_b", required=True)
+    p_fs.add_argument("--mode", choices=("normal", "circular", "linear"), default="circular")
+    p_fs.add_argument("--wl-range", nargs=2, type=float, metavar=("LO", "HI"), required=True)
+    p_fs.add_argument("--baseline", nargs=2, type=float, metavar=("LO", "HI"), required=True)
+    p_fs.add_argument("--window", nargs=2, type=float, metavar=("LO", "HI"), required=True)
+    p_fs.add_argument("--scale-a", type=float, default=1.0)
+    p_fs.add_argument("--scale-b", type=float, default=1.0)
+    p_fs.add_argument("--t0-b", dest="t0_b_ps", type=float, default=0.0)
+    p_fs.add_argument("--threshold-od", type=float, default=0.0)
+    p_fs.add_argument("--components", type=int, choices=(1, 2), default=1)
+    p_fs.add_argument("--offset", action="store_true")
+    p_fs.add_argument("--fwhm", type=float, default=0.0)
+    p_fs.add_argument("--irf-zero", type=float, default=0.0)
+    p_fs.add_argument("--spectral", action="store_true")
+    p_fs.add_argument("--independent", action="store_true")
+    p_fs.add_argument("--out", dest="out_csv", default=None)
+
+    # peak-track
+    p_pt = sub.add_parser("peak-track", help="Track spectral peak shift and FWHM broadening over delay.")
+    p_pt.add_argument("--node", dest="node_id", default=None)
+    p_pt.add_argument("--wl-range", nargs=2, type=float, metavar=("LO", "HI"), default=None)
+    p_pt.add_argument("--time-range", nargs=2, type=float, metavar=("LO", "HI"), default=None)
+    p_pt.add_argument("--polarity", choices=("max", "min", "abs"), default="max")
+    p_pt.add_argument("--method", choices=("parabolic", "gaussian", "argmax", "centroid"), default="parabolic")
+    p_pt.add_argument("--min-amplitude", type=float, default=None)
+    p_pt.add_argument("--baseline-t-max", type=float, default=0.0)
+    p_pt.add_argument("--snr", dest="snr_sigma", type=float, default=3.0)
+    p_pt.add_argument("--show-dialog", action="store_true")
+    p_pt.add_argument("--out", dest="out_csv", default=None)
+
+    # power
+    p_pw = sub.add_parser("power", help="Run power-dependence extraction and model fitting.")
+    p_pw.add_argument("--nodes", nargs="*", dest="node_ids", default=None)
+    p_pw.add_argument("--powers", nargs="*", type=float, dest="powers_uW", default=None)
+    p_pw.add_argument("--band", nargs=2, type=float, metavar=("LO", "HI"), required=True)
+    p_pw.add_argument("--window", nargs=2, type=float, metavar=("LO", "HI"), required=True)
+    p_pw.add_argument("--method", default="mean")
+    p_pw.add_argument("--model", choices=("linear", "power", "saturation", "poisson"), default="power")
+    p_pw.add_argument("--shift", type=float, default=0.0)
+    p_pw.add_argument("--bleach", action="store_true")
+    p_pw.add_argument("--beam-json", default=None, help="JSON object of beam_factors kwargs.")
+    p_pw.add_argument("--out", dest="out_csv", default=None)
+
+    # multiexciton
+    p_mx = sub.add_parser("multiexciton", help="Run multiexciton tail-subtraction or cascade Auger analysis.")
+    p_mx.add_argument("--nodes", nargs="*", dest="node_ids", default=None)
+    p_mx.add_argument("--powers", nargs="*", type=float, dest="powers_uW", default=None)
+    p_mx.add_argument("--band", nargs=2, type=float, metavar=("LO", "HI"), required=True)
+    p_mx.add_argument("--mode", choices=("single", "shared", "cascade"), default="single")
+    p_mx.add_argument("--window", nargs=2, type=float, metavar=("LO", "HI"), required=True)
+    p_mx.add_argument("--tail", nargs=2, type=float, metavar=("LO", "HI"), default=None)
+    p_mx.add_argument("--reference", type=float, default=None)
+    p_mx.add_argument("--target", type=float, default=None)
+    p_mx.add_argument("--factor", type=float, default=1.0)
+    p_mx.add_argument("--zero", type=float, default=0.0)
+    p_mx.add_argument("--fwhm", type=float, default=0.0)
+    p_mx.add_argument("--seeds", nargs="*", type=float, default=None)
+    p_mx.add_argument("--refine", action="store_true")
+    p_mx.add_argument("--spectral", action="store_true")
+    p_mx.add_argument("--qy", type=float, default=None)
+    p_mx.add_argument("--radiative-ps", type=float, default=None)
+    p_mx.add_argument("--other-rate", type=float, default=0.0)
+    p_mx.add_argument("--beam-json", default=None)
+    p_mx.add_argument("--sigma", type=float, default=None)
+    p_mx.add_argument("--out", dest="out_csv", default=None)
+
+    # export-ppt
+    p_ppt = sub.add_parser("export-ppt", help="Export current 3 plots to a new or existing PowerPoint (.pptx).")
+    p_ppt.add_argument("--path", required=True)
+    p_ppt.add_argument("--append", action="store_true")
+    p_ppt.add_argument("--node", dest="node_id", default=None)
+
+    # export-origin
+    p_org = sub.add_parser("export-origin", help="Export plots to Origin via isolated COM helper (or selftest).")
+    p_org.add_argument("--plot", dest="plot_key", choices=("all", "spectrum", "kinetics", "heatmap", "selftest"), default="all")
+    p_org.add_argument("--node", dest="node_id", default=None)
+
     return parser
 
 
@@ -254,6 +378,140 @@ def run_ctl_cli(argv):
                 "export_log": not args.no_log,
             }
             result = client.call("export_workflow", params, timeout=args.timeout, auto_launch=auto_launch)
+        elif cmd == "avg":
+            params = {
+                "kind": args.kind,
+                "lo": args.lo,
+                "hi": args.hi,
+                "node_id": args.node_id,
+                "retain": not args.preview_only,
+                "show_band": bool(args.preview_only),
+                "out_csv": args.out_csv,
+                "include_arrays": bool(args.include_arrays),
+            }
+            result = client.call("average", params, timeout=args.timeout, auto_launch=auto_launch)
+        elif cmd == "fit-kinetics":
+            params = {
+                "node_id": args.node_id,
+                "wavelength": args.wavelength,
+                "wl_range": args.wl_range,
+                "components": args.components,
+                "range_ps": args.range_ps,
+                "exclude_ps": args.exclude_ps,
+                "irf": bool(args.irf),
+                "t0": args.t0,
+                "fwhm": args.fwhm,
+                "fix_t0": not args.free_t0,
+                "fix_fwhm": bool(args.fix_fwhm),
+                "background": bool(args.background),
+                "overlay": bool(args.overlay),
+                "save_to_workspace": not args.no_save,
+                "show_dialog": bool(args.show_dialog),
+                "out_csv": args.out_csv,
+            }
+            result = client.call("kinetics_fit", params, timeout=args.timeout, auto_launch=auto_launch)
+        elif cmd == "fit-global":
+            params = {
+                "node_id": args.node_id,
+                "components": args.components,
+                "range_ps": args.range_ps,
+                "range_nm": args.range_nm,
+                "irf": bool(args.irf),
+                "t0": args.t0,
+                "fwhm": args.fwhm,
+                "background": bool(args.background),
+                "svd_only": bool(args.svd_only),
+                "save_to_workspace": not args.no_save,
+                "show_dialog": bool(args.show_dialog),
+                "out_csv": args.out_csv,
+            }
+            result = client.call("global_fit", params, timeout=args.timeout, auto_launch=auto_launch)
+        elif cmd == "fit-spin":
+            params = {
+                "node_a": args.node_a,
+                "node_b": args.node_b,
+                "mode": args.mode,
+                "wavelength_range": args.wl_range,
+                "baseline": args.baseline,
+                "fit_window": args.window,
+                "scale_a": args.scale_a,
+                "scale_b": args.scale_b,
+                "t0_b_ps": args.t0_b_ps,
+                "threshold_od": args.threshold_od,
+                "components": args.components,
+                "offset": bool(args.offset),
+                "fwhm": args.fwhm,
+                "irf_zero": args.irf_zero,
+                "spectral": bool(args.spectral),
+                "independent": bool(args.independent),
+                "out_csv": args.out_csv,
+            }
+            result = client.call("spin_fit", params, timeout=args.timeout, auto_launch=auto_launch)
+        elif cmd == "peak-track":
+            params = {
+                "node_id": args.node_id,
+                "wl_range": args.wl_range,
+                "time_range": args.time_range,
+                "polarity": args.polarity,
+                "method": args.method,
+                "min_amplitude": args.min_amplitude,
+                "baseline_t_max": args.baseline_t_max,
+                "snr_sigma": args.snr_sigma,
+                "show_dialog": bool(args.show_dialog),
+                "out_csv": args.out_csv,
+            }
+            result = client.call("peak_tracking", params, timeout=args.timeout, auto_launch=auto_launch)
+        elif cmd == "power":
+            params = {
+                "node_ids": args.node_ids,
+                "powers_uW": args.powers_uW,
+                "band": args.band,
+                "window": args.window,
+                "method": args.method,
+                "model": args.model,
+                "shift": args.shift,
+                "bleach": bool(args.bleach),
+                "beam": json.loads(args.beam_json) if args.beam_json else None,
+                "out_csv": args.out_csv,
+            }
+            result = client.call("power_analysis", params, timeout=args.timeout, auto_launch=auto_launch)
+        elif cmd == "multiexciton":
+            params = {
+                "node_ids": args.node_ids,
+                "powers_uW": args.powers_uW,
+                "band": args.band,
+                "mode": args.mode,
+                "window": args.window,
+                "tail": args.tail,
+                "reference": args.reference,
+                "target": args.target,
+                "factor": args.factor,
+                "zero": args.zero,
+                "fwhm": args.fwhm,
+                "seeds": args.seeds,
+                "refine": bool(args.refine),
+                "spectral": bool(args.spectral),
+                "qy": args.qy,
+                "radiative_ps": args.radiative_ps,
+                "other_rate": args.other_rate,
+                "beam": json.loads(args.beam_json) if args.beam_json else None,
+                "sigma": args.sigma,
+                "out_csv": args.out_csv,
+            }
+            result = client.call("multiexciton", params, timeout=args.timeout, auto_launch=auto_launch)
+        elif cmd == "export-ppt":
+            params = {
+                "path": args.path,
+                "append": bool(args.append),
+                "node_id": args.node_id,
+            }
+            result = client.call("export_ppt", params, timeout=args.timeout, auto_launch=auto_launch)
+        elif cmd == "export-origin":
+            params = {
+                "plot_key": args.plot_key,
+                "node_id": args.node_id,
+            }
+            result = client.call("export_origin", params, timeout=args.timeout, auto_launch=auto_launch)
         else:
             raise ValueError(f"Unknown command: {cmd}")
 

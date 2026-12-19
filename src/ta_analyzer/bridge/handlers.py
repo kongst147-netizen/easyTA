@@ -950,6 +950,334 @@ def _handle_export_workflow(app, params):
     return manifest
 
 
+def _handle_average(app, params):
+    from ..core import analysis_runner
+
+    kind = str(params.get("kind") or "kinetics").strip().lower()
+    if kind in ("tr", "wavelength"):
+        kind = "kinetics"
+    elif kind in ("bl", "time"):
+        kind = "spectrum"
+    lo, hi = sorted((float(params["lo"]), float(params["hi"])))
+    retain = bool(params.get("retain", True))
+    show_band = bool(params.get("show_band", False))
+    out_csv = params.get("out_csv")
+    include_arrays = bool(params.get("include_arrays", False))
+
+    if params.get("node_id") is not None:
+        source = _select_dataset(app, node_id=params["node_id"])
+    else:
+        _idx, source = _resolve_dataset(app)
+
+    if show_band and not retain:
+        which = "bl" if kind == "kinetics" else "tr"
+        app.start_avg_band(which)
+        app._on_avg_band_changed(which, lo, hi)
+        app._resync_avg_band()
+        _process_events()
+        extract = analysis_runner.run_average_extract(
+            source, kind=kind, lo=lo, hi=hi, out_csv=out_csv, include_arrays=include_arrays,
+        )
+        return {"retained": False, "band_active": True, "which": which, **extract}
+
+    retained_label = None
+    if retain:
+        if kind == "kinetics":
+            retained_label = app.average_kinetics_range(lo, hi)
+        else:
+            retained_label = app.average_spectrum_range(lo, hi)
+        _process_events()
+    extract = analysis_runner.run_average_extract(
+        source, kind=kind, lo=lo, hi=hi, out_csv=out_csv, include_arrays=include_arrays,
+    )
+    return {
+        "retained": bool(retained_label),
+        "retained_label": retained_label,
+        **extract,
+        "state": get_state(app) if retain else None,
+    }
+
+
+def _handle_kinetics_fit(app, params):
+    import uuid
+    from ..core import analysis_runner
+
+    if params.get("node_id") is not None:
+        source = _select_dataset(app, node_id=params["node_id"])
+    else:
+        _idx, source = _resolve_dataset(app)
+
+    summary, parts = analysis_runner.run_kinetics_fit(
+        source,
+        wavelength=params.get("wavelength"),
+        wl_range=params.get("wl_range"),
+        components=int(params.get("components", 1)),
+        range_ps=params.get("range_ps"),
+        exclude_ps=params.get("exclude_ps"),
+        irf=bool(params.get("irf", False)),
+        background=bool(params.get("background", False)),
+        t0=float(params.get("t0", 0.0)),
+        fwhm=params.get("fwhm"),
+        fix_t0=bool(params.get("fix_t0", True)),
+        fix_fwhm=bool(params.get("fix_fwhm", False)),
+        params=params.get("params"),
+        out_csv=params.get("out_csv"),
+        include_arrays=bool(params.get("include_arrays", False)),
+    )
+
+    saved_id = None
+    if bool(params.get("save_to_workspace", True)):
+        times, values, trace_label, extraction, result = parts
+        fit_id = f"kfit_{uuid.uuid4().hex[:8]}"
+        record = {
+            "version": 1,
+            "id": fit_id,
+            "source": {
+                "legend_key": trace_label,
+                "node": getattr(source, "node_id", None),
+                "extraction": extraction,
+            },
+            "comparison_id": None,
+            "batch_fit_id": None,
+            "overlay": bool(params.get("overlay", False)),
+            "input": {"times": times, "values": values},
+            "settings": result["settings"],
+            "result": {k: v for k, v in result.items() if k != "settings"},
+        }
+        app._add_kinetics_fits([record])
+        saved_id = fit_id
+
+    if params.get("show_dialog"):
+        dlg = app.open_kinetics_fit_dialog()
+        _bring_to_front(dlg)
+    _process_events()
+    return {**summary, "saved_fit_id": saved_id}
+
+
+def _handle_global_fit(app, params):
+    import uuid
+    from ..core import analysis_runner
+
+    if params.get("node_id") is not None:
+        source = _select_dataset(app, node_id=params["node_id"])
+    else:
+        _idx, source = _resolve_dataset(app)
+
+    summary, parts = analysis_runner.run_global_kinetics_fit(
+        source,
+        components=int(params.get("components", 2)),
+        range_ps=params.get("range_ps"),
+        range_nm=params.get("range_nm"),
+        exclude_ps=params.get("exclude_ps"),
+        exclude_nm=params.get("exclude_nm"),
+        irf=bool(params.get("irf", False)),
+        background=bool(params.get("background", False)),
+        t0=float(params.get("t0", 0.0)),
+        fwhm=params.get("fwhm"),
+        svd_only=bool(params.get("svd_only", False)),
+        include_sequential=bool(params.get("include_sequential", True)),
+        out_csv=params.get("out_csv"),
+        include_arrays=bool(params.get("include_arrays", False)),
+    )
+
+    saved_id = None
+    if parts is not None and bool(params.get("save_to_workspace", True)):
+        times, wavelengths, values, result = parts
+        fit_id = f"gfit_{uuid.uuid4().hex[:8]}"
+        record = {
+            "version": 1,
+            "id": fit_id,
+            "source": {"node": getattr(source, "node_id", None)},
+            "comparison_id": None,
+            "input": {"times": times, "wavelengths": wavelengths, "values": values},
+            "settings": json_safe(result["settings"]),
+            "result": json_safe({k: v for k, v in result.items() if k != "settings"}),
+        }
+        # Preserve boolean mask dtype in memory (read_global_kinetics_fit_records checks dtype.kind == "b").
+        record["result"]["mask"] = np.asarray(result["mask"], dtype=bool)
+        app._add_global_kinetics_fits([record])
+        saved_id = fit_id
+
+    if params.get("show_dialog"):
+        dlg = app.open_global_kinetics_fit_dialog()
+        _bring_to_front(dlg)
+    _process_events()
+    return {**summary, "saved_fit_id": saved_id}
+
+
+def _handle_spin_fit(app, params):
+    from ..core import analysis_runner
+
+    node_a = params.get("node_a")
+    node_b = params.get("node_b")
+    if not node_a or not node_b:
+        raise ValueError("spin_fit requires both 'node_a' and 'node_b'.")
+    _ia, ds_a = _resolve_dataset(app, node_id=node_a)
+    _ib, ds_b = _resolve_dataset(app, node_id=node_b)
+
+    return analysis_runner.run_spin_fit(
+        ds_a,
+        ds_b,
+        mode=params.get("mode", "circular"),
+        scale_a=float(params.get("scale_a", 1.0)),
+        scale_b=float(params.get("scale_b", 1.0)),
+        t0_b_ps=float(params.get("t0_b_ps", 0.0)),
+        threshold_od=float(params.get("threshold_od", 0.0)),
+        wavelength_range=params["wavelength_range"],
+        baseline=params["baseline"],
+        fit_window=params["fit_window"],
+        components=int(params.get("components", 1)),
+        offset=bool(params.get("offset", False)),
+        fwhm=float(params.get("fwhm", 0.0)),
+        irf_zero=float(params.get("irf_zero", 0.0)),
+        spectral=bool(params.get("spectral", False)),
+        independent=bool(params.get("independent", False)),
+        out_csv=params.get("out_csv"),
+    )
+
+
+def _handle_peak_tracking(app, params):
+    from ..core import analysis_runner
+
+    if params.get("node_id") is not None:
+        source = _select_dataset(app, node_id=params["node_id"])
+    else:
+        _idx, source = _resolve_dataset(app)
+
+    summary = analysis_runner.run_peak_tracking(
+        source,
+        wl_range=params.get("wl_range"),
+        time_range=params.get("time_range"),
+        polarity=params.get("polarity", "max"),
+        method=params.get("method", "parabolic"),
+        min_amplitude=params.get("min_amplitude"),
+        baseline_t_max=float(params.get("baseline_t_max", 0.0)),
+        snr_sigma=float(params.get("snr_sigma", 3.0)),
+        out_csv=params.get("out_csv"),
+        include_arrays=bool(params.get("include_arrays", False)),
+    )
+    if params.get("show_dialog"):
+        dlg = app.open_peak_tracking_dialog()
+        _bring_to_front(dlg)
+        _process_events()
+    return summary
+
+
+def _resolve_power_datasets(app, params):
+    node_ids = params.get("node_ids")
+    powers = params.get("powers_uW")
+    if node_ids:
+        datasets = [_resolve_dataset(app, node_id=nid)[1] for nid in node_ids]
+    else:
+        datasets = [ds for ds in app.data.files if not getattr(ds, "is_derived", False)]
+        if not datasets:
+            datasets = list(app.data.files)
+    if not datasets:
+        raise ValueError("No datasets available for power/multiexciton analysis.")
+    if powers is not None:
+        if len(powers) != len(datasets):
+            raise ValueError(f"powers_uW length ({len(powers)}) must match datasets count ({len(datasets)}).")
+        return list(zip(powers, datasets))
+    return [(None, ds) for ds in datasets]
+
+
+def _handle_power_analysis(app, params):
+    from ..core import analysis_runner
+
+    pairs = _resolve_power_datasets(app, params)
+    return analysis_runner.run_power_analysis(
+        pairs,
+        band=params["band"],
+        window=params["window"],
+        method=params.get("method", "mean"),
+        model=params.get("model", "power"),
+        shift=float(params.get("shift", 0.0)),
+        bleach=bool(params.get("bleach", False)),
+        beam_kwargs=params.get("beam"),
+        out_csv=params.get("out_csv"),
+    )
+
+
+def _handle_multiexciton(app, params):
+    from ..core import analysis_runner
+
+    pairs = _resolve_power_datasets(app, params)
+    return analysis_runner.run_multiexciton_analysis(
+        pairs,
+        band=params["band"],
+        mode=params.get("mode", "single"),
+        window=params["window"],
+        tail=params.get("tail"),
+        reference=params.get("reference"),
+        target=params.get("target"),
+        factor=float(params.get("factor", 1.0)),
+        zero=float(params.get("zero", 0.0)),
+        fwhm=float(params.get("fwhm", 0.0)),
+        seeds=params.get("seeds"),
+        refine=bool(params.get("refine", False)),
+        spectral=bool(params.get("spectral", False)),
+        qy=params.get("qy"),
+        radiative_ps=params.get("radiative_ps"),
+        other_rate=float(params.get("other_rate", 0.0)),
+        beam_kwargs=params.get("beam"),
+        sigma=params.get("sigma"),
+        out_csv=params.get("out_csv"),
+    )
+
+
+def _handle_export_ppt(app, params):
+    from ..export.pptx import _ppt_append_slide, _ppt_write_new
+
+    if params.get("node_id") is not None:
+        _select_dataset(app, node_id=params["node_id"])
+    if app.data.dataset is None:
+        raise ValueError("No dataset is currently loaded.")
+    path = params.get("path")
+    if not path:
+        raise ValueError("'path' is required for export_ppt.")
+    abs_path = os.path.abspath(str(path))
+    if not abs_path.lower().endswith(".pptx"):
+        abs_path += ".pptx"
+    parent = os.path.dirname(abs_path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+
+    append = bool(params.get("append", False))
+    images = app._collect_plot_pngs()
+    if len(images) != 3:
+        raise RuntimeError("The three plot panels are not available yet.")
+    if append:
+        _ppt_append_slide(abs_path, images)
+        action_name, label = "export_ppt_append", "Appended a plot slide to PowerPoint"
+    else:
+        _ppt_write_new(abs_path, images)
+        action_name, label = "export_ppt_new", "Created PowerPoint with 3 plots"
+
+    app._journal("export", action_name, label, {"path": abs_path}, targets=app._file_targets([abs_path]))
+    app.show_toast(f"PPTX saved: {os.path.basename(abs_path)}")
+    return {"path": abs_path, "append": append, "slides_added": 1}
+
+
+def _handle_export_origin(app, params):
+    if params.get("node_id") is not None:
+        _select_dataset(app, node_id=params["node_id"])
+    plot_key = str(params.get("plot_key") or "all").strip().lower()
+    if plot_key == "selftest":
+        res = app._origin_helper_selftest_sync()
+        return {"ok": bool(res.get("ok")), "mode": "selftest", "result": json_safe(res)}
+    if app.data.dataset is None:
+        raise ValueError("No dataset is currently loaded.")
+    keys = ["spectrum", "kinetics", "heatmap"] if plot_key in ("all", "auto", "auto_three") else [plot_key]
+    results = []
+    for key in keys:
+        results.append(json_safe(app._origin_export_isolated_sync(key)))
+    return {
+        "ok": bool(results) and all(bool(item.get("ok")) for item in results),
+        "mode": plot_key,
+        "results": results,
+    }
+
+
 def dispatch(app, action, params=None):
     """Execute one RPC action on the Qt main thread."""
     params = params if isinstance(params, dict) else {}
@@ -986,4 +1314,22 @@ def dispatch(app, action, params=None):
         return _handle_snapshot(app, params)
     if action == "export_workflow":
         return _handle_export_workflow(app, params)
+    if action == "average":
+        return _handle_average(app, params)
+    if action == "kinetics_fit":
+        return _handle_kinetics_fit(app, params)
+    if action == "global_fit":
+        return _handle_global_fit(app, params)
+    if action == "spin_fit":
+        return _handle_spin_fit(app, params)
+    if action == "peak_tracking":
+        return _handle_peak_tracking(app, params)
+    if action == "power_analysis":
+        return _handle_power_analysis(app, params)
+    if action == "multiexciton":
+        return _handle_multiexciton(app, params)
+    if action == "export_ppt":
+        return _handle_export_ppt(app, params)
+    if action == "export_origin":
+        return _handle_export_origin(app, params)
     raise ValueError(f"Unknown bridge action: {action}")
