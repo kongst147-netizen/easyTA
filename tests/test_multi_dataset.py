@@ -202,6 +202,67 @@ class MultiDatasetTests(unittest.TestCase):
         w.new_project(confirm=False)
         self.assertEqual(w._last_avg_range, {})
 
+    def test_switch_preserves_heatmap_color_range_by_default_and_per_quantity(self):
+        w = self.w
+        self.assertTrue(w._actions["action_view_switch_color"].isChecked())
+        w.set_color_levels(-12.0, 8.0)
+        self.qt.processEvents()
+
+        # Switching to another absorbance dataset preserves manual colorbar levels.
+        w.set_current(1)
+        self.qt.processEvents()
+        self.assertEqual((w.ranges.vmin, w.ranges.vmax), (-12.0, 8.0))
+        self.assertEqual(w.heat_panel.levels(), (-12.0, 8.0))
+
+        # Switching to a dimensionless polarization dataset does not leak mOD limits,
+        # and each quantity remembers its own range.
+        pol_ds = Dataset.derived(
+            self.second.times,
+            self.second.wavelengths,
+            np.linspace(-0.3, 0.3, self.second.data.size).reshape(self.second.data.shape),
+            "pol.csv",
+        )
+        pol_ds.ratio_label = "P"
+        w.data.files.append(pol_ds)
+        w._sync_file_list()
+
+        w.set_current(2)
+        self.qt.processEvents()
+        self.assertIsNone(w.ranges.vmin)
+        self.assertIsNone(w.ranges.vmax)
+        w.set_color_levels(-0.5, 0.5)
+        self.qt.processEvents()
+
+        # Switching units while viewing P still rescales remembered absorbance range.
+        from ta_analyzer.io import prefs as prefs_mod
+        with patch.object(prefs_mod, "write_prefs"):
+            w._on_unit_action("OD")
+            self.assertEqual(w._last_color_range[""], (-0.012, 0.008))
+            w._on_unit_action("mOD")
+            self.assertEqual(w._last_color_range[""], (-12.0, 8.0))
+
+        # Switching back restores each quantity's remembered colorbar range.
+        w.set_current(0)
+        self.qt.processEvents()
+        self.assertEqual((w.ranges.vmin, w.ranges.vmax), (-12.0, 8.0))
+        self.assertEqual(w.heat_panel.levels(), (-12.0, 8.0))
+
+        w.set_current(2)
+        self.qt.processEvents()
+        self.assertEqual((w.ranges.vmin, w.ranges.vmax), (-0.5, 0.5))
+        self.assertEqual(w.heat_panel.levels(), (-0.5, 0.5))
+
+        # Unchecking lock resets vmin/vmax to auto on switch.
+        w._actions["action_view_switch_color"].setChecked(False)
+        w.set_current(0)
+        self.qt.processEvents()
+        self.assertIsNone(w.ranges.vmin)
+        self.assertIsNone(w.ranges.vmax)
+
+        # Resetting project clears remembered color ranges.
+        w.new_project(confirm=False)
+        self.assertEqual(w._last_color_range, {})
+
     def test_compare_six_panels_link_both_directions(self):
         w = self.w
         before = w.heat_panel.levels(), w.heat_panel.physical_limits()

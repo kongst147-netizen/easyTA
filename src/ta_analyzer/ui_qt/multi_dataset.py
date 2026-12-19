@@ -20,7 +20,16 @@ def capture_switch(app):
     if app.data.dataset is None:
         return saved
     if locked(app, "color"):
-        saved["color"] = app.heat_panel.levels()
+        levels = app.heat_panel.levels()
+        saved["color"] = levels
+        if (isinstance(levels, (tuple, list)) and len(levels) == 2
+                and all(v is not None and np.isfinite(float(v)) for v in levels)
+                and float(levels[0]) < float(levels[1])):
+            store = getattr(app, "_last_color_range", None)
+            if not isinstance(store, dict):
+                store = {}
+                app._last_color_range = store
+            store[ratio_label(app)] = (float(levels[0]), float(levels[1]))
     if locked(app, "zoom"):
         saved["zoom"] = app.heat_panel.physical_limits()
     for key, panel in (("tr", app.tr_panel), ("bl", app.bl_panel)):

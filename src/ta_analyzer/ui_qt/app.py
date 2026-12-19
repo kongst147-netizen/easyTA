@@ -178,6 +178,7 @@ class QtApp(QtWidgets.QMainWindow):
         self.bl_box_zoom = False
         self._avg_band_state = None
         self._last_avg_range = {}
+        self._last_color_range = {}
         self._export_smoke_result = None
         self._origin_export_busy = False
         self._origin_last_result = None
@@ -839,10 +840,15 @@ class QtApp(QtWidgets.QMainWindow):
         if not (0 <= int(index) < len(self.data.files)):
             return
         saved = multi_dataset.capture_switch(self)
-        if ratio_label(self) != getattr(self.data.files[int(index)], "ratio_label", ""):
+        target_ratio = getattr(self.data.files[int(index)], "ratio_label", "")
+        if ratio_label(self) != target_ratio:
             keep_tr = False
             for key in ("color", "tr", "bl"):
                 saved.pop(key, None)
+            if multi_dataset.locked(self, "color"):
+                remembered = (getattr(self, "_last_color_range", None) or {}).get(target_ratio)
+                if remembered is not None:
+                    saved["color"] = remembered
         if self.is_avg_band_active():
             self.cancel_avg_band()
         previous_wl, previous_t = self._current_selection_values()

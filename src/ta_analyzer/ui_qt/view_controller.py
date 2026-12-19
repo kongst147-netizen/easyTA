@@ -792,6 +792,10 @@ def on_unit_action(app, unit_label, _checked=False):
     ratio = new_scale / old_scale
     app.view.unit_scale = new_scale
     prefs_mod.write_prefs(unit_scale=app.view.unit_scale)
+    color_store = getattr(app, "_last_color_range", None)
+    if isinstance(color_store, dict) and "" in color_store:
+        lo, hi = color_store[""]
+        color_store[""] = (float(lo) * ratio, float(hi) * ratio)
     if ratio_label(app):
         app._sync_unit_actions()
         app.redraw_all()
@@ -1222,6 +1226,17 @@ def set_color_levels(app, vmin, vmax):
     """Programmatically set heatmap color levels and refresh display."""
     app.ranges.vmin = None if vmin is None else float(vmin)
     app.ranges.vmax = None if vmax is None else float(vmax)
+    store = getattr(app, "_last_color_range", None)
+    if not isinstance(store, dict):
+        store = {}
+        app._last_color_range = store
+    key = ratio_label(app)
+    if (app.ranges.vmin is not None and app.ranges.vmax is not None
+            and np.isfinite(app.ranges.vmin) and np.isfinite(app.ranges.vmax)
+            and app.ranges.vmin < app.ranges.vmax):
+        store[key] = (app.ranges.vmin, app.ranges.vmax)
+    elif app.ranges.vmin is None and app.ranges.vmax is None:
+        store.pop(key, None)
     if app.data.dataset is not None:
         app.heat_panel.set_color_levels(
             app.ranges.vmin, app.ranges.vmax,
@@ -1246,6 +1261,9 @@ def clear_color_range(app):
     """Clear manual colorbar limits and return to automatic scaling."""
     app.ranges.vmin = None
     app.ranges.vmax = None
+    store = getattr(app, "_last_color_range", None)
+    if isinstance(store, dict):
+        store.pop(ratio_label(app), None)
     if app.data.dataset is not None:
         app.redraw_heatmap()
     app._sync_peak_tracking_dialog()

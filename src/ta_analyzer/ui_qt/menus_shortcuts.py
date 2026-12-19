@@ -584,7 +584,7 @@ def build_menu(app):
     for key in SWITCH_LOCKS:
         app._add_action(
             locks, "view", "switch_" + key, ui_text(lang, "switch_" + key),
-            checkable=True, checked=(key == "avg"),
+            checkable=True, checked=(key in ("color", "avg")),
             handler=lambda _checked: None)
     app._add_action(
         menu_view, "view", "compare_maps", ui_text(lang, "compare_maps"),

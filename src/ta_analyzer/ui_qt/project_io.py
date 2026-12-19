@@ -754,6 +754,7 @@ def new_project(app, confirm=True):
     if callable(cancel_avg):
         cancel_avg()
     app._last_avg_range = {}
+    app._last_color_range = {}
     app._close_kinetics_fit_dialog()
     app._close_global_kinetics_fit_dialog()
     close_peak = getattr(app, "_close_peak_tracking_dialog", None)
@@ -890,6 +891,7 @@ def open_project_payload(app, payload, path, show_notes=True):
     if callable(cancel_avg):
         cancel_avg()
     app._last_avg_range = {}
+    app._last_color_range = {}
     app._close_kinetics_fit_dialog()
     app._close_global_kinetics_fit_dialog()
     close_peak = getattr(app, "_close_peak_tracking_dialog", None)
