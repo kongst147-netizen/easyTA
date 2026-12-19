@@ -106,6 +106,15 @@ hiddenimports = [
     "ta_analyzer.ui_qt.dialogs.onboarding_layout",
     "ta_analyzer.ui_qt.dialogs.onboarding_overlay",
     "ta_analyzer.ui_qt.dialogs.quick_help",
+    # Agent workflow integration: local bridge, ctl CLI, headless batch CLI, MCP stdio server
+    "ta_analyzer.core.workflow_export",
+    "ta_analyzer.bridge",
+    "ta_analyzer.bridge.server",
+    "ta_analyzer.bridge.client",
+    "ta_analyzer.bridge.handlers",
+    "ta_analyzer.ctl",
+    "ta_analyzer.batch_cli",
+    "ta_analyzer.mcp_server",
 ]
 
 a = Analysis(

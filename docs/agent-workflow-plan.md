@@ -1,6 +1,6 @@
 # easyTA Agent 工作流集成计划（Bridge / CLI / MCP / Skill）
 
-更新于 2026-12-19。状态：**实施中**（按里程碑 1 → 2 → 3 连续推进）。
+更新于 2026-12-19。状态：**已完成（里程碑 1 / 2 / 3 全部落地并通过验证）**。
 
 本文档记录将 `easyTA` 融入 Agent 对话工作流与后续大批量 CLI 批处理的完整架构、用户已确认的交互约定、双位置导出规范与三阶段里程碑追踪。
 
@@ -59,25 +59,25 @@
 ## 四、里程碑与进度追踪
 
 ### 里程碑 1：共享导出 + Local Control Bridge + `ctl` CLI + Skill
-- [ ] `src/ta_analyzer/core/workflow_export.py`（无 Qt 双位置导出、`workflow.md` 链接生成、无头 `.tas` 配方构造）
-- [ ] `src/ta_analyzer/ui_qt/project_io.py` 新增 `write_project_snapshot`（不覆盖 `app.project_path`）
-- [ ] 对话框轻量化编程接口：`BackgroundDialog.configure`、`ChirpDialog.configure_auto`、`ScaledDifferenceDialog.configure` / `apply_silent`
-- [ ] `src/ta_analyzer/bridge/`（`__init__.py`、`server.py`、`handlers.py`、`client.py`）与 `QtApp` 生命周期挂载
-- [ ] `src/ta_analyzer/ctl.py` 与 `__main__.py` 路由（`ctl` / `--bridge`）
-- [ ] `.agents/skills/easyta-workflow/SKILL.md`
-- [ ] 单测与回归验证：`tests/test_workflow_export.py`、`tests/test_bridge_and_ctl.py` 及既有核心测试
+- [x] `src/ta_analyzer/core/workflow_export.py`（无 Qt 双位置导出、`workflow.md` 链接生成、无头 `.tas` 配方构造）
+- [x] `src/ta_analyzer/ui_qt/project_io.py` 新增 `write_project_snapshot`（不覆盖 `app.project_path`）
+- [x] 对话框轻量化编程接口：`BackgroundDialog.configure`、`ChirpDialog.configure_auto`、`ScaledDifferenceDialog.configure` / `apply_silent`
+- [x] `src/ta_analyzer/bridge/`（`__init__.py`、`server.py`、`handlers.py`、`client.py`）与 `QtApp` 生命周期挂载（含 `HTTP_PROXY` 回环绕过与 `QT_QPA_PLATFORM=offscreen` 自动禁用）
+- [x] `src/ta_analyzer/ctl.py` 与 `__main__.py` 路由（`ctl` / `--bridge`）
+- [x] `.agents/skills/easyta-workflow/SKILL.md`
+- [x] 单测与回归验证：`tests/test_workflow_export.py`、`tests/test_bridge_and_ctl.py` 及既有核心测试
 
 ### 里程碑 2：无头大批量 CLI（`batch` 子命令）
-- [ ] `src/ta_analyzer/batch_cli.py`（纯 `core/` 调用，零 `PySide6` 导入）
-- [ ] `batch run`：支持目录/通配/manifest 输入、背景扣除、`--chirp auto|ref`（支持 `--chirp-ref-offset`）、可选双通道偏振标定与计算、双位置导出、`batch_summary.json` / `batch_summary.csv`
-- [ ] `batch review-list`：筛选 `status in ("review", "failed")` 的文件供退回 GUI 人工复查
-- [ ] 单测验证：`tests/test_batch_cli.py`（含零 Qt 导入断言与 `.tas` 回放验证）
+- [x] `src/ta_analyzer/batch_cli.py`（纯 `core/` 调用，零 `PySide6` 导入）
+- [x] `batch run`：支持目录/通配/manifest 输入、背景扣除、`--chirp auto|ref`（支持 `--chirp-ref-offset`）、可选双通道偏振标定与计算、双位置导出、`batch_summary.json` / `batch_summary.csv`
+- [x] `batch review-list`：筛选 `status in ("review", "failed")` 的文件供退回 GUI 人工复查
+- [x] 单测验证：`tests/test_batch_cli.py`（含零 Qt 导入断言与 `.tas` 回放验证）
 
 ### 里程碑 3：零依赖薄 MCP Server + 打包清单 + 文档收尾
-- [ ] `src/ta_analyzer/mcp_server.py`（纯 stdlib JSON-RPC 2.0 over stdio，同时兼容换行分隔 JSON 与 `Content-Length` 帧格式）
-- [ ] 暴露 10 个高内聚工具：`ta_open_data`、`ta_get_state`、`ta_inspect_dataset`、`ta_background`、`ta_chirp`、`ta_polarization`、`ta_workspace_action`、`ta_capture_view`、`ta_export_workflow`、`ta_batch_run`
-- [ ] 更新 `packaging/main_onedir.spec` `hiddenimports`
-- [ ] 单测验证：`tests/test_mcp_server.py`（握手、工具列表、无头批处理与在线 Bridge 联调）
+- [x] `src/ta_analyzer/mcp_server.py`（纯 stdlib JSON-RPC 2.0 over stdio，同时兼容换行分隔 JSON 与 `Content-Length` 帧格式）
+- [x] 暴露 10 个高内聚工具：`ta_open_data`、`ta_get_state`、`ta_inspect_dataset`、`ta_background`、`ta_chirp`、`ta_polarization`、`ta_workspace_action`、`ta_capture_view`、`ta_export_workflow`、`ta_batch_run`
+- [x] 更新 `packaging/main_onedir.spec` `hiddenimports`
+- [x] 单测验证：`tests/test_mcp_server.py`（握手、工具列表、无头批处理与在线 Bridge 联调）
 
 ---
 
@@ -116,4 +116,25 @@
 
 ## 六、验证记录
 
-待各里程碑完成后在此补充实测命令与结果摘要。
+### 已验证项（合成数据 + 离屏 Qt / 无头 CLI）
+
+1. **里程碑 1 及既有核心回归**：
+   ```powershell
+   $env:PYTHONPATH="src;tests"; .\.venv\Scripts\python.exe -m unittest tests/test_workflow_export.py tests/test_bridge_and_ctl.py tests/test_app_decoupling.py tests/test_background_robust.py tests/test_auto_chirp.py tests/test_polarization.py -v
+   ```
+   结果：**53 tests in 57.074s — OK**。
+   - 覆盖 Bearer Token 401 鉴权、`HTTP_PROXY` 回环绕过、`open` → `inspect` → `bg` 预览/应用 → `chirp` 预览/应用/批套用 → `polarization` 预览/应用 → `snapshot` PNG → 双位置导出（源目录 + `processed/`），`processed/*.tas` 经既有 `--recipe` CLI 全部 5 步 `exact` 回放通过。
+
+2. **里程碑 2 与里程碑 3**：
+   ```powershell
+   $env:PYTHONPATH="src;tests"; .\.venv\Scripts\python.exe -m unittest tests/test_batch_cli.py tests/test_mcp_server.py -v
+   ```
+   结果：**6 tests in 14.865s — OK**。
+   - 覆盖 `batch_cli` 零 `PySide6` 导入、`auto_chirp` 批处理 + `processed/s1_workflow.tas`（`[n1:exact, n2:exact]`）回放、`ref + --chirp-ref-offset`、双通道偏振 manifest、`review-list` 筛选。
+   - 覆盖 MCP 握手、`tools/list`（10 个工具）、换行与 `Content-Length` 双向帧格式、无头 `ta_batch_run` 及在线 Bridge `ta_open_data` / `ta_background` / `ta_capture_view`（返回 PNG `image` 内容块）/ `ta_export_workflow`。
+
+### 未验证项
+
+- 尚未重打 PyInstaller `easyTA.exe` 打包验证（已补齐 `packaging/main_onedir.spec` 的 `hiddenimports`）。
+- 尚未在真实实验数据与有界面桌面环境中完成端到端交互联调（本次自动化测试均基于合成数据与 `QT_QPA_PLATFORM=offscreen`）。
+- 未触及本机 Origin COM 实写路径。
