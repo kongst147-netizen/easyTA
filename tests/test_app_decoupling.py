@@ -12,6 +12,7 @@ import types
 import unittest
 from unittest import mock
 import zipfile
+import xml.etree.ElementTree as ET
 import zlib
 
 import numpy as np
@@ -1070,6 +1071,23 @@ class DecoupledControllersUnitTests(unittest.TestCase):
                 self.assertIn("ppt/media/image1.png", names)
                 self.assertIn("ppt/media/image3.png", names)
                 self.assertIn(b"<Application>easyTA</Application>", zf.read("docProps/app.xml"))
+                ct_xml = zf.read("[Content_Types].xml").decode("utf-8")
+                self.assertNotIn("ns0:", ct_xml)
+                self.assertIn('<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">', ct_xml)
+                master_xml = zf.read("ppt/slideMasters/slideMaster1.xml").decode("utf-8")
+                master_root = ET.fromstring(master_xml)
+                layout_id = int(
+                    master_root.find(
+                        ".//{http://schemas.openxmlformats.org/presentationml/2006/main}sldLayoutId"
+                    ).attrib["id"]
+                )
+                self.assertGreaterEqual(layout_id, 2147483648)
+                theme_xml = zf.read("ppt/theme/theme1.xml").decode("utf-8")
+                for marker in ("<a:ea ", "<a:cs ", "<a:fillStyleLst>", "<a:lnStyleLst>",
+                               "<a:effectStyleLst>", "<a:bgFillStyleLst>"):
+                    self.assertIn(marker, theme_xml)
+                core_xml = zf.read("docProps/core.xml").decode("utf-8")
+                self.assertRegex(core_xml, r"Z</dcterms:created>")
 
             appended = app.export_plots_to_existing_ppt(ppt_path)
             self.assertEqual(appended, ppt_path)
@@ -1077,6 +1095,7 @@ class DecoupledControllersUnitTests(unittest.TestCase):
                 names = set(zf.namelist())
                 self.assertIn("ppt/slides/slide2.xml", names)
                 self.assertIn("ppt/media/image6.png", names)
+                self.assertNotIn("ns0:", zf.read("[Content_Types].xml").decode("utf-8"))
 
             # save_plot_image must fail via error handler (not proceed at 300 DPI) when export_figs import fails
             failed_png = os.path.join(tmpdir, "should_not_exist.png")

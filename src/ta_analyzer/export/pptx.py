@@ -13,7 +13,8 @@ import struct
 import tempfile
 import zipfile
 import xml.etree.ElementTree as ET
-from datetime import datetime
+from xml.sax.saxutils import quoteattr
+from datetime import datetime, timezone
 
 from .. import APP_NAME
 
@@ -30,6 +31,20 @@ ET.register_namespace("", _PR_NS)
 
 def _ppt_q(ns, tag):
     return f"{{{ns}}}{tag}"
+
+
+def _serialize_content_types(root):
+    """Serialize [Content_Types].xml with the default OOXML content-types namespace."""
+    lines = [
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>',
+        f'<Types xmlns="{_CT_NS}">',
+    ]
+    for child in root:
+        local = child.tag.split("}", 1)[-1]
+        attrs = " ".join(f"{k}={quoteattr(str(v))}" for k, v in child.attrib.items())
+        lines.append(f"  <{local} {attrs}/>" if attrs else f"  <{local}/>")
+    lines.append("</Types>")
+    return "\n".join(lines).encode("utf-8")
 
 
 def _png_dimensions(image):
@@ -49,7 +64,12 @@ def _ppt_slide_xml(image_count, width, height, image_sizes=None):
     ET.SubElement(nv_grp, p("cNvPr"), {"id": "1", "name": ""})
     ET.SubElement(nv_grp, p("cNvGrpSpPr"))
     ET.SubElement(nv_grp, p("nvPr"))
-    ET.SubElement(tree, p("grpSpPr"))
+    grp_sp_pr = ET.SubElement(tree, p("grpSpPr"))
+    grp_xfrm = ET.SubElement(grp_sp_pr, a("xfrm"))
+    ET.SubElement(grp_xfrm, a("off"), {"x": "0", "y": "0"})
+    ET.SubElement(grp_xfrm, a("ext"), {"cx": "0", "cy": "0"})
+    ET.SubElement(grp_xfrm, a("chOff"), {"x": "0", "y": "0"})
+    ET.SubElement(grp_xfrm, a("chExt"), {"cx": "0", "cy": "0"})
 
     margin = 180000
     gap = 120000
@@ -83,7 +103,8 @@ def _ppt_slide_xml(image_count, width, height, image_sizes=None):
         nv = ET.SubElement(pic, p("nvPicPr"))
         ET.SubElement(nv, p("cNvPr"), {"id": str(idx + 2),
                                         "name": f"TA plot {idx + 1}"})
-        ET.SubElement(nv, p("cNvPicPr"))
+        c_nv_pic_pr = ET.SubElement(nv, p("cNvPicPr"))
+        ET.SubElement(c_nv_pic_pr, a("picLocks"), {"noChangeAspect": "1"})
         ET.SubElement(nv, p("nvPr"))
         fill = ET.SubElement(pic, p("blipFill"))
         ET.SubElement(fill, a("blip"),
@@ -124,7 +145,7 @@ def _ppt_new_package(images):
     ct = lambda tag: _ppt_q(_CT_NS, tag)
     parts = {}
 
-    parts["[Content_Types].xml"] = ET.tostring(ET.fromstring(f'''<Types xmlns="{_CT_NS}">
+    parts["[Content_Types].xml"] = _serialize_content_types(ET.fromstring(f'''<Types xmlns="{_CT_NS}">
       <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
       <Default Extension="xml" ContentType="application/xml"/>
       <Default Extension="png" ContentType="image/png"/>
@@ -135,7 +156,7 @@ def _ppt_new_package(images):
       <Override PartName="/ppt/slides/slide1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slide+xml"/>
       <Override PartName="/docProps/core.xml" ContentType="application/vnd.openxmlformats-package.core-properties+xml"/>
       <Override PartName="/docProps/app.xml" ContentType="application/vnd.openxmlformats-officedocument.extended-properties+xml"/>
-    </Types>'''), encoding="utf-8", xml_declaration=True)
+    </Types>'''))
     parts["_rels/.rels"] = ET.tostring(ET.fromstring(f'''<Relationships xmlns="{_PR_NS}">
       <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="ppt/presentation.xml"/>
       <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties" Target="docProps/core.xml"/>
@@ -144,7 +165,7 @@ def _ppt_new_package(images):
     parts["ppt/presentation.xml"] = ET.tostring(ET.fromstring(f'''<p:presentation xmlns:p="{_P_NS}" xmlns:a="{_A_NS}" xmlns:r="{_R_NS}">
       <p:sldMasterIdLst><p:sldMasterId id="2147483648" r:id="rId1"/></p:sldMasterIdLst>
       <p:sldIdLst><p:sldId id="256" r:id="rId2"/></p:sldIdLst>
-      <p:sldSz cx="{width}" cy="{height}" type="screen16x9"/><p:notesSz cx="6858000" cy="9144000"/>
+      <p:sldSz cx="{width}" cy="{height}"/><p:notesSz cx="6858000" cy="9144000"/>
       <p:defaultTextStyle/>
     </p:presentation>'''), encoding="utf-8", xml_declaration=True)
     parts["ppt/_rels/presentation.xml.rels"] = ET.tostring(ET.fromstring(f'''<Relationships xmlns="{_PR_NS}">
@@ -155,16 +176,16 @@ def _ppt_new_package(images):
         len(images), width, height, [_png_dimensions(image) for image in images])
     parts["ppt/slides/_rels/slide1.xml.rels"] = _ppt_slide_rels(len(images))
     parts["ppt/slideLayouts/slideLayout1.xml"] = f'''<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<p:sldLayout xmlns:a="{_A_NS}" xmlns:r="{_R_NS}" xmlns:p="{_P_NS}" type="blank" preserve="1"><p:cSld name="Blank"><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/></p:spTree></p:cSld><p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr></p:sldLayout>'''.encode()
+<p:sldLayout xmlns:a="{_A_NS}" xmlns:r="{_R_NS}" xmlns:p="{_P_NS}" type="blank" preserve="1"><p:cSld name="Blank"><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/><a:chOff x="0" y="0"/><a:chExt cx="0" cy="0"/></a:xfrm></p:grpSpPr></p:spTree></p:cSld><p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr></p:sldLayout>'''.encode()
     parts["ppt/slideLayouts/_rels/slideLayout1.xml.rels"] = f'''<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Relationships xmlns="{_PR_NS}"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideMaster" Target="../slideMasters/slideMaster1.xml"/></Relationships>'''.encode()
     parts["ppt/slideMasters/slideMaster1.xml"] = f'''<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<p:sldMaster xmlns:a="{_A_NS}" xmlns:r="{_R_NS}" xmlns:p="{_P_NS}"><p:cSld name="Master"><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/></p:spTree></p:cSld><p:clrMap bg1="lt1" tx1="dk1" bg2="lt2" tx2="dk2" accent1="accent1" accent2="accent2" accent3="accent3" accent4="accent4" accent5="accent5" accent6="accent6" hlink="hlink" folHlink="folHlink"/><p:sldLayoutIdLst><p:sldLayoutId id="1" r:id="rId1"/></p:sldLayoutIdLst></p:sldMaster>'''.encode()
+<p:sldMaster xmlns:a="{_A_NS}" xmlns:r="{_R_NS}" xmlns:p="{_P_NS}"><p:cSld name="Master"><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/><a:chOff x="0" y="0"/><a:chExt cx="0" cy="0"/></a:xfrm></p:grpSpPr></p:spTree></p:cSld><p:clrMap bg1="lt1" tx1="dk1" bg2="lt2" tx2="dk2" accent1="accent1" accent2="accent2" accent3="accent3" accent4="accent4" accent5="accent5" accent6="accent6" hlink="hlink" folHlink="folHlink"/><p:sldLayoutIdLst><p:sldLayoutId id="2147483649" r:id="rId1"/></p:sldLayoutIdLst><p:txStyles><p:titleStyle/><p:bodyStyle/><p:otherStyle/></p:txStyles></p:sldMaster>'''.encode()
     parts["ppt/slideMasters/_rels/slideMaster1.xml.rels"] = f'''<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Relationships xmlns="{_PR_NS}"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme" Target="../theme/theme1.xml"/></Relationships>'''.encode()
     parts["ppt/theme/theme1.xml"] = f'''<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<a:theme xmlns:a="{_A_NS}" name="TA Analyzer"><a:themeElements><a:clrScheme name="Office"><a:dk1><a:sysClr val="windowText" lastClr="000000"/></a:dk1><a:lt1><a:sysClr val="window" lastClr="FFFFFF"/></a:lt1><a:dk2><a:srgbClr val="1F2937"/></a:dk2><a:lt2><a:srgbClr val="F8FAFC"/></a:lt2><a:accent1><a:srgbClr val="2563EB"/></a:accent1><a:accent2><a:srgbClr val="059669"/></a:accent2><a:accent3><a:srgbClr val="E11D48"/></a:accent3><a:accent4><a:srgbClr val="7C3AED"/></a:accent4><a:accent5><a:srgbClr val="D97706"/></a:accent5><a:accent6><a:srgbClr val="0891B2"/></a:accent6><a:hlink><a:srgbClr val="0563C1"/></a:hlink><a:folHlink><a:srgbClr val="954F72"/></a:folHlink></a:clrScheme><a:fontScheme name="Office"><a:majorFont><a:latin typeface="Aptos Display"/></a:majorFont><a:minorFont><a:latin typeface="Aptos"/></a:minorFont></a:fontScheme><a:fmtScheme name="Office"/></a:themeElements></a:theme>'''.encode()
-    parts["docProps/core.xml"] = f'''<?xml version="1.0" encoding="UTF-8" standalone="yes"?><cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>{APP_NAME} plots</dc:title><dc:creator>{APP_NAME}</dc:creator><dcterms:created xmlns:dcterms="http://purl.org/dc/terms/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:type="dcterms:W3CDTF">{datetime.now().isoformat()}</dcterms:created></cp:coreProperties>'''.encode()
+<a:theme xmlns:a="{_A_NS}" name="TA Analyzer"><a:themeElements><a:clrScheme name="Office"><a:dk1><a:sysClr val="windowText" lastClr="000000"/></a:dk1><a:lt1><a:sysClr val="window" lastClr="FFFFFF"/></a:lt1><a:dk2><a:srgbClr val="1F2937"/></a:dk2><a:lt2><a:srgbClr val="F8FAFC"/></a:lt2><a:accent1><a:srgbClr val="2563EB"/></a:accent1><a:accent2><a:srgbClr val="059669"/></a:accent2><a:accent3><a:srgbClr val="E11D48"/></a:accent3><a:accent4><a:srgbClr val="7C3AED"/></a:accent4><a:accent5><a:srgbClr val="D97706"/></a:accent5><a:accent6><a:srgbClr val="0891B2"/></a:accent6><a:hlink><a:srgbClr val="0563C1"/></a:hlink><a:folHlink><a:srgbClr val="954F72"/></a:folHlink></a:clrScheme><a:fontScheme name="Office"><a:majorFont><a:latin typeface="Aptos Display"/><a:ea typeface=""/><a:cs typeface=""/></a:majorFont><a:minorFont><a:latin typeface="Aptos"/><a:ea typeface=""/><a:cs typeface=""/></a:minorFont></a:fontScheme><a:fmtScheme name="Office"><a:fillStyleLst><a:solidFill><a:schemeClr val="phClr"/></a:solidFill><a:solidFill><a:schemeClr val="phClr"/></a:solidFill><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:fillStyleLst><a:lnStyleLst><a:ln w="6350" cap="flat" cmpd="sng" algn="ctr"><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:ln><a:ln w="12700" cap="flat" cmpd="sng" algn="ctr"><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:ln><a:ln w="19050" cap="flat" cmpd="sng" algn="ctr"><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:ln></a:lnStyleLst><a:effectStyleLst><a:effectStyle><a:effectLst/></a:effectStyle><a:effectStyle><a:effectLst/></a:effectStyle><a:effectStyle><a:effectLst/></a:effectStyle></a:effectStyleLst><a:bgFillStyleLst><a:solidFill><a:schemeClr val="phClr"/></a:solidFill><a:solidFill><a:schemeClr val="phClr"/></a:solidFill><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:bgFillStyleLst></a:fmtScheme></a:themeElements><a:objectDefaults/><a:extraClrSchemeLst/></a:theme>'''.encode()
+    parts["docProps/core.xml"] = f'''<?xml version="1.0" encoding="UTF-8" standalone="yes"?><cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>{APP_NAME} plots</dc:title><dc:creator>{APP_NAME}</dc:creator><dcterms:created xmlns:dcterms="http://purl.org/dc/terms/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:type="dcterms:W3CDTF">{datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}</dcterms:created></cp:coreProperties>'''.encode()
     parts["docProps/app.xml"] = f'''<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/extended-properties"><Application>{APP_NAME}</Application><PresentationFormat>Widescreen</PresentationFormat><Slides>1</Slides></Properties>'''.encode()
     for idx, image in enumerate(images, 1):
         parts[f"ppt/media/image{idx}.png"] = image
@@ -239,7 +260,7 @@ def _ppt_append_slide(path, images):
         "PartName": f"/ppt/slides/slide{slide_num}.xml",
         "ContentType": "application/vnd.openxmlformats-officedocument.presentationml.slide+xml",
     })
-    files["[Content_Types].xml"] = ET.tostring(types, encoding="utf-8", xml_declaration=True)
+    files["[Content_Types].xml"] = _serialize_content_types(types)
     fd, temp_path = tempfile.mkstemp(suffix=".pptx", dir=os.path.dirname(os.path.abspath(path)))
     os.close(fd)
     try:
