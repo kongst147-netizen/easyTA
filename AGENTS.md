@@ -88,7 +88,8 @@ Run only when paired channels exist (`Co`/`Cross`, `Parallel`/`Perpendicular`, o
 2. Call `ctl polarization --a <node_a> --b <node_b> --mode <circular|linear|normal>` (without `--apply`).
    - Explain the trade-off between `polarization` / `anisotropy` (denominator `threshold_od` masks low-signal pixels as `NaN`, increasing `nan_ratio`) and `difference` (no division, retains the full valid 2D matrix). Prefer `difference` when an unmasked 2D heatmap is needed.
 3. Report `scale_a`, `scale_b`, `t0_b_ps`, `threshold_od`, `resampled`, `nan_ratio`, and any calibration `residual_stats`.
-   - When normalizing to a post-relaxation window (e.g. `t >= 100 ps`), check multi-band residual consistency (per-band optimal `scale_b` and residual RMS vs pre-zero noise floor) so the user knows whether a single global gain holds across all active spectral features.
+   - Prefer `--calibrate-method least_squares` over `mean` for bipolar spectra (bleach + PIA) so opposite signs do not cancel.
+   - When normalizing to a post-relaxation window (e.g. `t >= 100 ps`), check both multi-band residual consistency (per-band optimal `scale_b` and residual RMS vs pre-zero noise floor) and monotonic late-delay drift (e.g. Auger/fluence mismatch when `scale_b` departs from `1.0`).
 4. Stop for approval, then call `ctl polarization --a <node_a> --b <node_b> --apply`.
 
 ### Stage 3.5 — View Cleanup (Optional, Non-Destructive)
@@ -102,12 +103,14 @@ Before visual review or PPT export, offer to hide extreme white-light probe-edge
 Whenever running `ctl fit-kinetics`, `ctl fit-global`, or `ctl fit-spin`:
 
 1. **Always state the exact model order** (`1-exp` / `2-exp` / `3-exp`, with or without offset / IRF) in tables, prose, and exported filenames — never report bare `τ` without the order.
-2. **Always include residuals and model-selection metrics** alongside `τ ± SE` and amplitudes:
+2. **Always include residuals, model-selection metrics, and average lifetimes** alongside `τ ± SE` and amplitudes:
+   - For multi-exponential `fit-kinetics`, report `⟨τ⟩_amp ± SE` and `⟨τ⟩_int ± SE` (from `average_lifetimes`; undefined for mixed-sign rise/decay amplitudes, and not auto-computed by `fit-spin` / `fit-global`).
    - Overall residual mean, RMSE, max `|res|`, R², AIC / BIC (compare `1-exp` vs `2-exp` explicitly when assessing fit order).
    - **Time-segmented residuals** (mean / RMS across early, mid, and late/noise windows) to expose systematic underfitting ripples or overfitting.
    - Note that `ctl fit-spin` omits the raw `residual` array from its JSON reply; compute these metrics from `core.spin.fit_joint` when evaluating models, or export the fit CSV (`--out`) which includes fitted and residual columns.
-3. **Physical guardrails**:
-   - Inspect `t = 0–0.15 ps` for pulse-overlap / coherent / optical Stark effect (OSE) spikes under resonant excitation; start tail fits after the spike (e.g. `t >= 0.2 ps`) or use IRF convolution.
+3. **Defaults & physical guardrails**:
+   - Single-curve `fit-kinetics` (GUI and headless) defaults to **starting at peak magnitude `argmax |y|`** with **IRF disabled (`irf=False`)**; shift the start later (e.g. `t >= 0.2 ps`) or enable `--irf` explicitly when resonant `0–0.15 ps` coherent/OSE spikes appear.
+   - When late-delay fluence/Auger drift is present, keep spin-fit windows before the drift (e.g. `0.2–100 ps`) and compare `2-exp` with vs without `offset` (or check a narrower `100–300 ps` normalization window).
    - Avoid fitting ratio `P(t)` / `r(t)` across a bleach/PIA zero-crossing where the denominator approaches zero (causes `|P| > 1` or `unresolved`); shift the wavelength band off the crossing or fit `difference` with `fit-kinetics`.
 
 ### Stage 4 — Sync Manual Edits & Export (Never Overwrite Source Data)
@@ -129,6 +132,7 @@ Whenever running `ctl fit-kinetics`, `ctl fit-global`, or `ctl fit-spin`:
 ## Troubleshooting (Windows Runtime)
 
 - **Running from repo source without `PYTHONPATH`**: `BridgeClient.launch_gui()` automatically injects `<repo_root>/src` into `PYTHONPATH` when spawning `python -m ta_analyzer --bridge`, so `main.py ctl ...` works out of the box. When calling `python -m ta_analyzer ...` directly (e.g. MCP or `batch`), still set `PYTHONPATH=<repo_root>/src`.
+- **Detached GUI exits when the shell command finishes**: In agent shells whose job cleanup kills detached child processes, launch `main.py --bridge` as a persistent daemon (`IsDaemon: true`, setting `TA_BRIDGE_STATE_PATH` when needed) and pass `--no-launch` (plus matching `--state-path`) to subsequent `ctl` commands.
 - **`Permission denied` writing `%LOCALAPPDATA%\easyTA\bridge.json` or external data directories**: Check whether `.venv\Scripts\python.exe` / `.runtime\...\python.exe` inherited `Mandatory Label\Low Mandatory Level` via `icacls <python.exe>`.
   - Quick workaround: pass `--state-path <repo>\tmp\bridge.json` (and `TA_BRIDGE_STATE_PATH` when starting `main.py --bridge`), stage exports inside `<repo>\outputs\`, and copy to the target `processed\` folder from a Medium-integrity shell.
-  - Permanent local fix: `icacls <python.exe> /setintegritylevel Medium` on the venv and runtime `python.exe` (does not affect zipped/distributed release builds).
+  - Permanent local fix: `.venv\Scripts\python.exe` is only a launcher stub — run `icacls <python.exe> /setintegritylevel Medium` on **both** `.venv\Scripts\python.exe` and `.runtime\...\python.exe` (and `pythonw.exe` if used). Does not affect zipped/distributed release builds.
