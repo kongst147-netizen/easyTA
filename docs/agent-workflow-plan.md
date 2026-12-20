@@ -75,9 +75,10 @@
 
 ### 里程碑 3：零依赖薄 MCP Server + 打包清单 + 文档收尾
 - [x] `src/ta_analyzer/mcp_server.py`（纯 stdlib JSON-RPC 2.0 over stdio，同时兼容换行分隔 JSON 与 `Content-Length` 帧格式）
-- [x] 暴露 15 个高内聚工具：基础工作流 10 个（`ta_open_data`、`ta_get_state`、`ta_inspect_dataset`、`ta_background`、`ta_chirp`、`ta_polarization`、`ta_workspace_action`、`ta_capture_view`、`ta_export_workflow`、`ta_batch_run`）+ 高级分析与外部导出 5 个（`ta_average_curve`、`ta_fit_kinetics`、`ta_fit_spin`、`ta_analyze_advanced`、`ta_export_external`）
+- [x] 暴露 18 个高内聚工具：基础工作流与视图控制 13 个（`ta_open_data`、`ta_get_state`、`ta_inspect_dataset`、`ta_background`、`ta_crop`、`ta_chirp`、`ta_polarization`、`ta_set_view`、`ta_open_dialog`、`ta_workspace_action`、`ta_capture_view`、`ta_export_workflow`、`ta_batch_run`）+ 高级分析与外部导出 5 个（`ta_average_curve`、`ta_fit_kinetics`、`ta_fit_spin`、`ta_analyze_advanced`、`ta_export_external`）
 - [x] 共享无 Qt 分析引擎封装：`src/ta_analyzer/core/analysis_runner.py`（区间平均、单曲线/全局动力学拟合、偏振衰减拟合、特征峰追踪、功率依赖、多激子 Auger）
-- [x] `ctl` CLI 扩展：`avg`、`fit-kinetics`、`fit-global`、`fit-spin`、`peak-track`、`power`、`multiexciton`、`export-ppt`、`export-origin`
+- [x] 共享无 Qt 边缘噪声检测与裁剪算子：`src/ta_analyzer/core/ops/crop.py` + `CropDialog` + `batch run --crop-auto/--crop-wl`
+- [x] `ctl` CLI 扩展：`view`、`crop`、`smooth`、`t0`、`dialog`、`avg`、`fit-kinetics`、`fit-global`、`fit-spin`、`peak-track`、`power`、`multiexciton`、`export-ppt`、`export-origin`
 - [x] 更新 `packaging/main_onedir.spec` `hiddenimports`
 - [x] 单测验证：`tests/test_mcp_server.py`（握手、工具列表、无头批处理与在线 Bridge 联调）
 

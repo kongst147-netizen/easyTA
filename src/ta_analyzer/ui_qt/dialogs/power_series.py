@@ -768,6 +768,41 @@ class PowerDialog(Q.QDialog):
             self.app._update_window_title()
             self.status.setText(self.t("记录已移除，可在主窗口撤销。", "Record removed. Undo in the main window."))
 
+    def configure(self, *, powers_uW=None, band=None, window=None, task_index=None):
+        """Programmatically configure power-series controls and optionally switch task tab."""
+        if powers_uW is not None and len(powers_uW) == len(self.entries):
+            with QtCore.QSignalBlocker(self.table):
+                for row_idx, val in enumerate(powers_uW):
+                    if val is None:
+                        continue
+                    fval = float(val)
+                    self.entries[row_idx]["power_uW"] = fval
+                    item = self.table.item(row_idx, 3)
+                    if item is not None:
+                        item.setText(f"{fval:g}")
+        if band is not None and len(band) == 2:
+            lo, hi = sorted((float(band[0]), float(band[1])))
+            self.fields["band_lo"].setText(f"{lo:g}")
+            self.fields["band_hi"].setText(f"{hi:g}")
+        if window is not None and len(window) == 2:
+            lo, hi = sorted((float(window[0]), float(window[1])))
+            self.fields["window_lo"].setText(f"{lo:g}")
+            self.fields["window_hi"].setText(f"{hi:g}")
+        self.timer.stop()
+        try:
+            self.refresh()
+        except Exception:               # noqa: BLE001
+            pass
+        if task_index is not None:
+            idx = int(task_index)
+            if 0 <= idx < self.tasks.count():
+                self.tasks.setCurrentIndex(idx)
+        return {
+            "task_index": int(self.tasks.currentIndex()),
+            "n_entries": len(self.entries),
+            "mx_open": self.mx_page is not None,
+        }
+
     def export(self):
         if self.record is None and not self.refresh():
             return False

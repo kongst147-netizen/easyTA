@@ -20,8 +20,8 @@ All commands below are relative to the repository root. Replace `.\.venv\Scripts
 
 Auto-launches or attaches to the live `easyTA` GUI via its local HTTP bridge. Available subcommands:
 
-- Session & inspection: `session info`, `session ensure`, `session state`, `open`, `inspect`, `select`, `snapshot`
-- Preprocessing: `bg`, `chirp`, `polarization`, `op`
+- Session & inspection: `session info`, `session ensure`, `session state`, `open`, `inspect`, `select`, `view`, `dialog`, `snapshot`
+- Preprocessing: `bg`, `crop`, `chirp`, `smooth`, `t0`, `polarization`, `op`
 - History & export: `undo`, `redo`, `export`
 - Analysis & external export: `avg`, `fit-kinetics`, `fit-global`, `fit-spin`, `peak-track`, `power`, `multiexciton`, `export-ppt`, `export-origin`
 
@@ -35,7 +35,7 @@ Run `.\.venv\Scripts\python.exe main.py ctl <subcommand> --help` for exact flags
 ```
 
 - Pure `core/` execution with no Qt dependency.
-- Supports `--chirp auto|ref` (with optional `--chirp-ref <workflow.tas>` and `--chirp-ref-offset`), optional paired polarization calibration, and dual-location workflow export.
+- Supports `--crop-auto` / `--crop-noise-ratio` / `--crop-wl LO HI`, `--chirp auto|ref` (with optional `--chirp-ref <workflow.tas>` and `--chirp-ref-offset`), optional paired polarization calibration, and dual-location workflow export.
 - On a mid-pipeline stage failure (e.g. `chirp` or `polarization`), `batch run` automatically saves `<stem>_checkpoint.tas` containing all completed upstream steps; `batch review-list` exposes it as `resume_target` so only flagged files need to be resumed in the GUI.
 
 ### 3. MCP server (`mcp`)
@@ -47,9 +47,9 @@ Run `.\.venv\Scripts\python.exe main.py ctl <subcommand> --help` for exact flags
   (with `PYTHONPATH` set to `<repo_root>/src`).
 - Packaged Windows build: `easyTA.exe mcp`.
 
-Exposes 15 `ta_*` tools over stdio (JSON-RPC 2.0):
+Exposes 18 `ta_*` tools over stdio (JSON-RPC 2.0):
 
-- Core workflow (10): `ta_open_data`, `ta_get_state`, `ta_inspect_dataset`, `ta_background`, `ta_chirp`, `ta_polarization`, `ta_workspace_action`, `ta_capture_view`, `ta_export_workflow`, `ta_batch_run`
+- Core workflow (13): `ta_open_data`, `ta_get_state`, `ta_inspect_dataset`, `ta_background`, `ta_crop`, `ta_chirp`, `ta_polarization`, `ta_set_view`, `ta_open_dialog`, `ta_workspace_action`, `ta_capture_view`, `ta_export_workflow`, `ta_batch_run`
 - Analysis & external export (5): `ta_average_curve`, `ta_fit_kinetics` (`scope: single|global`), `ta_fit_spin`, `ta_analyze_advanced` (`kind: peak_tracking|power|multiexciton`), `ta_export_external` (`target: pptx|origin`)
 
 ## Mandatory Human-in-the-Loop Protocol
@@ -57,7 +57,7 @@ Exposes 15 `ta_*` tools over stdio (JSON-RPC 2.0):
 **Never chain multiple mutating steps back-to-back without stopping for user confirmation.**
 
 1. **Open & inspect first**: Call `ctl open <paths...>` (or `ta_open_data`) and `ctl inspect` (or `ta_inspect_dataset`). Summarize node IDs, dimensions, wavelength/time ranges, negative-delay count, pre-zero baseline mean/RMS, and any suggested polarization pairs. Propose the sequence and wait for confirmation.
-2. **Preview-first at every preprocessing step**: Default to `apply=False`, `show_dialog=True` (omit `--apply` in `ctl`) for `bg`, `chirp`, and `polarization` so the user inspects the dialog preview before anything modifies the active dataset.
+2. **Preview-first at every preprocessing step**: Default to `apply=False`, `show_dialog=True` (omit `--apply` in `ctl`) for `bg`, `crop`, `chirp`, `smooth`, `t0`, and `polarization` so the user inspects the dialog preview before anything modifies the active dataset.
    - Stop after each preview and report the diagnostics (e.g. baseline RMS and 3σ outliers for `bg`; `quality`, `model_kind`, RMS, coverage, and gaps for `chirp`; scales, `t0_b_ps`, threshold, and NaN ratio for `polarization`).
    - Only apply after explicit user approval.
 3. **Sync manual GUI edits before applying or exporting**:

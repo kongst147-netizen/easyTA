@@ -17,13 +17,16 @@ from ..core.kernel import (
     pipeline_suffix_chain,
 )
 from ..core.ops import background as bg_op
+from ..core.ops import crop as crop_op
 from ..core.ops import difference as diff_op
 from ..core.ops import polarization as pol_op
 from ..core.ops import run_pipeline_op
 from ..core.workflow_export import export_workflow_bundle, normalize_source_records
 from ..io.sources import source_file_record
-from ..ui_qt import chirp_ops, project_io
+from ..ui_qt import chirp_ops, normalization as norm_mod, plot_actions, project_io
 from ..ui_qt.dialogs import apply_pipeline_step
+from ..ui_qt.plotting import UNIT_MOD, UNIT_OD, normalize_time_scale, robust_range
+from ..ui_qt.state import ratio_label, signal_scale
 
 
 def _is_alive(widget):
@@ -92,6 +95,13 @@ def inspect_dataset(dataset):
         peak_wl = float(wl[idx[0]]) if idx[0] < wl.size else None
         peak_t = float(times[idx[1]]) if idx[1] < times.size else None
 
+    suggested_clean_wl = None
+    if wl.size >= 5 and times.size >= 2 and data.ndim == 2:
+        try:
+            suggested_clean_wl = crop_op.detect_edge_noise_bounds(wl, times, data)
+        except Exception:               # noqa: BLE001
+            suggested_clean_wl = None
+
     return {
         "node_id": getattr(dataset, "node_id", None),
         "name": str(getattr(dataset, "name", "")),
@@ -118,7 +128,75 @@ def inspect_dataset(dataset):
         "peak_wl_nm": peak_wl,
         "peak_t_ps": peak_t,
         "nan_fraction": nan_fraction,
+        "suggested_clean_wl_range": suggested_clean_wl,
     }
+
+
+def _view_state_summary(app):
+    """Return a JSON-safe snapshot of current display ranges, scales, and cursor."""
+    ds = app.data.dataset
+    wl_range = None
+    time_range = None
+    color_levels = None
+    crosshair_wl = None
+    crosshair_t = None
+    if ds is not None:
+        try:
+            lo, hi = app._bl_xlim()
+            wl_range = [float(lo), float(hi)]
+        except Exception:               # noqa: BLE001
+            wl_range = None
+        try:
+            lo, hi = app._tr_xlim()
+            time_range = [float(lo), float(hi)]
+        except Exception:               # noqa: BLE001
+            time_range = None
+        try:
+            lo, hi = app.heat_panel.levels()
+            color_levels = [float(lo), float(hi)]
+        except Exception:               # noqa: BLE001
+            color_levels = None
+        try:
+            wl_arr = np.asarray(ds.wavelengths, dtype=float)
+            idx = int(np.clip(app.data.wl_idx or 0, 0, wl_arr.size - 1)) if wl_arr.size else None
+            crosshair_wl = float(wl_arr[idx]) if idx is not None else None
+        except Exception:               # noqa: BLE001
+            crosshair_wl = None
+        try:
+            t_arr = np.asarray(ds.times, dtype=float)
+            idx = int(np.clip(app.data.t_idx or 0, 0, t_arr.size - 1)) if t_arr.size else None
+            crosshair_t = float(t_arr[idx]) if idx is not None else None
+        except Exception:               # noqa: BLE001
+            crosshair_t = None
+    return {
+        "wl_range": wl_range,
+        "time_range": time_range,
+        "tr_ylim": [float(v) for v in app.ranges.tr_ylim] if app.ranges.tr_ylim is not None else None,
+        "bl_ylim": [float(v) for v in app.ranges.bl_ylim] if app.ranges.bl_ylim is not None else None,
+        "tr_scale": str(getattr(app.view, "tr_scale", "linear")),
+        "heatmap_time_scale": str(getattr(app.view, "heatmap_time_scale", "linear")),
+        "linlog_threshold_ps": float(getattr(app.view, "linlog_threshold_ps", 1.0)),
+        "color_levels": color_levels,
+        "color_manual": app.ranges.vmin is not None or app.ranges.vmax is not None,
+        "color_center_zero": bool(getattr(app.ranges, "color_center_zero", True)),
+        "cmap_name": str(getattr(app.view, "cmap_name", "RdBu_r")),
+        "unit": "mOD" if float(getattr(app.view, "unit_scale", UNIT_MOD)) == float(UNIT_MOD) else "OD",
+        "wl_mode": str(getattr(app.view, "wl_mode", "nm")),
+        "heatmap_mode": str(getattr(app.view, "heatmap_mode", "common")),
+        "crosshair_wl": crosshair_wl,
+        "crosshair_t": crosshair_t,
+        "kinetics_norm_active": bool(app._norm_active("tr")),
+        "spectrum_norm_active": bool(app._norm_active("bl")),
+    }
+
+
+def _dialog_open_entry(widget, extra=None):
+    if _is_alive(widget) and widget.isVisible():
+        entry = {"open": True}
+        if extra:
+            entry.update(extra)
+        return entry
+    return {"open": False}
 
 
 def _open_dialogs_state(app):
@@ -147,6 +225,24 @@ def _open_dialogs_state(app):
         }
     else:
         info["polarization"] = {"open": False}
+    crop_win = getattr(app, "_bridge_crop_dialog", None)
+    info["crop"] = _dialog_open_entry(
+        crop_win,
+        {"summary": crop_win.preview_summary()} if _is_alive(crop_win) and crop_win.isVisible() else None,
+    )
+    smooth_win = getattr(app, "_bridge_smooth_dialog", None)
+    info["smooth"] = _dialog_open_entry(smooth_win)
+    t0_win = getattr(app, "_bridge_t0_dialog", None)
+    info["t0"] = _dialog_open_entry(t0_win)
+    info["manual_chirp"] = _dialog_open_entry(getattr(app, "_bridge_manual_chirp_dialog", None))
+    info["kinetics_fit"] = _dialog_open_entry(getattr(app, "_kinetics_fit_dialog", None))
+    info["global_fit"] = _dialog_open_entry(getattr(app, "_global_kinetics_fit_dialog", None))
+    info["peak_tracking"] = _dialog_open_entry(getattr(app, "_peak_tracking_dialog", None))
+    info["spin"] = _dialog_open_entry(getattr(app, "_bridge_spin_dialog", None))
+    info["power"] = _dialog_open_entry(getattr(app, "_bridge_power_dialog", None))
+    info["compare_maps"] = _dialog_open_entry(getattr(app, "_bridge_compare_dialog", None))
+    info["pipeline_panel"] = _dialog_open_entry(getattr(app, "_pipeline_dialog", None))
+    info["batch_pipeline"] = _dialog_open_entry(getattr(app, "_batch_dialog", None))
     return info
 
 
@@ -176,6 +272,7 @@ def get_state(app):
         "files": files,
         "pipeline": json_safe(list(app.pipeline or [])),
         "open_dialogs": _open_dialogs_state(app),
+        "view": _view_state_summary(app),
         "journal_count": len(app.state.journal),
     }
 
@@ -792,16 +889,672 @@ def _handle_polarization(app, params):
     }
 
 
+_TIME_SCALE_ALIASES = {
+    "linear": "linear",
+    "lin": "linear",
+    "log": "log",
+    "logarithmic": "log",
+    "linlog": "linlog",
+    "lin-log": "linlog",
+    "mixed": "linlog",
+    "hybrid": "linlog",
+}
+
+
+def _normalize_scale_param(value):
+    key = str(value or "").strip().lower()
+    if key in _TIME_SCALE_ALIASES:
+        return _TIME_SCALE_ALIASES[key]
+    return normalize_time_scale(key, default="linear")
+
+
+def _apply_visible_color_preset(app, symmetric=True):
+    ds = app.data.dataset
+    if ds is None:
+        return None
+    wl = np.asarray(ds.wavelengths, dtype=float)
+    times = np.asarray(ds.times, dtype=float)
+    mat = np.asarray(ds.data, dtype=float) * signal_scale(app)
+    wl_mask = np.ones(wl.size, dtype=bool)
+    t_mask = np.ones(times.size, dtype=bool)
+    if app.ranges.bl_xlim is not None:
+        lo, hi = sorted((float(app.ranges.bl_xlim[0]), float(app.ranges.bl_xlim[1])))
+        wl_mask &= np.isfinite(wl) & (wl >= lo) & (wl <= hi)
+    if app.ranges.tr_xlim is not None:
+        lo, hi = sorted((float(app.ranges.tr_xlim[0]), float(app.ranges.tr_xlim[1])))
+        t_mask &= np.isfinite(times) & (times >= lo) & (times <= hi)
+    if not np.any(wl_mask):
+        wl_mask[:] = True
+    if not np.any(t_mask):
+        t_mask[:] = True
+    sub = mat[wl_mask, :][:, t_mask]
+    p2, p98 = robust_range(sub, 2.0, 98.0)
+    if symmetric:
+        mag = max(abs(float(p2)), abs(float(p98)))
+        if np.isfinite(mag) and mag > 0.0:
+            app.set_color_levels(-mag, mag)
+            return (-mag, mag)
+    elif np.isfinite(p2) and np.isfinite(p98) and p2 < p98:
+        app.set_color_levels(float(p2), float(p98))
+        return (float(p2), float(p98))
+    return None
+
+
+def _handle_view(app, params):
+    if params.get("node_id") is not None:
+        _select_dataset(app, node_id=params["node_id"])
+    if params.get("reset_zoom"):
+        app.reset_all_zoom()
+
+    if params.get("unit") is not None:
+        u = str(params["unit"]).strip().upper()
+        unit_label = "mOD" if u in ("MOD", "MA", "MILLIOD") else "OD"
+        app._on_unit_action(unit_label)
+    if params.get("wl_mode") is not None:
+        wm = str(params["wl_mode"]).strip().lower()
+        app._on_wl_mode_action("eV" if wm == "ev" else "nm")
+    if params.get("heatmap_mode") is not None:
+        hm = str(params["heatmap_mode"]).strip().lower()
+        app._on_heatmap_mode_action("per_wavelength" if hm in ("per_wavelength", "individual") else "common")
+    if params.get("cmap"):
+        app._on_cmap_selected(str(params["cmap"]))
+
+    if params.get("time_scale") is not None:
+        norm = _normalize_scale_param(params["time_scale"])
+        app._on_heatmap_scale_action(norm)
+        app._on_tr_scale_changed(norm)
+    if params.get("heatmap_time_scale") is not None:
+        app._on_heatmap_scale_action(_normalize_scale_param(params["heatmap_time_scale"]))
+    if params.get("tr_scale") is not None:
+        app._on_tr_scale_changed(_normalize_scale_param(params["tr_scale"]))
+    if params.get("linlog_threshold_ps") is not None:
+        app._on_linlog_threshold_changed(float(params["linlog_threshold_ps"]), final=True)
+
+    edge_det = None
+    wl_range = params.get("wl_range")
+    color_range = params.get("color_range")
+    color_preset = params.get("color_preset")
+    if params.get("auto_exclude_edge_noise") and app.data.dataset is not None:
+        ds = app.data.dataset
+        ratio = float(params.get("noise_ratio", 4.0))
+        edge_det = crop_op.detect_edge_noise_bounds(
+            ds.wavelengths, ds.times, ds.data, noise_ratio=ratio,
+        )
+        if wl_range is None and edge_det.get("wl_min") is not None and edge_det.get("wl_max") is not None:
+            wl_range = [edge_det["wl_min"], edge_det["wl_max"]]
+        recolor = bool(params.get("recolor", color_range is None and color_preset is None))
+        if recolor and color_range is None and color_preset is None:
+            color_preset = (
+                "visible_symmetric_robust"
+                if bool(params.get("color_center_zero", app.ranges.color_center_zero))
+                else "visible_robust"
+            )
+
+    if params.get("reset_wl") and app.data.dataset is not None:
+        app.ranges.bl_xlim = None
+        app.ranges.auto_x_bl = False
+        app.ranges.lock_all_x_bl = False
+        app.redraw_bl()
+        app._sync_profile_range_to_heatmap()
+    elif wl_range is not None and len(wl_range) == 2 and app.data.dataset is not None:
+        lo, hi = sorted((float(wl_range[0]), float(wl_range[1])))
+        app.ranges.bl_xlim = (lo, hi)
+        app.ranges.auto_x_bl = False
+        app.ranges.lock_all_x_bl = False
+        app.redraw_bl()
+        app._sync_profile_range_to_heatmap()
+
+    time_range = params.get("time_range")
+    if params.get("reset_time") and app.data.dataset is not None:
+        app.ranges.tr_xlim = None
+        app.ranges.auto_x_tr = False
+        app.ranges.lock_all_x_tr = False
+        app.redraw_tr()
+        app._sync_profile_range_to_heatmap()
+    elif time_range is not None and len(time_range) == 2 and app.data.dataset is not None:
+        lo, hi = sorted((float(time_range[0]), float(time_range[1])))
+        app.ranges.tr_xlim = (lo, hi)
+        app.ranges.auto_x_tr = False
+        app.ranges.lock_all_x_tr = False
+        app.redraw_tr()
+        app._sync_profile_range_to_heatmap()
+
+    if params.get("tr_ylim") is not None and len(params["tr_ylim"]) == 2 and app.data.dataset is not None:
+        lo, hi = sorted((float(params["tr_ylim"][0]), float(params["tr_ylim"][1])))
+        app.ranges.tr_ylim = (lo, hi)
+        app.ranges.auto_lock_tr = False
+        app.ranges.lock_all_tr = False
+        app.redraw_tr()
+    if params.get("bl_ylim") is not None and len(params["bl_ylim"]) == 2 and app.data.dataset is not None:
+        lo, hi = sorted((float(params["bl_ylim"][0]), float(params["bl_ylim"][1])))
+        app.ranges.bl_ylim = (lo, hi)
+        app.ranges.auto_lock_bl = False
+        app.ranges.lock_all_bl = False
+        app.redraw_bl()
+
+    if params.get("color_center_zero") is not None:
+        app.set_color_center_zero(bool(params["color_center_zero"]))
+    if color_range is not None and len(color_range) == 2:
+        lo, hi = sorted((float(color_range[0]), float(color_range[1])))
+        app.set_color_levels(lo, hi)
+    elif color_preset is not None and app.data.dataset is not None:
+        preset = str(color_preset).strip().lower()
+        if preset == "auto":
+            app.reset_colorbar_auto()
+        elif preset == "symmetric":
+            app.set_colorbar_symmetric()
+        elif preset == "symmetric_robust":
+            app.set_colorbar_symmetric_robust()
+        elif preset == "robust":
+            app.set_colorbar_robust()
+        elif preset == "visible_symmetric_robust":
+            _apply_visible_color_preset(app, symmetric=True)
+        elif preset == "visible_robust":
+            _apply_visible_color_preset(app, symmetric=False)
+        else:
+            raise ValueError(f"Unknown color_preset: {color_preset}")
+
+    selection_changed = False
+    if app.data.dataset is not None:
+        ds = app.data.dataset
+        if params.get("crosshair_wl") is not None:
+            wl_arr = np.asarray(ds.wavelengths, dtype=float)
+            target_wl = float(params["crosshair_wl"])
+            finite = np.isfinite(wl_arr)
+            if np.any(finite):
+                dist = np.where(finite, np.abs(wl_arr - target_wl), np.inf)
+                app.data.wl_idx = int(np.argmin(dist))
+                selection_changed = True
+        if params.get("crosshair_t") is not None:
+            t_arr = np.asarray(ds.times, dtype=float)
+            target_t = float(params["crosshair_t"])
+            finite = np.isfinite(t_arr)
+            if np.any(finite):
+                dist = np.where(finite, np.abs(t_arr - target_t), np.inf)
+                app.data.t_idx = int(np.argmin(dist))
+                selection_changed = True
+        if selection_changed:
+            app._update_selection_views()
+
+    norm_cfg = params.get("normalize")
+    if isinstance(norm_cfg, dict) and app.data.dataset is not None:
+        which_raw = str(norm_cfg.get("which") or "kinetics").strip().lower()
+        which = "tr" if which_raw in ("tr", "kinetics") else "bl"
+        mode_raw = str(norm_cfg.get("mode") or "none").strip().lower()
+        if mode_raw in ("none", "clear", "off"):
+            app._clear_norm_action(which)
+        elif mode_raw == "peak_visible":
+            plot_actions.normalize_peak_visible(app, which)
+        else:
+            mode_map = {
+                "peak_full": norm_mod.MODE_PEAK_FULL,
+                "max": norm_mod.MODE_PEAK_FULL,
+                "peak_range": norm_mod.MODE_PEAK_RANGE,
+                "window": norm_mod.MODE_WINDOW,
+                "point": norm_mod.MODE_TIME,
+                "reference": norm_mod.MODE_TIME,
+            }
+            if mode_raw not in mode_map:
+                raise ValueError(f"Unknown normalization mode: {mode_raw}")
+            sign_mode = None
+            if norm_cfg.get("flip_positive") is not None:
+                sign_mode = (
+                    norm_mod.SIGN_FLIP_POSITIVE
+                    if bool(norm_cfg["flip_positive"])
+                    else norm_mod.SIGN_PRESERVE
+                )
+            x_range = (
+                tuple(sorted((float(norm_cfg["range"][0]), float(norm_cfg["range"][1]))))
+                if norm_cfg.get("range") is not None and len(norm_cfg["range"]) == 2
+                else None
+            )
+            coord = float(norm_cfg["coordinate"]) if norm_cfg.get("coordinate") is not None else None
+            plot_actions.apply_normalization_rule(
+                app,
+                which,
+                mode_map[mode_raw],
+                x_range=x_range,
+                coordinate=coord,
+                sign_mode=sign_mode,
+            )
+
+    app._sync_toolbars()
+    _process_events()
+    return {"view": _view_state_summary(app), "edge_detection": edge_det}
+
+
+def _handle_crop(app, params):
+    if params.get("node_id") is not None:
+        source = _select_dataset(app, node_id=params["node_id"])
+    else:
+        _idx, source = _resolve_dataset(app)
+
+    wl_min = params.get("wl_min")
+    wl_max = params.get("wl_max")
+    t_min = params.get("t_min")
+    t_max = params.get("t_max")
+    auto_edge = bool(params.get("auto_edge_noise", False))
+    noise_ratio = params.get("noise_ratio")
+    view_only = bool(params.get("view_only", False))
+    apply_now = bool(params.get("apply", False))
+    show_dialog = bool(params.get("show_dialog", True))
+    close_dialog = bool(params.get("close_dialog", True))
+    recolor = bool(params.get("recolor", True))
+
+    if view_only:
+        det = None
+        if auto_edge and wl_min is None and wl_max is None:
+            det = crop_op.detect_edge_noise_bounds(
+                source.wavelengths, source.times, source.data,
+                noise_ratio=float(4.0 if noise_ratio is None else noise_ratio),
+            )
+            wl_min, wl_max = det["wl_min"], det["wl_max"]
+        v_params = {"recolor": recolor}
+        if wl_min is not None and wl_max is not None:
+            v_params["wl_range"] = [float(wl_min), float(wl_max)]
+        if t_min is not None and t_max is not None:
+            v_params["time_range"] = [float(t_min), float(t_max)]
+        if recolor:
+            v_params["color_preset"] = (
+                "visible_symmetric_robust"
+                if bool(getattr(app.ranges, "color_center_zero", True))
+                else "visible_robust"
+            )
+        view_res = _handle_view(app, v_params)
+        return {"applied": False, "view_only": True, "edge_detection": det, **view_res}
+
+    existing = getattr(app, "_bridge_crop_dialog", None)
+    same_source = _is_alive(existing) and existing.isVisible() and existing.source is source
+
+    if show_dialog and (not apply_now or not same_source):
+        dialog = existing if same_source else app.open_crop_dialog()
+        if dialog is None:
+            raise RuntimeError("Failed to open Crop dialog.")
+        app._bridge_crop_dialog = dialog
+        summary = dialog.configure(
+            wl_min=wl_min,
+            wl_max=wl_max,
+            t_min=t_min,
+            t_max=t_max,
+            auto_edge_noise=auto_edge,
+            noise_ratio=noise_ratio,
+        )
+        _bring_to_front(dialog)
+        _process_events()
+        if not apply_now:
+            return {"applied": False, "dialog_open": True, "summary": summary}
+        dataset = dialog.apply()
+        if dataset is None:
+            raise ValueError("Crop apply failed.")
+        if close_dialog:
+            dialog.close()
+            app._bridge_crop_dialog = None
+        _process_events()
+        return {
+            "applied": True,
+            "new_node_id": getattr(dataset, "node_id", None),
+            "summary": summary,
+            "state": get_state(app),
+        }
+
+    if apply_now and same_source:
+        has_explicit = any(v is not None for v in (wl_min, wl_max, t_min, t_max, noise_ratio)) or auto_edge
+        summary = (
+            existing.configure(
+                wl_min=wl_min,
+                wl_max=wl_max,
+                t_min=t_min,
+                t_max=t_max,
+                auto_edge_noise=auto_edge,
+                noise_ratio=noise_ratio,
+            )
+            if has_explicit
+            else existing.preview_summary()
+        )
+        dataset = existing.apply()
+        if dataset is None:
+            raise ValueError("Crop apply failed.")
+        if close_dialog:
+            existing.close()
+            app._bridge_crop_dialog = None
+        _process_events()
+        return {
+            "applied": True,
+            "new_node_id": getattr(dataset, "node_id", None),
+            "summary": summary,
+            "state": get_state(app),
+        }
+
+    step_params = {}
+    if wl_min is not None:
+        step_params["wl_min"] = float(wl_min)
+    if wl_max is not None:
+        step_params["wl_max"] = float(wl_max)
+    if t_min is not None:
+        step_params["t_min"] = float(t_min)
+    if t_max is not None:
+        step_params["t_max"] = float(t_max)
+    if auto_edge:
+        det = crop_op.detect_edge_noise_bounds(
+            source.wavelengths, source.times, source.data,
+            noise_ratio=float(4.0 if noise_ratio is None else noise_ratio),
+        )
+        step_params["auto_edge_noise"] = True
+        step_params["noise_ratio"] = float(4.0 if noise_ratio is None else noise_ratio)
+        step_params.setdefault("wl_min", det["wl_min"])
+        step_params.setdefault("wl_max", det["wl_max"])
+    else:
+        det = None
+
+    if not apply_now:
+        return {"applied": False, "dialog_open": False, "params": step_params, "edge_detection": det}
+    dataset = apply_pipeline_step(app, "crop", source, step_params)
+    _process_events()
+    return {
+        "applied": True,
+        "new_node_id": getattr(dataset, "node_id", None),
+        "params": step_params,
+        "edge_detection": det,
+        "state": get_state(app),
+    }
+
+
+def _handle_smooth(app, params):
+    if params.get("node_id") is not None:
+        source = _select_dataset(app, node_id=params["node_id"])
+    else:
+        _idx, source = _resolve_dataset(app)
+
+    axis = params.get("axis")
+    method = params.get("method")
+    window = params.get("window")
+    polyorder = params.get("polyorder")
+    apply_now = bool(params.get("apply", False))
+    show_dialog = bool(params.get("show_dialog", True))
+    close_dialog = bool(params.get("close_dialog", True))
+
+    existing = getattr(app, "_bridge_smooth_dialog", None)
+    same_source = _is_alive(existing) and existing.isVisible() and existing.source is source
+
+    if show_dialog and (not apply_now or not same_source):
+        dialog = existing if same_source else app.open_smooth_dialog()
+        if dialog is None:
+            raise RuntimeError("Failed to open Smooth dialog.")
+        app._bridge_smooth_dialog = dialog
+        summary = dialog.configure(axis=axis, method=method, window=window, polyorder=polyorder)
+        _bring_to_front(dialog)
+        _process_events()
+        if not apply_now:
+            return {"applied": False, "dialog_open": True, "summary": summary}
+        dataset = dialog.apply()
+        if dataset is None:
+            raise ValueError("Smooth apply failed.")
+        if close_dialog:
+            dialog.close()
+            app._bridge_smooth_dialog = None
+        _process_events()
+        return {"applied": True, "new_node_id": getattr(dataset, "node_id", None), "summary": summary, "state": get_state(app)}
+
+    if apply_now and same_source:
+        has_explicit = any(v is not None for v in (axis, method, window, polyorder))
+        summary = (
+            existing.configure(axis=axis, method=method, window=window, polyorder=polyorder)
+            if has_explicit
+            else existing.preview_summary()
+        )
+        dataset = existing.apply()
+        if dataset is None:
+            raise ValueError("Smooth apply failed.")
+        if close_dialog:
+            existing.close()
+            app._bridge_smooth_dialog = None
+        _process_events()
+        return {"applied": True, "new_node_id": getattr(dataset, "node_id", None), "summary": summary, "state": get_state(app)}
+
+    step_params = {
+        "axis": str(axis or "time").strip().lower(),
+        "method": str(method or "adjacent").strip().lower(),
+        "window": int(5 if window is None else window),
+    }
+    if polyorder is not None:
+        step_params["polyorder"] = int(polyorder)
+    if not apply_now:
+        return {"applied": False, "dialog_open": False, "params": step_params}
+    dataset = apply_pipeline_step(app, "smooth", source, step_params)
+    _process_events()
+    return {"applied": True, "new_node_id": getattr(dataset, "node_id", None), "params": step_params, "state": get_state(app)}
+
+
+def _handle_t0(app, params):
+    if params.get("node_id") is not None:
+        source = _select_dataset(app, node_id=params["node_id"])
+    else:
+        _idx, source = _resolve_dataset(app)
+
+    t0_val = params.get("t0")
+    apply_now = bool(params.get("apply", False))
+    show_dialog = bool(params.get("show_dialog", True))
+    close_dialog = bool(params.get("close_dialog", True))
+
+    existing = getattr(app, "_bridge_t0_dialog", None)
+    same_open = _is_alive(existing) and existing.isVisible()
+
+    if show_dialog and (not apply_now or not same_open):
+        dialog = existing if same_open else app.open_t0_dialog()
+        if dialog is None:
+            raise RuntimeError("Failed to open Time Zero dialog.")
+        app._bridge_t0_dialog = dialog
+        summary = dialog.configure(t0=t0_val)
+        _bring_to_front(dialog)
+        _process_events()
+        if not apply_now:
+            return {"applied": False, "dialog_open": True, "summary": summary}
+        dataset = dialog.apply()
+        if dataset is None:
+            raise ValueError("Time zero apply failed.")
+        if close_dialog:
+            dialog.close()
+            app._bridge_t0_dialog = None
+        _process_events()
+        return {"applied": True, "new_node_id": getattr(dataset, "node_id", None), "summary": summary, "state": get_state(app)}
+
+    if apply_now and same_open:
+        summary = existing.configure(t0=t0_val) if t0_val is not None else existing.preview_summary()
+        dataset = existing.apply()
+        if dataset is None:
+            raise ValueError("Time zero apply failed.")
+        if close_dialog:
+            existing.close()
+            app._bridge_t0_dialog = None
+        _process_events()
+        return {"applied": True, "new_node_id": getattr(dataset, "node_id", None), "summary": summary, "state": get_state(app)}
+
+    step_params = {"t0": float(0.0 if t0_val is None else t0_val)}
+    if not apply_now:
+        return {"applied": False, "dialog_open": False, "params": step_params}
+    dataset = apply_pipeline_step(app, "t0_shift", source, step_params)
+    _process_events()
+    return {"applied": True, "new_node_id": getattr(dataset, "node_id", None), "params": step_params, "state": get_state(app)}
+
+
+def _open_spin_dialog(app, node_a, node_b, cfg=None):
+    from ..ui_qt.dialogs.difference import open_difference
+    from ..ui_qt.dialogs.spin_analysis import SpinAnalysisDialog
+
+    if node_a and node_b:
+        _ia, ds_a = _resolve_dataset(app, node_id=node_a)
+        _ib, ds_b = _resolve_dataset(app, node_id=node_b)
+    elif len(app.data.files) >= 2:
+        ds_a, ds_b = app.data.files[0], app.data.files[1]
+    else:
+        raise ValueError("Spin analysis requires two loaded datasets (node_a, node_b).")
+
+    diff_dlg = open_difference(app, ds_a, ds_b)
+    if diff_dlg is None:
+        raise RuntimeError("Failed to open Scaled Difference dialog.")
+    app._bridge_diff_dialog = diff_dlg
+    cfg = cfg or {}
+    diff_dlg.configure(
+        mode=str(cfg.get("mode") or "circular"),
+        output=str(cfg.get("output") or ("anisotropy" if cfg.get("mode") == "linear" else "polarization")),
+        scale_a=cfg.get("scale_a"),
+        scale_b=cfg.get("scale_b"),
+        t0_b_ps=cfg.get("t0_b_ps"),
+        threshold_od=cfg.get("threshold_od"),
+    )
+    if diff_dlg.update_difference() is None:
+        raise ValueError("Failed to compute pair difference before opening spin dialog.")
+    spin_dlg = SpinAnalysisDialog(diff_dlg)
+    spin_dlg.setWindowModality(QtCore.Qt.NonModal)
+    app._bridge_spin_dialog = spin_dlg
+    spin_dlg.show()
+    _bring_to_front(spin_dlg)
+    _process_events()
+    return spin_dlg
+
+
+def _open_power_dialog(app, node_ids=None, cfg=None, task_index=0):
+    from ..ui_qt.dialogs.power_series import open_power
+
+    if node_ids:
+        indices = [_resolve_dataset(app, node_id=nid)[0] for nid in node_ids]
+    else:
+        indices = [i for i, ds in enumerate(app.data.files) if not getattr(ds, "is_derived", False)]
+        if not indices:
+            indices = list(range(len(app.data.files)))
+    if not indices:
+        raise ValueError("No datasets available for power analysis dialog.")
+    dlg = open_power(app, indices)
+    if dlg is None:
+        raise RuntimeError("Failed to open Power Dependence dialog.")
+    dlg.setWindowModality(QtCore.Qt.NonModal)
+    app._bridge_power_dialog = dlg
+    cfg = cfg or {}
+    dlg.configure(
+        powers_uW=cfg.get("powers_uW"),
+        band=cfg.get("band"),
+        window=cfg.get("window"),
+        task_index=task_index,
+    )
+    _bring_to_front(dlg)
+    _process_events()
+    return dlg
+
+
+def _handle_open_dialog(app, params):
+    name = str(params.get("dialog") or "").strip().lower()
+    if not name:
+        raise ValueError("Missing 'dialog' name.")
+    node_id = params.get("node_id")
+    node_ids = params.get("node_ids")
+    cfg = dict(params.get("params") or {})
+
+    if node_id is not None:
+        _select_dataset(app, node_id=node_id)
+
+    dlg = None
+    if name == "background":
+        dlg = app.open_background_dialog()
+        app._bridge_bg_dialog = dlg
+    elif name == "chirp":
+        dlg = app.open_chirp_dialog()
+    elif name in ("polarization", "difference"):
+        na = params.get("node_a") or cfg.get("node_a")
+        nb = params.get("node_b") or cfg.get("node_b")
+        if na and nb:
+            _ia, ds_a = _resolve_dataset(app, node_id=na)
+            _ib, ds_b = _resolve_dataset(app, node_id=nb)
+            from ..ui_qt.dialogs.difference import open_difference
+            dlg = open_difference(app, ds_a, ds_b)
+        else:
+            dlg = app.open_scaled_difference()
+        app._bridge_diff_dialog = dlg
+    elif name == "crop":
+        dlg = app.open_crop_dialog()
+        app._bridge_crop_dialog = dlg
+        if dlg is not None and cfg:
+            dlg.configure(**{k: cfg[k] for k in ("wl_min", "wl_max", "t_min", "t_max", "auto_edge_noise", "noise_ratio") if k in cfg})
+    elif name == "smooth":
+        dlg = app.open_smooth_dialog()
+        app._bridge_smooth_dialog = dlg
+        if dlg is not None and cfg:
+            dlg.configure(**{k: cfg[k] for k in ("axis", "method", "window", "polyorder") if k in cfg})
+    elif name == "t0":
+        dlg = app.open_t0_dialog()
+        app._bridge_t0_dialog = dlg
+        if dlg is not None and "t0" in cfg:
+            dlg.configure(t0=cfg["t0"])
+    elif name in ("manual_chirp", "manual_fit"):
+        dlg = app.open_manual_fit_dialog()
+        app._bridge_manual_chirp_dialog = dlg
+    elif name == "compare_maps":
+        from ..ui_qt import multi_dataset
+        if node_ids:
+            indices = [_resolve_dataset(app, node_id=nid)[0] for nid in node_ids]
+        else:
+            indices = list(range(min(len(app.data.files), 6)))
+        dlg = multi_dataset.compare_maps(app, indices)
+        app._bridge_compare_dialog = dlg
+    elif name in ("pipeline_history", "pipeline"):
+        dlg = app.show_pipeline_panel("history")
+    elif name == "batch_chirp":
+        dlg = app.show_pipeline_panel("chirp")
+    elif name == "batch_pipeline":
+        paths = cfg.get("paths") or params.get("paths")
+        if not paths:
+            raise ValueError("batch_pipeline dialog requires 'paths' list to avoid blocking on a file picker.")
+        dlg = app.batch_apply_pipeline(paths=[os.path.abspath(str(p)) for p in paths])
+    elif name == "kinetics_fit":
+        dlg = app.open_kinetics_fit_dialog()
+    elif name == "global_fit":
+        dlg = app.open_global_kinetics_fit_dialog()
+    elif name == "peak_tracking":
+        dlg = app.open_peak_tracking_dialog()
+        if dlg is not None and cfg:
+            dlg.configure(
+                wl_range=cfg.get("wl_range"),
+                polarity=cfg.get("polarity"),
+                method=cfg.get("method"),
+            )
+    elif name == "power":
+        dlg = _open_power_dialog(app, node_ids=node_ids, cfg=cfg, task_index=0)
+    elif name == "multiexciton":
+        dlg = _open_power_dialog(app, node_ids=node_ids, cfg=cfg, task_index=2)
+    elif name == "spin":
+        dlg = _open_spin_dialog(
+            app,
+            params.get("node_a") or cfg.get("node_a"),
+            params.get("node_b") or cfg.get("node_b"),
+            cfg=cfg,
+        )
+    else:
+        raise ValueError(f"Unknown dialog name: {name}")
+
+    if dlg is None:
+        raise RuntimeError(f"Dialog '{name}' could not be opened (check dataset selection/requirements).")
+    _bring_to_front(dlg)
+    _process_events()
+    return {"dialog": name, "opened": True, "open_dialogs": _open_dialogs_state(app)}
+
+
 def _handle_run_op(app, params):
     op = str(params.get("op") or "").strip()
     if not op:
         raise ValueError("Missing 'op' name.")
     op_params = dict(params.get("params") or {})
-    if params.get("node_id") is not None:
-        source = _select_dataset(app, node_id=params["node_id"])
+    node_ids = params.get("node_ids")
+    if node_ids:
+        sources = [_resolve_dataset(app, node_id=nid)[1] for nid in node_ids]
+        app._push_undo(f"Apply {op}")
+        result = run_pipeline_op(op, sources, op_params)
+        dataset = app._apply_op_result(result)
+        app._record_op(op, sources, op_params, dataset)
     else:
-        _idx, source = _resolve_dataset(app)
-    dataset = apply_pipeline_step(app, op, source, op_params)
+        if params.get("node_id") is not None:
+            source = _select_dataset(app, node_id=params["node_id"])
+        else:
+            _idx, source = _resolve_dataset(app)
+        dataset = apply_pipeline_step(app, op, source, op_params)
     _process_events()
     return {
         "applied": True,
@@ -836,7 +1589,23 @@ def _handle_snapshot(app, params):
 
     if target == "dialog":
         widget = None
-        for attr in ("_chirp_window", "_bridge_bg_dialog", "_bridge_diff_dialog"):
+        for attr in (
+            "_bridge_spin_dialog",
+            "_bridge_power_dialog",
+            "_peak_tracking_dialog",
+            "_global_kinetics_fit_dialog",
+            "_kinetics_fit_dialog",
+            "_bridge_compare_dialog",
+            "_bridge_manual_chirp_dialog",
+            "_chirp_window",
+            "_bridge_crop_dialog",
+            "_bridge_smooth_dialog",
+            "_bridge_t0_dialog",
+            "_bridge_bg_dialog",
+            "_bridge_diff_dialog",
+            "_pipeline_dialog",
+            "_batch_dialog",
+        ):
             cand = getattr(app, attr, None)
             if _is_alive(cand) and cand.isVisible():
                 widget = cand
@@ -1115,7 +1884,7 @@ def _handle_spin_fit(app, params):
     _ia, ds_a = _resolve_dataset(app, node_id=node_a)
     _ib, ds_b = _resolve_dataset(app, node_id=node_b)
 
-    return analysis_runner.run_spin_fit(
+    res = analysis_runner.run_spin_fit(
         ds_a,
         ds_b,
         mode=params.get("mode", "circular"),
@@ -1134,6 +1903,9 @@ def _handle_spin_fit(app, params):
         independent=bool(params.get("independent", False)),
         out_csv=params.get("out_csv"),
     )
+    if params.get("show_dialog"):
+        _open_spin_dialog(app, node_a, node_b, cfg=params)
+    return res
 
 
 def _handle_peak_tracking(app, params):
@@ -1158,7 +1930,13 @@ def _handle_peak_tracking(app, params):
     )
     if params.get("show_dialog"):
         dlg = app.open_peak_tracking_dialog()
-        _bring_to_front(dlg)
+        if dlg is not None:
+            dlg.configure(
+                wl_range=params.get("wl_range"),
+                polarity=params.get("polarity"),
+                method=params.get("method"),
+            )
+            _bring_to_front(dlg)
         _process_events()
     return summary
 
@@ -1185,7 +1963,7 @@ def _handle_power_analysis(app, params):
     from ..core import analysis_runner
 
     pairs = _resolve_power_datasets(app, params)
-    return analysis_runner.run_power_analysis(
+    res = analysis_runner.run_power_analysis(
         pairs,
         band=params["band"],
         window=params["window"],
@@ -1196,13 +1974,16 @@ def _handle_power_analysis(app, params):
         beam_kwargs=params.get("beam"),
         out_csv=params.get("out_csv"),
     )
+    if params.get("show_dialog"):
+        _open_power_dialog(app, node_ids=params.get("node_ids"), cfg=params, task_index=0)
+    return res
 
 
 def _handle_multiexciton(app, params):
     from ..core import analysis_runner
 
     pairs = _resolve_power_datasets(app, params)
-    return analysis_runner.run_multiexciton_analysis(
+    res = analysis_runner.run_multiexciton_analysis(
         pairs,
         band=params["band"],
         mode=params.get("mode", "single"),
@@ -1223,6 +2004,9 @@ def _handle_multiexciton(app, params):
         sigma=params.get("sigma"),
         out_csv=params.get("out_csv"),
     )
+    if params.get("show_dialog"):
+        _open_power_dialog(app, node_ids=params.get("node_ids"), cfg=params, task_index=2)
+    return res
 
 
 def _handle_export_ppt(app, params):
@@ -1308,6 +2092,16 @@ def dispatch(app, action, params=None):
         return _handle_chirp(app, params)
     if action == "polarization":
         return _handle_polarization(app, params)
+    if action == "view":
+        return _handle_view(app, params)
+    if action == "crop":
+        return _handle_crop(app, params)
+    if action == "smooth":
+        return _handle_smooth(app, params)
+    if action == "t0":
+        return _handle_t0(app, params)
+    if action == "open_dialog":
+        return _handle_open_dialog(app, params)
     if action == "run_op":
         return _handle_run_op(app, params)
     if action == "snapshot":

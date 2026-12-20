@@ -126,16 +126,98 @@ TOOLS = [
     },
     {
         "name": "ta_workspace_action",
-        "description": "Select active dataset, undo/redo workspace steps, or apply a generic operator (t0_shift, smooth).",
+        "description": "Select active dataset, undo/redo workspace steps, or apply a generic operator (t0_shift, smooth, crop, average, sum, subtract).",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "action": {"type": "string", "enum": ["select", "undo", "redo", "t0_shift", "smooth"]},
+                "action": {"type": "string", "enum": ["select", "undo", "redo", "t0_shift", "smooth", "crop", "average", "sum", "subtract"]},
                 "node_id": {"type": "string"},
+                "node_ids": {"type": "array", "items": {"type": "string"}},
                 "index": {"type": "integer"},
                 "params": {"type": "object"},
+                "apply": {"type": "boolean"},
+                "show_dialog": {"type": "boolean"},
             },
             "required": ["action"],
+        },
+    },
+    {
+        "name": "ta_crop",
+        "description": "Preview (default: apply=false, opens Crop dialog), auto-detect noisy spectral edges, clip view only (view_only=true), or commit (apply=true) wavelength/time cropping.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "node_id": {"type": "string"},
+                "wl_min": {"type": "number"},
+                "wl_max": {"type": "number"},
+                "t_min": {"type": "number"},
+                "t_max": {"type": "number"},
+                "auto_edge_noise": {"type": "boolean", "default": False},
+                "noise_ratio": {"type": "number"},
+                "view_only": {"type": "boolean", "default": False},
+                "recolor": {"type": "boolean", "default": True},
+                "apply": {"type": "boolean", "default": False},
+                "show_dialog": {"type": "boolean", "default": True},
+                "close_dialog": {"type": "boolean", "default": True},
+            },
+        },
+    },
+    {
+        "name": "ta_set_view",
+        "description": "Update live easyTA display ranges (wavelength/time/Y axes, colorbar limits or presets), switch time scale (linear/log/linlog + threshold), auto-exclude noisy edges in view, change unit/wl_mode/colormap, move crosshair, or apply curve normalization.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "node_id": {"type": "string"},
+                "wl_range": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2},
+                "time_range": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2},
+                "tr_ylim": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2},
+                "bl_ylim": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2},
+                "time_scale": {"type": "string", "enum": ["linear", "log", "linlog", "mixed", "hybrid"]},
+                "heatmap_time_scale": {"type": "string", "enum": ["linear", "log", "linlog", "mixed", "hybrid"]},
+                "tr_scale": {"type": "string", "enum": ["linear", "log", "linlog", "mixed", "hybrid"]},
+                "linlog_threshold_ps": {"type": "number"},
+                "color_range": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2},
+                "color_preset": {"type": "string", "enum": ["auto", "symmetric", "symmetric_robust", "robust", "visible_robust", "visible_symmetric_robust"]},
+                "color_center_zero": {"type": "boolean"},
+                "cmap": {"type": "string"},
+                "unit": {"type": "string", "enum": ["OD", "mOD"]},
+                "wl_mode": {"type": "string", "enum": ["nm", "eV"]},
+                "heatmap_mode": {"type": "string", "enum": ["common", "per_wavelength"]},
+                "auto_exclude_edge_noise": {"type": "boolean", "default": False},
+                "noise_ratio": {"type": "number"},
+                "recolor": {"type": "boolean"},
+                "crosshair_wl": {"type": "number"},
+                "crosshair_t": {"type": "number"},
+                "reset_wl": {"type": "boolean", "default": False},
+                "reset_time": {"type": "boolean", "default": False},
+                "reset_zoom": {"type": "boolean", "default": False},
+                "normalize": {"type": "object"},
+            },
+        },
+    },
+    {
+        "name": "ta_open_dialog",
+        "description": "Open any interactive easyTA dialog non-blockingly (manual_chirp, compare_maps, pipeline_history, batch_chirp, batch_pipeline, crop, smooth, t0, background, chirp, polarization, kinetics_fit, global_fit, peak_tracking, power, multiexciton, spin).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "dialog": {
+                    "type": "string",
+                    "enum": [
+                        "background", "chirp", "polarization", "crop", "smooth", "t0",
+                        "manual_chirp", "compare_maps", "pipeline_history", "batch_chirp",
+                        "batch_pipeline", "kinetics_fit", "global_fit", "peak_tracking",
+                        "power", "multiexciton", "spin",
+                    ],
+                },
+                "node_id": {"type": "string"},
+                "node_ids": {"type": "array", "items": {"type": "string"}},
+                "node_a": {"type": "string"},
+                "node_b": {"type": "string"},
+                "params": {"type": "object"},
+            },
+            "required": ["dialog"],
         },
     },
     {
@@ -189,6 +271,9 @@ TOOLS = [
                 "chirp_exclude": {"type": "string"},
                 "chirp_ref": {"type": "string"},
                 "chirp_ref_offset": {"type": "boolean", "default": False},
+                "crop_auto": {"type": "boolean", "default": False},
+                "crop_noise_ratio": {"type": "number"},
+                "crop_wl": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2},
                 "out_dir": {"type": "string"},
                 "summary_dir": {"type": "string"},
                 "keep_processed_copy": {"type": "boolean", "default": True},
@@ -264,6 +349,7 @@ TOOLS = [
                 "irf_zero": {"type": "number", "default": 0.0},
                 "spectral": {"type": "boolean", "default": False},
                 "independent": {"type": "boolean", "default": False},
+                "show_dialog": {"type": "boolean", "default": False},
                 "out_csv": {"type": "string"},
             },
             "required": ["node_a", "node_b", "wavelength_range", "baseline", "fit_window"],
@@ -365,6 +451,12 @@ def _run_batch_tool(args):
         argv.extend(["--chirp-ref", str(args["chirp_ref"])])
     if args.get("chirp_ref_offset"):
         argv.append("--chirp-ref-offset")
+    if args.get("crop_auto"):
+        argv.append("--crop-auto")
+    if args.get("crop_noise_ratio") is not None:
+        argv.extend(["--crop-noise-ratio", str(args["crop_noise_ratio"])])
+    if args.get("crop_wl") is not None and len(args["crop_wl"]) == 2:
+        argv.extend(["--crop-wl", str(args["crop_wl"][0]), str(args["crop_wl"][1])])
     if args.get("out_dir"):
         argv.extend(["--out-dir", str(args["out_dir"])])
     if args.get("summary_dir"):
@@ -404,14 +496,39 @@ def _call_tool(client, name, arguments, *, auto_launch=True):
         result = client.call("chirp", args, auto_launch=auto_launch)
     elif name == "ta_polarization":
         result = client.call("polarization", args, auto_launch=auto_launch)
+    elif name == "ta_crop":
+        result = client.call("crop", args, auto_launch=auto_launch)
+    elif name == "ta_set_view":
+        result = client.call("view", args, auto_launch=auto_launch)
+    elif name == "ta_open_dialog":
+        result = client.call("open_dialog", args, auto_launch=auto_launch)
     elif name == "ta_workspace_action":
         action = args.get("action")
         if action in ("select", "undo", "redo"):
             result = client.call(action, args, auto_launch=auto_launch)
-        elif action in ("t0_shift", "smooth"):
+        elif action == "smooth" and (args.get("show_dialog") or args.get("apply") is False):
+            merged = dict(args.get("params") or {})
+            if args.get("node_id") is not None:
+                merged["node_id"] = args["node_id"]
+            merged["apply"] = bool(args.get("apply", False))
+            merged["show_dialog"] = bool(args.get("show_dialog", True))
+            result = client.call("smooth", merged, auto_launch=auto_launch)
+        elif action == "t0_shift" and (args.get("show_dialog") or args.get("apply") is False):
+            merged = dict(args.get("params") or {})
+            if args.get("node_id") is not None:
+                merged["node_id"] = args["node_id"]
+            merged["apply"] = bool(args.get("apply", False))
+            merged["show_dialog"] = bool(args.get("show_dialog", True))
+            result = client.call("t0", merged, auto_launch=auto_launch)
+        elif action in ("t0_shift", "smooth", "crop", "average", "sum", "subtract"):
             result = client.call(
                 "run_op",
-                {"op": action, "node_id": args.get("node_id"), "params": args.get("params") or {}},
+                {
+                    "op": action,
+                    "node_id": args.get("node_id"),
+                    "node_ids": args.get("node_ids"),
+                    "params": args.get("params") or {},
+                },
                 auto_launch=auto_launch,
             )
         else:

@@ -181,6 +181,37 @@ class SmoothDialog(DialogBase):
     def set_window(self, window):
         self.window_edit.setText(str(window))
 
+    def configure(self, *, axis=None, method=None, window=None, polyorder=None):
+        """Programmatically configure smoothing parameters and refresh preview."""
+        if axis is not None:
+            self.set_axis(str(axis).strip().lower())
+        if method is not None:
+            self.set_method(str(method).strip().lower())
+        if window is not None:
+            self.set_window(int(window))
+        if polyorder is not None:
+            self.order_edit.setValue(int(polyorder))
+        self._preview_timer.stop()
+        return self.preview_summary()
+
+    def preview_summary(self):
+        """Refresh preview and return a JSON-safe summary dict."""
+        effective = self.refresh_preview()
+        try:
+            params = self._parameters()
+        except ValueError as exc:
+            return {"valid": False, "error": str(exc)}
+        return {
+            "valid": effective is not None,
+            "axis": params.get("axis"),
+            "method": params.get("method"),
+            "window": params.get("window"),
+            "polyorder": params.get("polyorder"),
+            "effective_window": int(effective) if effective is not None else None,
+            "params": params,
+            "status": self.status_label.text() if getattr(self, "status_label", None) is not None else "",
+        }
+
     def _current_curve(self, axis):
         """Use the fixed source and the same calculation grid as the matrix step."""
         dataset = self.source

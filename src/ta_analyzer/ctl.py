@@ -109,10 +109,89 @@ def _build_parser():
     p_pol.add_argument("--keep-dialog", action="store_true")
 
     # op
-    p_op = sub.add_parser("op", help="Apply a generic pipeline op (e.g. t0_shift, smooth).")
+    p_op = sub.add_parser("op", help="Apply a generic pipeline op (e.g. t0_shift, smooth, crop, average).")
     p_op.add_argument("op_name")
     p_op.add_argument("--node", dest="node_id", default=None)
+    p_op.add_argument("--nodes", nargs="*", dest="node_ids", default=None, help="Multiple input node IDs (for combine ops).")
     p_op.add_argument("--params", default="{}", help="JSON object of operator parameters.")
+
+    # view
+    p_view = sub.add_parser("view", help="Inspect or update live view ranges, colorbar, time scale, and cursor.")
+    p_view.add_argument("--node", dest="node_id", default=None)
+    p_view.add_argument("--wl-range", nargs=2, type=float, metavar=("LO", "HI"), default=None)
+    p_view.add_argument("--time-range", nargs=2, type=float, metavar=("LO", "HI"), default=None)
+    p_view.add_argument("--tr-ylim", nargs=2, type=float, metavar=("LO", "HI"), default=None)
+    p_view.add_argument("--bl-ylim", nargs=2, type=float, metavar=("LO", "HI"), default=None)
+    p_view.add_argument("--time-scale", choices=("linear", "lin", "log", "logarithmic", "linlog", "mixed", "hybrid"), default=None)
+    p_view.add_argument("--heatmap-time-scale", choices=("linear", "lin", "log", "logarithmic", "linlog", "mixed", "hybrid"), default=None)
+    p_view.add_argument("--tr-scale", choices=("linear", "lin", "log", "logarithmic", "linlog", "mixed", "hybrid"), default=None)
+    p_view.add_argument("--linlog-threshold", dest="linlog_threshold_ps", type=float, default=None)
+    p_view.add_argument("--color-range", nargs=2, type=float, metavar=("VMIN", "VMAX"), default=None)
+    p_view.add_argument("--color-preset", choices=("auto", "symmetric", "symmetric_robust", "robust", "visible_robust", "visible_symmetric_robust"), default=None)
+    p_view.add_argument("--center-zero", dest="color_center_zero", action="store_true", default=None)
+    p_view.add_argument("--no-center-zero", dest="color_center_zero", action="store_false")
+    p_view.add_argument("--cmap", default=None)
+    p_view.add_argument("--unit", choices=("OD", "mOD"), default=None)
+    p_view.add_argument("--wl-mode", choices=("nm", "eV"), default=None)
+    p_view.add_argument("--heatmap-mode", choices=("common", "per_wavelength", "individual"), default=None)
+    p_view.add_argument("--auto-exclude-edge-noise", action="store_true")
+    p_view.add_argument("--noise-ratio", type=float, default=4.0)
+    p_view.add_argument("--no-recolor", action="store_true")
+    p_view.add_argument("--crosshair-wl", type=float, default=None)
+    p_view.add_argument("--crosshair-t", type=float, default=None)
+    p_view.add_argument("--reset-wl", action="store_true")
+    p_view.add_argument("--reset-time", action="store_true")
+    p_view.add_argument("--reset-zoom", action="store_true")
+    p_view.add_argument("--norm-json", default=None, help="JSON normalization config object.")
+
+    # crop
+    p_crop = sub.add_parser("crop", help="Preview, auto-detect edge noise, hide edges in view, or crop dataset.")
+    p_crop.add_argument("--node", dest="node_id", default=None)
+    p_crop.add_argument("--wl-range", nargs=2, type=float, metavar=("LO", "HI"), default=None)
+    p_crop.add_argument("--t-range", nargs=2, type=float, metavar=("LO", "HI"), default=None)
+    p_crop.add_argument("--auto-edge-noise", action="store_true")
+    p_crop.add_argument("--noise-ratio", type=float, default=None)
+    p_crop.add_argument("--view-only", action="store_true", help="Clip plot view range only without mutating data.")
+    p_crop.add_argument("--no-recolor", action="store_true")
+    p_crop.add_argument("--apply", action="store_true", help="Commit crop to a derived dataset.")
+    p_crop.add_argument("--no-dialog", action="store_true")
+    p_crop.add_argument("--keep-dialog", action="store_true")
+
+    # smooth
+    p_smooth = sub.add_parser("smooth", help="Preview or apply smoothing dialog.")
+    p_smooth.add_argument("--node", dest="node_id", default=None)
+    p_smooth.add_argument("--axis", choices=("time", "wavelength"), default=None)
+    p_smooth.add_argument("--method", choices=("adjacent", "fft", "savgol"), default=None)
+    p_smooth.add_argument("--window", type=int, default=None)
+    p_smooth.add_argument("--polyorder", type=int, default=None)
+    p_smooth.add_argument("--apply", action="store_true")
+    p_smooth.add_argument("--no-dialog", action="store_true")
+    p_smooth.add_argument("--keep-dialog", action="store_true")
+
+    # t0
+    p_t0 = sub.add_parser("t0", help="Preview or apply time-zero shift dialog.")
+    p_t0.add_argument("--node", dest="node_id", default=None)
+    p_t0.add_argument("--t0", type=float, default=None)
+    p_t0.add_argument("--apply", action="store_true")
+    p_t0.add_argument("--no-dialog", action="store_true")
+    p_t0.add_argument("--keep-dialog", action="store_true")
+
+    # dialog
+    p_dlg = sub.add_parser("dialog", help="Open any interactive easyTA dialog non-blockingly.")
+    p_dlg.add_argument(
+        "name",
+        choices=(
+            "background", "chirp", "polarization", "crop", "smooth", "t0",
+            "manual_chirp", "compare_maps", "pipeline_history", "batch_chirp",
+            "batch_pipeline", "kinetics_fit", "global_fit", "peak_tracking",
+            "power", "multiexciton", "spin",
+        ),
+    )
+    p_dlg.add_argument("--node", dest="node_id", default=None)
+    p_dlg.add_argument("--nodes", nargs="*", dest="node_ids", default=None)
+    p_dlg.add_argument("--a", dest="node_a", default=None)
+    p_dlg.add_argument("--b", dest="node_b", default=None)
+    p_dlg.add_argument("--params", default="{}", help="JSON object of optional dialog parameters.")
 
     # snapshot
     p_snap = sub.add_parser("snapshot", help="Capture a PNG screenshot of a plot, window, or dialog.")
@@ -193,6 +272,7 @@ def _build_parser():
     p_fs.add_argument("--irf-zero", type=float, default=0.0)
     p_fs.add_argument("--spectral", action="store_true")
     p_fs.add_argument("--independent", action="store_true")
+    p_fs.add_argument("--show-dialog", action="store_true")
     p_fs.add_argument("--out", dest="out_csv", default=None)
 
     # peak-track
@@ -219,6 +299,7 @@ def _build_parser():
     p_pw.add_argument("--shift", type=float, default=0.0)
     p_pw.add_argument("--bleach", action="store_true")
     p_pw.add_argument("--beam-json", default=None, help="JSON object of beam_factors kwargs.")
+    p_pw.add_argument("--show-dialog", action="store_true")
     p_pw.add_argument("--out", dest="out_csv", default=None)
 
     # multiexciton
@@ -242,6 +323,7 @@ def _build_parser():
     p_mx.add_argument("--other-rate", type=float, default=0.0)
     p_mx.add_argument("--beam-json", default=None)
     p_mx.add_argument("--sigma", type=float, default=None)
+    p_mx.add_argument("--show-dialog", action="store_true")
     p_mx.add_argument("--out", dest="out_csv", default=None)
 
     # export-ppt
@@ -354,7 +436,88 @@ def run_ctl_cli(argv):
             op_params = json.loads(args.params)
             result = client.call(
                 "run_op",
-                {"op": args.op_name, "node_id": args.node_id, "params": op_params},
+                {"op": args.op_name, "node_id": args.node_id, "node_ids": args.node_ids, "params": op_params},
+                timeout=args.timeout,
+                auto_launch=auto_launch,
+            )
+        elif cmd == "view":
+            params = {
+                "node_id": args.node_id,
+                "wl_range": args.wl_range,
+                "time_range": args.time_range,
+                "tr_ylim": args.tr_ylim,
+                "bl_ylim": args.bl_ylim,
+                "time_scale": args.time_scale,
+                "heatmap_time_scale": args.heatmap_time_scale,
+                "tr_scale": args.tr_scale,
+                "linlog_threshold_ps": args.linlog_threshold_ps,
+                "color_range": args.color_range,
+                "color_preset": args.color_preset,
+                "color_center_zero": args.color_center_zero,
+                "cmap": args.cmap,
+                "unit": args.unit,
+                "wl_mode": args.wl_mode,
+                "heatmap_mode": args.heatmap_mode,
+                "auto_exclude_edge_noise": bool(args.auto_exclude_edge_noise),
+                "noise_ratio": args.noise_ratio,
+                "recolor": not args.no_recolor,
+                "crosshair_wl": args.crosshair_wl,
+                "crosshair_t": args.crosshair_t,
+                "reset_wl": bool(args.reset_wl),
+                "reset_time": bool(args.reset_time),
+                "reset_zoom": bool(args.reset_zoom),
+                "normalize": json.loads(args.norm_json) if args.norm_json else None,
+            }
+            result = client.call("view", params, timeout=args.timeout, auto_launch=auto_launch)
+        elif cmd == "crop":
+            params = {
+                "node_id": args.node_id,
+                "wl_min": args.wl_range[0] if args.wl_range else None,
+                "wl_max": args.wl_range[1] if args.wl_range else None,
+                "t_min": args.t_range[0] if args.t_range else None,
+                "t_max": args.t_range[1] if args.t_range else None,
+                "auto_edge_noise": bool(args.auto_edge_noise),
+                "noise_ratio": args.noise_ratio,
+                "view_only": bool(args.view_only),
+                "recolor": not args.no_recolor,
+                "apply": bool(args.apply),
+                "show_dialog": not args.no_dialog,
+                "close_dialog": not args.keep_dialog,
+            }
+            result = client.call("crop", params, timeout=args.timeout, auto_launch=auto_launch)
+        elif cmd == "smooth":
+            params = {
+                "node_id": args.node_id,
+                "axis": args.axis,
+                "method": args.method,
+                "window": args.window,
+                "polyorder": args.polyorder,
+                "apply": bool(args.apply),
+                "show_dialog": not args.no_dialog,
+                "close_dialog": not args.keep_dialog,
+            }
+            result = client.call("smooth", params, timeout=args.timeout, auto_launch=auto_launch)
+        elif cmd == "t0":
+            params = {
+                "node_id": args.node_id,
+                "t0": args.t0,
+                "apply": bool(args.apply),
+                "show_dialog": not args.no_dialog,
+                "close_dialog": not args.keep_dialog,
+            }
+            result = client.call("t0", params, timeout=args.timeout, auto_launch=auto_launch)
+        elif cmd == "dialog":
+            dlg_params = json.loads(args.params or "{}")
+            result = client.call(
+                "open_dialog",
+                {
+                    "dialog": args.name,
+                    "node_id": args.node_id,
+                    "node_ids": args.node_ids,
+                    "node_a": args.node_a,
+                    "node_b": args.node_b,
+                    "params": dlg_params,
+                },
                 timeout=args.timeout,
                 auto_launch=auto_launch,
             )
@@ -444,6 +607,7 @@ def run_ctl_cli(argv):
                 "irf_zero": args.irf_zero,
                 "spectral": bool(args.spectral),
                 "independent": bool(args.independent),
+                "show_dialog": bool(args.show_dialog),
                 "out_csv": args.out_csv,
             }
             result = client.call("spin_fit", params, timeout=args.timeout, auto_launch=auto_launch)
@@ -472,6 +636,7 @@ def run_ctl_cli(argv):
                 "shift": args.shift,
                 "bleach": bool(args.bleach),
                 "beam": json.loads(args.beam_json) if args.beam_json else None,
+                "show_dialog": bool(args.show_dialog),
                 "out_csv": args.out_csv,
             }
             result = client.call("power_analysis", params, timeout=args.timeout, auto_launch=auto_launch)
@@ -496,6 +661,7 @@ def run_ctl_cli(argv):
                 "other_rate": args.other_rate,
                 "beam": json.loads(args.beam_json) if args.beam_json else None,
                 "sigma": args.sigma,
+                "show_dialog": bool(args.show_dialog),
                 "out_csv": args.out_csv,
             }
             result = client.call("multiexciton", params, timeout=args.timeout, auto_launch=auto_launch)

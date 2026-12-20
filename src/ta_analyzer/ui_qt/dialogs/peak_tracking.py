@@ -630,6 +630,38 @@ class PeakTrackingDialog(QtWidgets.QDialog):
         if not self._ui_update:
             self._recompute_timer.start()
 
+    def configure(self, *, wl_range=None, polarity=None, method=None):
+        """Programmatically configure peak tracking controls and recompute."""
+        self._ui_update = True
+        try:
+            if wl_range is not None and len(wl_range) == 2:
+                lo, hi = sorted((float(wl_range[0]), float(wl_range[1])))
+                lo = max(float(self.wl_min_spin.minimum()), min(lo, float(self.wl_min_spin.maximum())))
+                hi = max(float(self.wl_max_spin.minimum()), min(hi, float(self.wl_max_spin.maximum())))
+                self.wl_min_spin.setValue(lo)
+                self.wl_max_spin.setValue(hi)
+                self.wl_region.setRegion((lo, hi))
+            if polarity is not None:
+                idx = self.polarity_combo.findData(str(polarity).strip().lower())
+                if idx >= 0:
+                    self.polarity_combo.setCurrentIndex(idx)
+            if method is not None:
+                m_key = str(method).strip().lower()
+                if m_key == "argmax":
+                    m_key = "discrete"
+                idx = self.method_combo.findData(m_key)
+                if idx >= 0:
+                    self.method_combo.setCurrentIndex(idx)
+        finally:
+            self._ui_update = False
+        self._recompute_timer.stop()
+        self._recompute()
+        return {
+            "wl_range": [float(self.wl_min_spin.value()), float(self.wl_max_spin.value())],
+            "polarity": str(self.polarity_combo.currentData() or "max"),
+            "method": str(self.method_combo.currentData() or "parabolic"),
+        }
+
     def _recompute(self):
         if self._source is None:
             return

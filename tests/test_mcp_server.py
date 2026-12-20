@@ -100,10 +100,11 @@ class McpProtocolTests(unittest.TestCase):
         list_resp = handle_rpc_message({"jsonrpc": "2.0", "id": 3, "method": "tools/list"}, client, auto_launch=False)
         names = [t["name"] for t in list_resp["result"]["tools"]]
         self.assertEqual(len(names), len(TOOLS))
-        self.assertEqual(len(names), 15)
+        self.assertEqual(len(names), 18)
         for required in (
-            "ta_open_data", "ta_get_state", "ta_background", "ta_chirp",
-            "ta_polarization", "ta_capture_view", "ta_export_workflow", "ta_batch_run",
+            "ta_open_data", "ta_get_state", "ta_background", "ta_crop", "ta_chirp",
+            "ta_polarization", "ta_set_view", "ta_open_dialog", "ta_capture_view",
+            "ta_export_workflow", "ta_batch_run",
             "ta_average_curve", "ta_fit_kinetics", "ta_fit_spin",
             "ta_analyze_advanced", "ta_export_external",
         ):
@@ -194,6 +195,38 @@ class McpProtocolTests(unittest.TestCase):
                         }, client, auto_launch=False),
                     )
                     self.assertFalse(bg_apply["result"]["isError"])
+
+                    view_resp = _run_in_thread(
+                        qt_app,
+                        lambda: handle_rpc_message({
+                            "jsonrpc": "2.0", "id": 121, "method": "tools/call",
+                            "params": {
+                                "name": "ta_set_view",
+                                "arguments": {"time_scale": "linlog", "linlog_threshold_ps": 1.5, "wl_range": [450, 620]},
+                            },
+                        }, client, auto_launch=False),
+                    )
+                    self.assertFalse(view_resp["result"]["isError"])
+                    vdata = json.loads(view_resp["result"]["content"][0]["text"])
+                    self.assertEqual(vdata["view"]["heatmap_time_scale"], "linlog")
+                    self.assertAlmostEqual(vdata["view"]["linlog_threshold_ps"], 1.5)
+
+                    crop_prev = _run_in_thread(
+                        qt_app,
+                        lambda: handle_rpc_message({
+                            "jsonrpc": "2.0", "id": 122, "method": "tools/call",
+                            "params": {"name": "ta_crop", "arguments": {"wl_min": 460, "wl_max": 600, "apply": False, "show_dialog": True}},
+                        }, client, auto_launch=False),
+                    )
+                    self.assertFalse(crop_prev["result"]["isError"])
+                    crop_apply = _run_in_thread(
+                        qt_app,
+                        lambda: handle_rpc_message({
+                            "jsonrpc": "2.0", "id": 123, "method": "tools/call",
+                            "params": {"name": "ta_crop", "arguments": {"apply": True}},
+                        }, client, auto_launch=False),
+                    )
+                    self.assertFalse(crop_apply["result"]["isError"])
 
                     snap_resp = _run_in_thread(
                         qt_app,

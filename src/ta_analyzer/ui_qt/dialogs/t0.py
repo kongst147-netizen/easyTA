@@ -85,6 +85,23 @@ class TimeZeroDialog(DialogBase):
     def set_value(self, value):
         self.value_edit.setText(str(value))
 
+    def configure(self, *, t0=None):
+        """Programmatically set the new time-zero value and refresh preview."""
+        if t0 is not None:
+            self.set_value(float(t0))
+        self._timer.stop()
+        return self.preview_summary()
+
+    def preview_summary(self):
+        """Refresh preview and return a JSON-safe summary dict."""
+        val = self.refresh_preview()
+        return {
+            "valid": val is not None,
+            "t0": float(val) if val is not None else None,
+            "params": {"t0": float(val)} if val is not None else None,
+            "status": self.status_label.text() if getattr(self, "status_label", None) is not None else "",
+        }
+
     def refresh_preview(self):
         """绘制当前动力学 + 当前零点/新零点两条竖线。"""
         app = self.app
