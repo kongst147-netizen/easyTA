@@ -110,6 +110,12 @@ class BridgeClient:
         if getattr(sys, "frozen", False):
             cmd = [sys.executable, "--bridge"]
         else:
+            src_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+            existing_pp = env.get("PYTHONPATH", "")
+            pp_entries = [p for p in existing_pp.split(os.pathsep) if p] if existing_pp else []
+            norm_src = os.path.normcase(src_dir)
+            if not any(os.path.normcase(os.path.abspath(p)) == norm_src for p in pp_entries):
+                env["PYTHONPATH"] = os.pathsep.join([src_dir, *pp_entries])
             cmd = [sys.executable, "-m", "ta_analyzer", "--bridge"]
         creationflags = 0
         if os.name == "nt":

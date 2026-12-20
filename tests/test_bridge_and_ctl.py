@@ -278,5 +278,24 @@ class BridgeAndCtlTests(unittest.TestCase):
                     qt_app.processEvents()
 
 
+    def test_launch_gui_injects_src_pythonpath(self):
+        client = BridgeClient(state_path=str(Path(tempfile.gettempdir()) / "easyta_test_bridge.json"))
+        env_without_pp = {k: v for k, v in os.environ.items() if k.upper() != "PYTHONPATH"}
+        expected_src = os.path.normcase(os.path.abspath(str(SRC)))
+        with mock.patch.dict(os.environ, env_without_pp, clear=True), \
+                mock.patch("ta_analyzer.bridge.client.subprocess.Popen") as popen_mock:
+            client.launch_gui()
+            popen_mock.assert_called_once()
+            spawned_env = popen_mock.call_args.kwargs["env"]
+            self.assertEqual(spawned_env["TA_BRIDGE"], "1")
+            self.assertEqual(spawned_env["TA_BRIDGE_STATE_PATH"], client.state_path)
+            pp_entries = [
+                os.path.normcase(os.path.abspath(p))
+                for p in spawned_env.get("PYTHONPATH", "").split(os.pathsep)
+                if p
+            ]
+            self.assertIn(expected_src, pp_entries)
+
+
 if __name__ == "__main__":
     unittest.main()
