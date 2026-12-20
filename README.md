@@ -45,6 +45,56 @@ py -3.12 -m venv .venv
 
 用 `run_main.bat --help` 查看可用参数。
 
+## AI Agent 接入（CLI 与 MCP）
+
+仓库根目录已提供 [AGENTS.md](AGENTS.md)，支持项目级指令的 Agent（Antigravity、Claude Code、Cursor、Codex 等）打开仓库后会自动识别 `easyTA` 的命令行入口与“先预览、确认后再应用”的流程约定。完整说明见 [Agent 工作流说明](docs/agent-workflow-plan.md)。
+
+### 方式一：终端类 Agent（开箱即用）
+
+无需配置 MCP，直接通过命令行入口调用（打包版将 `.\.venv\Scripts\python.exe main.py` 替换为 `easyTA.exe`）：
+
+- 交互控制正在运行的 GUI：`.\.venv\Scripts\python.exe main.py ctl --help`
+- 无头大批量处理（不启界面，异常自动保存 `*_checkpoint.tas`）：`.\.venv\Scripts\python.exe main.py batch --help`
+
+可以直接复制给 Agent 的示例指令：
+
+- **交互分步处理**：`帮我用 easyTA 处理 D:\data\sample.csv：先打开界面并体检数据，再按扣背景 → Chirp 校正 →（按需）偏振分析处理，每一步先弹预览让我确认后再应用，最后导出工作流。`
+- **批量无头处理与复查**：`用 easyTA 批量处理 D:\data\raw_dir 下的所有数据（扣背景 + 自动 Chirp），跑完列出需要复查或失败的文件及 checkpoint 路径。`
+- **中途手调接管或拟合导出**：`我已经在 easyTA 窗口里手动调完并应用了 Chirp，请读取当前状态，对 500–520 nm 平均动力学做双指数拟合，并导出成 PPT。`
+
+### 方式二：MCP 客户端接入
+
+在支持 MCP 的客户端配置中加入以下条目（将占位路径替换为本机实际路径），即可暴露 15 个 `ta_*` 工具：
+
+源码环境：
+
+```json
+{
+  "mcpServers": {
+    "easyta": {
+      "command": "<你的仓库路径>/.venv/Scripts/python.exe",
+      "args": ["-m", "ta_analyzer", "mcp"],
+      "env": {
+        "PYTHONPATH": "<你的仓库路径>/src"
+      }
+    }
+  }
+}
+```
+
+打包版（`easyTA.exe`）：
+
+```json
+{
+  "mcpServers": {
+    "easyta": {
+      "command": "<你的 easyTA 目录>/easyTA.exe",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
 ## 构建 Windows 包
 
 安装上述依赖后，在仓库根目录运行以下命令。示例将 Windows 包写入仓库旁的独立输出目录。
