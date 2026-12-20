@@ -4,7 +4,12 @@ import numpy as np
 from scipy.integrate import quad
 
 from ta_analyzer.core.kernel import json_safe
-from ta_analyzer.core.kinetics import FitCancelled, fit_kinetics, preview_kinetics
+from ta_analyzer.core.kinetics import (
+    FitCancelled,
+    default_tail_range,
+    fit_kinetics,
+    preview_kinetics,
+)
 
 
 def _parameter(initial, *, fixed=False, lower=None, upper=None):
@@ -133,6 +138,38 @@ class KineticsTests(unittest.TestCase):
         self.assertTrue(np.all(~result["mask"][times < 0]))
         self.assertIsNone(result["parameters"][0]["stderr"])
         self.assertIn("The parameters are poorly distinguished by these samples.", result["warnings"])
+
+    def test_default_tail_range_starts_at_peak_with_fallbacks(self):
+        # Negative bleach peak with pre-zero baseline
+        times = np.array([-1.0, -0.5, 0.0, 0.15, 0.35, 1.0, 5.0, 20.0])
+        bleach = np.array([0.0, 0.0, -0.2, -0.6, -1.5, -1.0, -0.5, -0.1])
+        self.assertEqual(default_tail_range(times, bleach), (0.35, 20.0))
+
+        # Positive PIA peak
+        pia = np.array([0.0, 0.0, 0.1, 0.4, 0.8, 1.2, 0.5, 0.2])
+        self.assertEqual(default_tail_range(times, pia), (1.0, 20.0))
+
+        # bounds windowing & min_time constraint
+        self.assertEqual(default_tail_range(times, bleach, bounds=(-0.5, 5.0)), (0.35, 5.0))
+        self.assertEqual(default_tail_range(times, pia, min_time=5.0), (5.0, 20.0))
+
+        # Peak at right edge falls back to earliest finite sample
+        rising = np.array([0.0, 0.2, 0.5, 0.9, 1.5])
+        self.assertEqual(default_tail_range(np.array([0.0, 1.0, 2.0, 3.0, 4.0]), rising), (0.0, 4.0))
+
+        # All-NaN values fall back to (min(t), max(t))
+        all_nan = np.full_like(times, np.nan)
+        self.assertEqual(default_tail_range(times, all_nan), (-1.0, 20.0))
+
+        # analysis_runner.run_kinetics_fit defaults range_ps[0] to peak time and irf=False
+        from ta_analyzer.core import analysis_runner
+        from ta_analyzer.core.data import Dataset
+
+        ds = Dataset.derived(times, np.array([500.0, 510.0]), np.vstack([bleach, bleach]), "peak_demo")
+        summary, _parts = analysis_runner.run_kinetics_fit(ds, wavelength=500.0, components=1, range_ps=None, irf=False)
+        self.assertFalse(summary["irf"])
+        self.assertAlmostEqual(summary["range_ps"][0], 0.35)
+        self.assertAlmostEqual(summary["range_ps"][1], 20.0)
 
 
 if __name__ == "__main__":

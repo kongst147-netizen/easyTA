@@ -11,7 +11,7 @@ import pyqtgraph as pg
 from PySide6 import QtCore, QtGui, QtWidgets
 
 from ...core.kernel import json_safe
-from ...core.kinetics import compute_average_lifetimes
+from ...core.kinetics import compute_average_lifetimes, default_tail_range
 from ...io import prefs as prefs_mod
 from .. import icons, origin_export
 from ..export_figs import figure_png_bytes, render_kinetics_fit
@@ -864,7 +864,7 @@ class KineticsFitDialog(QtWidgets.QDialog):
             self._reset_params(settings.get("params", {}))
             limits = settings.get("range_ps")
             if limits is None:
-                limits = self._data_limits(item)
+                limits = self._default_limits(item, irf=bool(settings.get("irf", False)))
             self.start_edit.setText(_edit_number(limits[0]))
             self.end_edit.setText(_edit_number(limits[1]))
             self.exclusions.setRowCount(0)
@@ -883,6 +883,13 @@ class KineticsFitDialog(QtWidgets.QDialog):
         if finite.size:
             return float(finite.min()), float(finite.max())
         return None, None
+
+    def _default_limits(self, item, *, irf=False):
+        if not irf:
+            peak_limits = default_tail_range(item["times"], item["values"])
+            if peak_limits is not None:
+                return peak_limits
+        return self._data_limits(item)
 
     def _append_exclusion(self, lo, hi):
         row = self.exclusions.rowCount()
@@ -1231,7 +1238,7 @@ class KineticsFitDialog(QtWidgets.QDialog):
         for batch_pos, cand_idx in enumerate(indices):
             cand = self._candidates[cand_idx]
             cand_range = explicit_limits if explicit_limits is not None else cand.get("range_ps")
-            cand_limits = cand_range or self._data_limits(cand)
+            cand_limits = cand_range or self._default_limits(cand, irf=irf)
             cand_params = deepcopy(base_params)
             if self._t0_auto and "t0" in cand_params:
                 cand_params["t0"] = {

@@ -741,6 +741,46 @@ class OffscreenQtTopic7And9Tests(unittest.TestCase):
             win.deleteLater()
             qapp.processEvents()
 
+    def test_kinetics_dialog_defaults_to_peak_start_and_no_irf(self):
+        from ta_analyzer.ui_qt.app import create_app
+        from ta_analyzer.ui_qt.dialogs.kinetics_fit import KineticsFitDialog
+
+        qapp, win = create_app(argv=["ta-data-viewer"], lang="EN", theme_mode="light",
+                               load_paths=[SYNTHETIC_CSV])
+        try:
+            win.set_current(0)
+            cands = win._kinetics_fit_candidates(None)
+            self.assertTrue(cands)
+            c0 = cands[0]
+            valid = np.isfinite(c0["times"]) & np.isfinite(c0["values"])
+            expected_peak_t = float(c0["times"][valid][np.argmax(np.abs(c0["values"][valid]))])
+            self.assertAlmostEqual(c0["range_ps"][0], expected_peak_t, places=6)
+
+            dlg = KineticsFitDialog(win, cands, lang="EN", theme=win._plot_spec(), records=[])
+            self.assertFalse(dlg.irf.isChecked())
+            self.assertAlmostEqual(float(dlg.start_edit.text()), expected_peak_t, places=4)
+            dlg.close()
+
+            # Omitting range_ps also defaults start_edit to the peak time and irf=False
+            t_custom = np.array([-1.0, 0.0, 0.4, 2.0, 10.0])
+            y_custom = np.array([0.0, -0.3, -2.5, -1.2, -0.2])
+            cand_no_range = {
+                "label": "no-range",
+                "source": {"label": "no-range", "legend_key": "nr", "node": None, "extraction": {}},
+                "times": t_custom,
+                "values": y_custom,
+            }
+            dlg2 = KineticsFitDialog(win, [cand_no_range], lang="EN", theme=win._plot_spec(), records=[])
+            self.assertFalse(dlg2.irf.isChecked())
+            self.assertAlmostEqual(float(dlg2.start_edit.text()), 0.4, places=4)
+            self.assertAlmostEqual(float(dlg2.end_edit.text()), 10.0, places=4)
+            dlg2.close()
+        finally:
+            win.new_project(confirm=False)
+            win.close()
+            win.deleteLater()
+            qapp.processEvents()
+
 
 if __name__ == "__main__":
     unittest.main()

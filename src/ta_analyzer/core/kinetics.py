@@ -66,6 +66,46 @@ def fit_mask(times, values, settings):
     return mask
 
 
+def default_tail_range(times, values, bounds=None, *, min_time=None):
+    """Return ``(start_ps, end_ps)`` starting at the peak magnitude ``argmax |y|``.
+
+    Restricts candidate samples to finite ``(t, y)`` pairs within ``bounds``
+    (if provided and non-empty) and ``t >= min_time`` (if provided and non-empty).
+    Falls back to the earliest usable time when fewer than two finite samples
+    exist at or after the peak (e.g. peak at the right boundary or all-NaN).
+    """
+    t, y = _series(times, values)
+    valid_t = np.isfinite(t)
+    if bounds is not None:
+        b_lo, b_hi = sorted((float(bounds[0]), float(bounds[1])))
+        in_bounds = valid_t & (t >= b_lo) & (t <= b_hi)
+        if in_bounds.any():
+            valid_t = in_bounds
+    if min_time is not None:
+        ge_min = valid_t & (t >= float(min_time))
+        if ge_min.any():
+            valid_t = ge_min
+    if not valid_t.any():
+        return None
+    hi = float(t[valid_t].max())
+    lo_fallback = float(t[valid_t].min())
+
+    finite_pair = valid_t & np.isfinite(y)
+    if not finite_pair.any():
+        return (lo_fallback, hi)
+
+    t_f = t[finite_pair]
+    y_f = y[finite_pair]
+    order = np.argsort(t_f)
+    t_f = t_f[order]
+    y_f = y_f[order]
+    peak_idx = int(np.argmax(np.abs(y_f)))
+    t_peak = float(t_f[peak_idx])
+    if t_peak < hi and int(np.count_nonzero(t_f >= t_peak)) >= 2:
+        return (t_peak, hi)
+    return (float(t_f[0]), hi)
+
+
 def _parameters(settings):
     count = settings.get("components", 1)
     if count not in (1, 2, 3):

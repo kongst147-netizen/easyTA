@@ -4,6 +4,7 @@ import numpy as np
 
 from ..core.global_kinetics import input_matrix_sha256, reconstruct_global_fit
 from ..core.kernel import VIEW_OPS, json_safe
+from ..core.kinetics import default_tail_range
 from . import pipeline as pipeline_helpers
 from .state import CURRENT_CURVE_KEY, compatible_curves, ratio_label, signal_scale
 from .strings import ui_text
@@ -72,14 +73,17 @@ def kinetics_fit_candidates(app, curve_key):
         finite = times[np.isfinite(times)]
         if not finite.size:
             continue
-        lo = max(float(visible_lo), float(finite.min()))
-        hi = min(float(visible_hi), float(finite.max()))
         factor = app._curve_norm_factor(
             "tr", None if key == CURRENT_CURVE_KEY else label)
         scale = float(signal_scale(app))
         values = np.asarray(values, dtype=float) * scale
         if factor is not None:
             values = values * factor
+        lo = max(float(visible_lo), float(finite.min()))
+        hi = min(float(visible_hi), float(finite.max()))
+        default_bounds = default_tail_range(times, values, bounds=(visible_lo, visible_hi))
+        if default_bounds is not None:
+            lo, hi = default_bounds
         node = recipe.get("target")
         dataset = nodes.get(node)
         kind = "current" if key == CURRENT_CURVE_KEY else "retained"

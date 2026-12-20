@@ -132,10 +132,10 @@ def run_kinetics_fit(
     if range_ps is not None:
         eff_range = [float(range_ps[0]), float(range_ps[1])]
     elif not irf:
-        valid_t = times[np.isfinite(times) & (times >= t0_f)]
-        if valid_t.size < 2:
+        eff_bounds = kinetics_core.default_tail_range(times, values, min_time=t0_f)
+        if eff_bounds is None or eff_bounds[0] >= eff_bounds[1]:
             raise ValueError(f"No usable time points >= t0 ({t0_f} ps) for tail fit.")
-        eff_range = [float(valid_t.min()), float(valid_t.max())]
+        eff_range = [eff_bounds[0], eff_bounds[1]]
     else:
         valid_t = times[np.isfinite(times)]
         eff_range = [float(valid_t.min()), float(valid_t.max())]
