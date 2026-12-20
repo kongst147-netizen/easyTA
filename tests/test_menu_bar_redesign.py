@@ -575,6 +575,7 @@ def _make_fake_app(lang="EN"):
         open_manual_fit_dialog=mock.Mock(),
         open_t0_dialog=mock.Mock(),
         open_smooth_dialog=mock.Mock(),
+        open_crop_dialog=mock.Mock(),
         open_scaled_difference=mock.Mock(),
         average_multiple_datasets=mock.Mock(),
         sum_multiple_datasets=mock.Mock(),
@@ -848,6 +849,7 @@ class MenuBarControllerQtFreeTests(unittest.TestCase):
                 "action_analysis_manual_chirp_fit",
                 "action_analysis_time_zero_correction",
                 "action_analysis_smooth_data",
+                "action_analysis_crop_data",
                 "action_process_scaled_difference",
                 "action_process_combine_csvs",
                 "action_pipeline_apply_chirp",
@@ -1354,17 +1356,18 @@ class MenuBarOffscreenTests(unittest.TestCase):
             if not a.isSeparator()
         ]
         self.assertEqual(
-            proc_names[:5],
+            proc_names[:6],
             [
                 "action_analysis_background_correction",
                 "action_analysis_chirp_correction",
                 "action_analysis_manual_chirp_fit",
                 "action_analysis_time_zero_correction",
                 "action_analysis_smooth_data",
+                "action_analysis_crop_data",
             ],
         )
         self.assertEqual(
-            proc_names[5:],
+            proc_names[6:],
             [
                 "action_process_scaled_difference",
                 "action_process_combine_csvs",
@@ -1438,6 +1441,7 @@ class MenuBarOffscreenTests(unittest.TestCase):
             "action_analysis_manual_chirp_fit",
             "action_analysis_time_zero_correction",
             "action_analysis_smooth_data",
+            "action_analysis_crop_data",
             "action_process_scaled_difference",
             "action_analysis_average_kinetics",
             "action_analysis_average_spectrum",
@@ -1488,6 +1492,7 @@ class MenuBarOffscreenTests(unittest.TestCase):
             "action_analysis_manual_chirp_fit",
             "action_analysis_time_zero_correction",
             "action_analysis_smooth_data",
+            "action_analysis_crop_data",
             "action_analysis_average_kinetics",
             "action_analysis_average_spectrum",
             "action_analysis_kinetics_fit",

@@ -8,13 +8,14 @@ v3.4.0：background_subtract 增加 dataset 模式（第二个输入是背景数
 无 mode 或 mode="first_n" 时仍走 v1 的 n_first 路径，旧记录零变化。
 """
 from .. import kernel
-from . import background, chirp, combine, difference, smooth, t0
+from . import background, chirp, combine, crop, difference, smooth, t0
 
 OP_HANDLERS = {
     "background_subtract": background.apply,
     "smooth": smooth.apply,
     "t0_shift": t0.apply,
     "chirp_correct": chirp.apply,
+    "crop": crop.apply,
 }
 
 BACKGROUND_MODES = kernel.BACKGROUND_MODES

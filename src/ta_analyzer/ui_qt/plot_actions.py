@@ -1422,6 +1422,13 @@ def open_smooth_dialog(app, profile=None):
     return app._open_qt_dialog("smooth", "open_smooth", profile=profile)
 
 
+def open_crop_dialog(app):
+    """Open the Crop Wavelength / Time dialog if a dataset is loaded."""
+    if not app._require_dataset("Crop Wavelength / Time"):
+        return None
+    return app._open_qt_dialog("crop", "open_crop")
+
+
 def open_t0_dialog(app):
     """Open the Time Zero Correction dialog if a dataset is loaded."""
     if not app._require_dataset("Time Zero Correction"):

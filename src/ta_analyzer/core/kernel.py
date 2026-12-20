@@ -23,6 +23,7 @@ PIPELINE_OP_LABELS = {
     "t0_shift": "Time-Zero Shift",
     "chirp_correct": "Chirp Correction (T0)",
     "smooth": "Smoothing",
+    "crop": "Crop Wavelength / Time",
     "select_kinetics": "Select Kinetics",
     "select_spectrum": "Select Spectrum",
     "normalize_kinetics": "Normalize Kinetics",
@@ -41,6 +42,7 @@ PIPELINE_OP_SUFFIX = {
     "t0_shift": "_t0corrected",
     "chirp_correct": "_chirpcorr",
     "smooth": "_smooth",
+    "crop": "_crop",
 }
 BACKGROUND_MODES = ("first_n", "time_window", "dataset")
 BACKGROUND_ESTIMATORS = ("mean", "median", "trimmed_3sigma")
@@ -399,6 +401,20 @@ def pipeline_step_summary(step):
             est_phrase, format_param_number(params.get("n_first")))
     if op == "smooth":
         return describe_smooth_step(params)
+    if op == "crop":
+        parts = []
+        wl_lo, wl_hi = params.get("wl_min"), params.get("wl_max")
+        if wl_lo is not None or wl_hi is not None:
+            parts.append("λ %s–%s nm" % (
+                format_param_number(wl_lo), format_param_number(wl_hi)))
+        t_lo, t_hi = params.get("t_min"), params.get("t_max")
+        if t_lo is not None or t_hi is not None:
+            parts.append("t %s–%s ps" % (
+                format_param_number(t_lo), format_param_number(t_hi)))
+        if not parts and params.get("auto_edge_noise"):
+            parts.append("auto edge noise (×%s)" % format_param_number(
+                params.get("noise_ratio", 4.0)))
+        return "crop " + (", ".join(parts) if parts else "full range")
     if op == "t0_shift":
         return "new t0 = %s ps" % format_param_number(params.get("t0"))
     if op == "chirp_correct":

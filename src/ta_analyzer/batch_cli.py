@@ -32,6 +32,7 @@ from .core.kernel import (
     matrix_fingerprint,
     pipeline_suffix_chain,
 )
+from .core.ops import crop as crop_op
 from .core.ops import difference as diff_op
 from .core.ops import polarization as pol_op
 from .core.pipeline import apply_pipeline_steps
@@ -204,9 +205,12 @@ def _process_single_dataset(
     chirp_heatmap_mode,
     ref_chirp_params,
     chirp_ref_offset,
+    crop_auto=False,
+    crop_noise_ratio=4.0,
+    crop_wl=None,
     node_seq_start=1,
 ):
-    """Apply bg + chirp steps to one Dataset; returns (out_ds, steps, diag, next_seq)."""
+    """Apply bg + optional crop + chirp steps to one Dataset; returns (out_ds, steps, diag, next_seq)."""
     node_map = {source_id: ds}
     steps = []
     diag = {}
@@ -252,6 +256,38 @@ def _process_single_dataset(
             current_id = node_id
     except Exception as exc:
         raise _StageError("background", steps, current_id, diag, exc) from exc
+
+    # --- Optional wavelength crop / auto edge-noise exclusion ---
+    if crop_wl is not None or crop_auto:
+        try:
+            cur_ds = node_map[current_id]
+            if crop_wl is not None:
+                c_lo, c_hi = sorted((float(crop_wl[0]), float(crop_wl[1])))
+                crop_params = {"wl_min": c_lo, "wl_max": c_hi}
+                det = None
+            else:
+                det = crop_op.detect_edge_noise_bounds(
+                    cur_ds.wavelengths, cur_ds.times, cur_ds.data,
+                    noise_ratio=float(crop_noise_ratio),
+                )
+                crop_params = {
+                    "wl_min": det["wl_min"],
+                    "wl_max": det["wl_max"],
+                    "auto_edge_noise": True,
+                    "noise_ratio": float(crop_noise_ratio),
+                }
+            diag["crop"] = dict(det or crop_params)
+            if det is None or det.get("trimmed"):
+                node_id = f"n{seq}"
+                seq += 1
+                step = {"id": node_id, "op": "crop", "inputs": [current_id], "params": crop_params}
+                created, _ = apply_pipeline_steps(node_map, [step], check=False)
+                out = created[-1]
+                step["verify"] = matrix_fingerprint(out.times, out.wavelengths, out.data)
+                steps.append(step)
+                current_id = node_id
+        except Exception as exc:
+            raise _StageError("crop", steps, current_id, diag, exc) from exc
 
     # --- Chirp correction ---
     c_mode = str(chirp_mode or "auto").strip().lower()
@@ -411,6 +447,7 @@ def _cmd_run(args):
                     chirp_model=args.chirp_model, chirp_excluded=chirp_excluded,
                     chirp_output_mode=args.chirp_output_mode, chirp_heatmap_mode=args.chirp_heatmap_mode,
                     ref_chirp_params=ref_chirp_params, chirp_ref_offset=args.chirp_ref_offset,
+                    crop_auto=args.crop_auto, crop_noise_ratio=args.crop_noise_ratio, crop_wl=args.crop_wl,
                     node_seq_start=1,
                 )
                 completed_steps = list(steps_a)
@@ -430,6 +467,7 @@ def _cmd_run(args):
                     chirp_model=args.chirp_model, chirp_excluded=chirp_excluded,
                     chirp_output_mode=args.chirp_output_mode, chirp_heatmap_mode=args.chirp_heatmap_mode,
                     ref_chirp_params=b_ref_params, chirp_ref_offset=args.chirp_ref_offset,
+                    crop_auto=args.crop_auto, crop_noise_ratio=args.crop_noise_ratio, crop_wl=args.crop_wl,
                     node_seq_start=seq,
                 )
                 completed_steps = list(steps_a) + list(steps_b)
@@ -553,6 +591,7 @@ def _cmd_run(args):
                     chirp_model=args.chirp_model, chirp_excluded=chirp_excluded,
                     chirp_output_mode=args.chirp_output_mode, chirp_heatmap_mode=args.chirp_heatmap_mode,
                     ref_chirp_params=ref_chirp_params, chirp_ref_offset=args.chirp_ref_offset,
+                    crop_auto=args.crop_auto, crop_noise_ratio=args.crop_noise_ratio, crop_wl=args.crop_wl,
                     node_seq_start=1,
                 )
                 suffix = pipeline_suffix_chain(steps) or "_processed"
@@ -677,6 +716,9 @@ def _build_parser():
     p_run.add_argument("--chirp-ref", default=None, help="Path to validated .tas workflow containing chirp fit.")
     p_run.add_argument("--chirp-ref-step", type=int, default=None)
     p_run.add_argument("--chirp-ref-offset", action="store_true")
+    p_run.add_argument("--crop-auto", action="store_true", help="Auto-detect and crop noisy spectral edges.")
+    p_run.add_argument("--crop-noise-ratio", type=float, default=4.0, help="Edge-noise threshold ratio vs interior median noise.")
+    p_run.add_argument("--crop-wl", nargs=2, type=float, metavar=("LO", "HI"), default=None, help="Explicit wavelength crop range (nm).")
     p_run.add_argument("--out-dir", default=None)
     p_run.add_argument("--summary-dir", default=None)
     p_run.add_argument("--no-processed-copy", action="store_true")

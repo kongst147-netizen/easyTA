@@ -1621,6 +1621,7 @@ class QtApp(QtWidgets.QMainWindow):
     def _show_plot_context_menu(self, which, global_pos): return plot_actions.show_plot_context_menu(self, which, global_pos)
     def open_background_dialog(self, on_applied=None): return plot_actions.open_background_dialog(self, on_applied=on_applied)
     def open_smooth_dialog(self, profile=None): return plot_actions.open_smooth_dialog(self, profile=profile)
+    def open_crop_dialog(self): return plot_actions.open_crop_dialog(self)
     def open_t0_dialog(self): return plot_actions.open_t0_dialog(self)
     def open_chirp_dialog(self): return plot_actions.open_chirp_dialog(self)
     def open_manual_fit_dialog(self): return plot_actions.open_manual_fit_dialog(self)

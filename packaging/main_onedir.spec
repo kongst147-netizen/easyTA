@@ -108,7 +108,9 @@ hiddenimports = [
     "ta_analyzer.ui_qt.dialogs.quick_help",
     # Agent workflow integration: local bridge, ctl CLI, headless batch CLI, MCP stdio server
     "ta_analyzer.core.analysis_runner",
+    "ta_analyzer.core.ops.crop",
     "ta_analyzer.core.workflow_export",
+    "ta_analyzer.ui_qt.dialogs.crop",
     "ta_analyzer.bridge",
     "ta_analyzer.bridge.server",
     "ta_analyzer.bridge.client",

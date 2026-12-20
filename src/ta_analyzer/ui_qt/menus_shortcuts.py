@@ -288,6 +288,7 @@ def _sync_process_menu(app):
         "action_analysis_manual_chirp_fit",
         "action_analysis_time_zero_correction",
         "action_analysis_smooth_data",
+        "action_analysis_crop_data",
     ), has_data)
     _set_actions_enabled(
         app,
@@ -627,6 +628,10 @@ def build_menu(app):
         menu_process, "analysis", "smooth_data",
         ui_text(lang, "act_analysis_smooth_data"),
         handler=lambda _checked=False: app.open_smooth_dialog())
+    app._add_action(
+        menu_process, "analysis", "crop_data",
+        ui_text(lang, "act_analysis_crop_data"),
+        handler=lambda _checked=False: app.open_crop_dialog())
     menu_process.addSeparator()
     app._add_action(
         menu_process, "process", "scaled_difference",
@@ -946,6 +951,7 @@ _RETRANSLATABLE_ACTIONS = (
     ("action_analysis_background_correction", "act_analysis_background_correction"),
     ("action_analysis_time_zero_correction", "act_analysis_time_zero_correction"),
     ("action_analysis_smooth_data", "act_analysis_smooth_data"),
+    ("action_analysis_crop_data", "act_analysis_crop_data"),
     ("action_view_switch_locks", "switch_locks"),
     ("action_view_compare_maps", "compare_maps"),
     *(("action_view_switch_" + key, "switch_" + key) for key in SWITCH_LOCKS),
