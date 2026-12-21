@@ -28,14 +28,15 @@ Auto-launches or attaches to the live `easyTA` GUI via its local HTTP bridge. Av
 
 Run `.\.venv\Scripts\python.exe main.py ctl <subcommand> --help` for exact flags.
 
-### 2. Headless bulk batch (`batch` CLI, no GUI)
+### 2. Headless single-pass preview & bulk batch (`batch` CLI, no GUI)
 
 ```powershell
+.\.venv\Scripts\python.exe main.py batch preview <inputs...> --snapshot-dir <temp_dir> [--fit-exciton] [--fit-spin]
 .\.venv\Scripts\python.exe main.py batch run <inputs...> --chirp auto
 .\.venv\Scripts\python.exe main.py batch review-list <batch_summary.json>
 ```
 
-Pure `core/` execution with no Qt dependency; saves `<stem>_checkpoint.tas` on mid-pipeline failures so `batch review-list` exposes `resume_target` for GUI recovery.
+Pure `core/` execution with no Qt dependency (`review_snapshot.py` uses pure `Figure + FigureCanvasAgg`, zero `PySide6` / zero `matplotlib.pyplot`, registered in `packaging/main_onedir.spec` for self-contained packaged EXE snapshots). `batch preview` runs BG → Chirp → Polarization/Normalization → Exciton/Spin fits in one pass with Red-Flag quality gates (exit `2` on `red`, saving resumable `preview_workflow.tas` and diagnostic PNG snapshots strictly inside `<temp_dir>` without touching raw data directories). `batch run` saves `<stem>_checkpoint.tas` on mid-pipeline failures so `batch review-list` exposes `resume_target` for GUI recovery.
 
 ### 3. MCP server (`mcp`)
 
@@ -47,12 +48,13 @@ Pure `core/` execution with no Qt dependency; saves `<stem>_checkpoint.tas` on m
 
 Follow [`.agents/skills/easyta-workflow/SKILL.md`](.agents/skills/easyta-workflow/SKILL.md) for full stage-by-stage procedures and diagnostics. Always enforce:
 
-- **Human-in-the-Loop preview-first**: Never chain multiple mutating steps without user confirmation (default to preview-first without `--apply`); even when authorized to run through a named stage (e.g. "run through Stage 3"), still stop before `export`.
-- **Never overwrite raw source data**: Always run `ctl session state` before exporting to preserve manual GUI edits or `Ctrl+Z` undos; use `ctl undo` for rollback instead of wiping the session.
-- **Complete fitting diagnostics**: Always state exact model order (`1-exp`/`2-exp`/`3-exp`, offset/IRF), `τ ± SE`, amplitudes, `⟨τ⟩_amp`/`⟨τ⟩_int` (when defined), overall + time-segmented residuals, and AIC/BIC. Single-curve `fit-kinetics` defaults to starting at peak magnitude `argmax |y|` with `irf=False`.
+- **Default Single-Pass Snapshot Review (stop before export)**: Run `batch preview` into a temporary `<temp_dir>` with automatic quality gates (Green/Yellow proceed to full snapshot review; Red halts immediately and saves a resumable `preview_workflow.tas`). Keep all 2D heatmaps in GUI orientation (`X = Wavelength (nm)`, `Y = Delay (ps)`), plot **every participating dataset** (plus `Total TA` when paired) in `03_ta_overview.png`, and visually inspect PNGs via `read_file` before presenting with the **public default report template** (Gate Summary top → clean `01`–`07` figures → appendix tables bottom; customizable by users). **Always stop before exporting to raw source directories**, and delete `<temp_dir>` after export or completion. Use step-by-step `ctl` dialog preview-first mode when the user explicitly requests interactive dialogs or manual Chirp picking.
+- **Default Dual-Location Portable Export (never overwrite raw source data)**: Default to dual-location export (source dir + `processed/`) with portable relative `figures/` and `fits/` alongside the processing report. Before headless export, verify exact matrix replay with `apply_pipeline_steps(..., check=True)` and confirm untouched raw SHA-256; build `.tas`/`_workflow.md` against the **true final paths** so `processed/` resolves `..\<raw_file>`. In GUI mode, always run `ctl session state` before exporting to preserve manual edits or `Ctrl+Z` undos; use `ctl undo` for rollback instead of wiping the session.
+- **Complete Fitting Diagnostics & Timescale-Adjustable Long-Tail Normalization**: Always state exact model order (`1-exp`/`2-exp`/`3-exp`, offset/IRF), `τ ± SE`, amplitudes, **signed amplitude percentage `A_i (%)`**, `⟨τ⟩_amp`/`⟨τ⟩_int` (when defined), overall + time-segmented residuals, and AIC/BIC (reporting `unresolved` models faithfully). Single-curve `fit-kinetics` defaults to starting at peak magnitude `argmax |y|` with `irf=False`. Auto polarization calibration defaults to a post-relaxation long-tail heuristic (`100 ps – t_max` when `t_max >= 200 ps`, `least_squares`; override via `--calibrate-region` for other timescales).
+- **Self-Contained Snapshot Rendering**: Keep `core/review_snapshot.py` strictly free of `PySide6` and `matplotlib.pyplot` (and registered in `packaging/main_onedir.spec`) so packaged `easyTA.exe` works without external Python dependencies.
 
 ## Troubleshooting (Windows Runtime)
 
 - **Direct module calls**: `BridgeClient.launch_gui()` injects `<repo_root>/src` into `PYTHONPATH` automatically, so `main.py ctl ...` works out of the box; direct `python -m ta_analyzer ...` (`mcp`/`batch`) still needs `PYTHONPATH=<repo_root>/src`.
 - **Persistent GUI in job-cleaned shells**: Launch `main.py --bridge` as a persistent background process (with `TA_BRIDGE_STATE_PATH` when needed) and pass `--no-launch` (plus matching `--state-path`) to subsequent `ctl` commands.
-- **Low Mandatory Level (`Permission denied`)**: Check `icacls` on **both** `.venv\Scripts\python.exe` and `.runtime\...\python.exe`; workaround with `--state-path <repo>\tmp\bridge.json`, or fix permanently with `icacls <python.exe> /setintegritylevel Medium` on both executables.
+- **Low Mandatory Level (`Permission denied`)**: Check `icacls` on **both** `.venv\Scripts\python.exe` and `.runtime\...\python.exe`; workaround with `--state-path <repo>\tmp\bridge.json` and staging exports in `<repo>\outputs\<stage_dir>` (with final destination paths baked into `.tas`/`_workflow.md`) before Medium-integrity `Copy-Item` + cleanup, or fix permanently with `icacls <python.exe> /setintegritylevel Medium` on both executables.
