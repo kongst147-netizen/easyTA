@@ -150,6 +150,15 @@ Once the user validates the processing parameters and `auto_chirp` reliability o
    - When a mid-pipeline step fails (e.g. `failed_stage: "chirp"` or `"polarization"`), `batch run` automatically saves `<stem>_checkpoint.tas` with all completed upstream steps (and `review-list` exposes it as `resume_target`).
 3. Open **only** those flagged items via `ctl open <resume_target>` so the GUI opens straight at the saved checkpoint (e.g. already background-subtracted, waiting for manual Chirp). Once the user finishes that step, run `ctl session state` and continue downstream steps + `ctl export`.
 
+## Execution Efficiency (Headless / Windows)
+
+- **Batch commands into single scripts**: Windows shell cold-starts can take 14–37 s per call. Run Stage 0–3 preview as **one** `batch preview` call (writing straight to `<repo>\tmp\<run_dir>` when `python.exe` is at Low Mandatory Level), and bundle Stage 4 (`replay verify` → `stage` → `copy` → `post-export check` → `cleanup`) into one script run instead of many small shell invocations.
+- **Write `.py` files instead of complex PowerShell `-c "..."` one-liners**: avoids PowerShell quote stripping and regex backslash traps (use `lambda _m: replacement` in `re.sub` when inserting Windows paths like `D:\data\...`).
+- **Use verified core APIs (do not guess module names)**:
+  - Load data: `from ta_analyzer.core.data import Dataset, write_dataset_csv` (`ds.times`, `ds.wavelengths`, `ds.data`).
+  - Replay pipeline: `from ta_analyzer.core.pipeline import apply_pipeline_steps` — mutates `node_map` in place and returns `(created, report)` (not a dict).
+  - Export bundle: `from ta_analyzer.core.workflow_export import build_headless_project_payload, render_workflow_markdown, normalize_source_records, export_workflow_bundle`.
+
 ## Troubleshooting (Windows Runtime)
 
 - **Running from repo source without `PYTHONPATH`**: `BridgeClient.launch_gui()` already injects `<repo_root>/src` into `PYTHONPATH` when spawning `python -m ta_analyzer --bridge`, so `main.py ctl ...` works out of the box. When calling `python -m ta_analyzer ...` directly (e.g., `mcp` or `batch`), still set `PYTHONPATH=<repo_root>/src`.
