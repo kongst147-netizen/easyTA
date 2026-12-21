@@ -31,7 +31,7 @@ Choose the workflow mode below. **Default to Mode A (Single-Pass Snapshot Review
 1. **Intake & Plan (Stage 0)**
    - List the target folder; select **only averaged `.csv`/`.ufs` files** (skip individual `*_scanN.*` scans, `.opju`, and unrelated files, reporting every skipped file and reason).
    - When multiple averaged runs exist, select the most complete matched set by scan count/completeness (or confirm with the user), and report every skipped file and reason.
-   - Propose the full processing & fitting plan concisely (BG → Chirp → optional Polarization/Difference & normalization → Exciton/Spin fits → stop before export). If the user already specified the full pipeline clearly, proceed directly to step 2 without an extra round-trip; **always stop before exporting to the source data directory**.
+   - Propose the full processing & fitting plan concisely (selected & skipped files with reasons, BG → Chirp → optional Polarization/Difference & calibration window → Exciton/Spin fits & wavelength/time windows → temporary snapshot dir → stop before export). **Always STOP after stating the plan and wait for user confirmation before running step 2 (`batch preview`) or executing any processing/export step.** Only skip this confirmation pause if the user explicitly asks to execute immediately without confirmation (e.g., "skip confirmation / run directly").
 2. **Single-Process Preview Run (Zero Raw-Dir Writes, Self-Contained)**
    - Run **one** zero-Qt process using `batch preview` and write all temporary outputs strictly into a scratch/temp directory (`<temp_dir>`, never inside the raw data folder):
      ```powershell
