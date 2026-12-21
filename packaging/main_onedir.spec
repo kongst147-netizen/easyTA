@@ -117,6 +117,7 @@ hiddenimports = [
     "ta_analyzer.bridge.handlers",
     "ta_analyzer.ctl",
     "ta_analyzer.batch_cli",
+    "ta_analyzer.core.review_snapshot",
     "ta_analyzer.mcp_server",
 ]
 

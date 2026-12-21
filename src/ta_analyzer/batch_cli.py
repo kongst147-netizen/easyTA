@@ -690,6 +690,49 @@ def _cmd_review_list(args):
     return 0
 
 
+def _cmd_preview(args):
+    from .core.review_snapshot import run_snapshot_preview
+
+    ref_chirp_params = None
+    if args.chirp == "ref":
+        if not args.chirp_ref:
+            raise ValueError("--chirp ref requires --chirp-ref <workflow.tas>.")
+        ref_chirp_params = _load_reference_chirp_step(args.chirp_ref, step_number=args.chirp_ref_step)
+
+    result = run_snapshot_preview(
+        args.inputs,
+        snapshot_dir=args.snapshot_dir,
+        mode=args.mode,
+        bg_mode=args.bg_mode,
+        bg_estimator=args.bg_estimator,
+        bg_t_min=args.bg_t_min,
+        bg_t_max=args.bg_t_max,
+        bg_n_first=args.bg_n_first,
+        chirp_mode=args.chirp,
+        chirp_signal=args.chirp_signal,
+        chirp_model=args.chirp_model,
+        chirp_excluded=_parse_excluded(args.chirp_exclude),
+        ref_chirp_params=ref_chirp_params,
+        chirp_ref_offset=args.chirp_ref_offset,
+        chirp_independent=args.chirp_independent,
+        calibrate_region=tuple(args.calibrate_region) if args.calibrate_region else None,
+        calibrate_method=args.calibrate_method,
+        auto_pair_order=not args.no_auto_pair_order,
+        threshold_od=args.threshold_od,
+        fit_exciton=args.fit_exciton,
+        fit_spin=args.fit_spin,
+        fit_wl=tuple(args.fit_wl) if args.fit_wl else None,
+        fit_range=tuple(args.fit_range) if args.fit_range else None,
+        spin_wl=tuple(args.spin_wl) if args.spin_wl else None,
+        spin_window=tuple(args.spin_window) if args.spin_window else None,
+        max_chirp_rms_fs=args.max_chirp_rms_fs,
+        scale_b_bounds=tuple(args.scale_b_bounds),
+        stem=args.stem,
+    )
+    _emit(result)
+    return 2 if result.get("gate_status") == "red" else 0
+
+
 def _build_parser():
     parser = argparse.ArgumentParser(
         prog="easyTA batch",
@@ -724,6 +767,40 @@ def _build_parser():
     p_run.add_argument("--no-processed-copy", action="store_true")
     p_run.add_argument("--strict-review", action="store_true", help="Exit non-zero if any item needs review.")
 
+    p_prev = sub.add_parser(
+        "preview",
+        help="Single-pass headless preview with quality gates and diagnostic PNG snapshots (never writes to raw data dir).",
+    )
+    p_prev.add_argument("inputs", nargs="+", help="One or two CSV/UFS files, or a single directory.")
+    p_prev.add_argument("--snapshot-dir", default=None, help="Temporary directory for PNG snapshots, summary JSON, and preview .tas.")
+    p_prev.add_argument("--mode", choices=("auto", "none", "circular", "linear", "normal"), default="auto")
+    p_prev.add_argument("--bg-mode", choices=("none", "time_window", "first_n"), default="time_window")
+    p_prev.add_argument("--bg-estimator", choices=("mean", "median", "trimmed_3sigma"), default="trimmed_3sigma")
+    p_prev.add_argument("--bg-t-min", type=float, default=None)
+    p_prev.add_argument("--bg-t-max", type=float, default=None)
+    p_prev.add_argument("--bg-n-first", type=int, default=None)
+    p_prev.add_argument("--chirp", choices=("none", "auto", "ref"), default="auto")
+    p_prev.add_argument("--chirp-signal", choices=("auto", "step", "pulse", "bipolar", "artifact"), default="auto")
+    p_prev.add_argument("--chirp-model", choices=("auto", "inverse", "quadratic", "cubic", "spline"), default="auto")
+    p_prev.add_argument("--chirp-exclude", default=None)
+    p_prev.add_argument("--chirp-ref", default=None)
+    p_prev.add_argument("--chirp-ref-step", type=int, default=None)
+    p_prev.add_argument("--chirp-ref-offset", action="store_true")
+    p_prev.add_argument("--chirp-independent", action="store_true")
+    p_prev.add_argument("--calibrate-region", nargs=4, type=float, metavar=("WL0", "WL1", "T0", "T1"), default=None)
+    p_prev.add_argument("--calibrate-method", choices=("least_squares", "mean"), default="least_squares")
+    p_prev.add_argument("--no-auto-pair-order", action="store_true")
+    p_prev.add_argument("--threshold-od", type=float, default=0.0)
+    p_prev.add_argument("--fit-exciton", action="store_true")
+    p_prev.add_argument("--fit-spin", action="store_true")
+    p_prev.add_argument("--fit-wl", nargs=2, type=float, metavar=("LO", "HI"), default=None)
+    p_prev.add_argument("--fit-range", nargs=2, type=float, metavar=("LO", "HI"), default=None)
+    p_prev.add_argument("--spin-wl", nargs=2, type=float, metavar=("LO", "HI"), default=None)
+    p_prev.add_argument("--spin-window", nargs=2, type=float, metavar=("LO", "HI"), default=None)
+    p_prev.add_argument("--max-chirp-rms-fs", type=float, default=50.0)
+    p_prev.add_argument("--scale-b-bounds", nargs=2, type=float, metavar=("LO", "HI"), default=(0.5, 2.0))
+    p_prev.add_argument("--stem", default=None)
+
     p_rev = sub.add_parser("review-list", help="List review/failed items from batch_summary.json.")
     p_rev.add_argument("summary_json")
 
@@ -736,6 +813,8 @@ def run_batch_cli(argv):
     try:
         if args.command == "run":
             return _cmd_run(args)
+        if args.command == "preview":
+            return _cmd_preview(args)
         if args.command == "review-list":
             return _cmd_review_list(args)
         raise ValueError(f"Unknown command: {args.command}")
