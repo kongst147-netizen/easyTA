@@ -50,7 +50,13 @@ Choose the workflow mode below. **Default to Mode A (Single-Pass Snapshot Review
 3. **Automatic Quality Gates (Red-Flag Circuit Breaker)**
    - **Green / Yellow (continue through all stages, stop before export)**:
      - Examples of **Yellow** (do not interrupt mid-run; flag prominently in review): BG `t_max > -0.05 ps`, narrowband Chirp `quality == "review"` with low active-band RMS (`<= 50 fs`), `scale_b` deviating `> 10%` from `1.0`, late-delay `scale_b` drift `> 2%`, or fit correlation warnings.
-     - Present the review report using the **public default report template** (customizable by downstream users): **concise Gate Summary at the top** → **clean snapshots (`01`–`07`) with core fit numbers in physical order** → **detailed diagnostic & full model-comparison tables in the bottom appendix** (exact model orders, `τ ± SE`, amplitudes, **amplitude percentage `A_i (%)`**, `⟨τ⟩_amp`/`⟨τ⟩_int`, overall + time-segmented residuals, `R²`, AIC/BIC).
+     - **Document first, concise chat summary (do NOT dump full report into chat)**: After inspecting `01`–`07` PNGs via `read_file`, **first** write the full review report as a Markdown artifact/document with **embedded** `01`–`07` figures (copy PNGs from `<temp_dir>` into the conversation artifact directory so they render inline; use relative `figures/*.png` in final exported copies) following the **public default report template** (customizable by downstream users): **concise Gate Summary at the top** → **clean snapshots (`01`–`07`) with core fit numbers in physical order** → **detailed diagnostic & full model-comparison tables in the bottom appendix** (exact model orders, `τ ± SE`, amplitudes, **amplitude percentage `A_i (%)`**, `⟨τ⟩_amp`/`⟨τ⟩_int`, overall + time-segmented residuals, `R²`, AIC/BIC).
+     - In the **chat window**, output **only** a brief numbered summary linking to that report document:
+       1. Background subtraction status (normal / flagged + brief note)
+       2. Chirp correction status (normal / review, RMS, any local kink/anomaly)
+       3. Polarization / normalization status when paired (`scale_b`, drift warning if any)
+       4. Key fitted lifetimes (model order, `τ1`, `τ2`, …, `⟨τ⟩_amp`/`⟨τ⟩_int` for exciton and spin)
+       5. Any other anomalies/warnings encountered during correction or fitting (e.g., power mismatch, `unresolved` or degenerate models)
      - **STOP and ask the user to approve export or request targeted adjustments.**
    - **Red (halt immediately at failing stage)**:
      - Triggered on BG failure / empty window / huge residual baseline, Chirp failure or RMS `> 50 fs` (or spline RMS `> 35 fs`), non-finite or out-of-bounds `scale_b` (default outside `[0.5, 2.0]`), or zero converged fits.
@@ -136,7 +142,7 @@ Whenever running `ctl fit-kinetics`, `ctl fit-global`, or `ctl fit-spin`:
    - Confirm raw source `.ufs`/`.csv` SHA-256 digests are completely unchanged.
    - Verify `load_recipe_payload` + `recipe_source_paths` resolve cleanly for both primary and `processed/` `.tas` files, and confirm all `figures/*.png` referenced by any saved report exist on disk.
    - Delete workspace `<temp_dir>` and any local staging directory after verification (confirm `Test-Path` is `False`; leave chat artifact copies intact if referenced in conversation history).
-   - Report the exact output file list with **per-file size, total footprint**, raw SHA-256 check, cleanup status, and the headless replay command (`py main.py --recipe "<tas_path>"`). Never overwrite raw source files.
+   - Report concisely in chat with clickable links to the exported report and `.tas` (full per-file list & footprint inside the report or summary table), raw SHA-256 check, cleanup status, and the headless replay command (`py main.py --recipe "<tas_path>"`). Never overwrite raw source files.
 
 ## Handling Undo / Manual Edits
 - If the user dislikes a committed step, call `ctl undo` (never re-open and wipe the session unless asked).
