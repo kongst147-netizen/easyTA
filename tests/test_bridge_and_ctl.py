@@ -186,6 +186,8 @@ class BridgeAndCtlTests(unittest.TestCase):
                     self.assertFalse(ch_prev["applied"])
                     self.assertTrue(ch_prev["summary"]["dialog_open"])
                     self.assertIn(ch_prev["summary"]["quality"], ("good", "review"))
+                    self.assertEqual(ch_prev["summary"]["monotone"], "increasing")
+                    self.assertEqual(ch_prev["summary"]["monotone_direction"], "increasing")
                     self.assertIsNotNone(ch_prev["summary"]["rms_ps"])
                     self.assertFalse(any(s["op"] == "chirp_correct" for s in win.pipeline))
 
@@ -277,6 +279,18 @@ class BridgeAndCtlTests(unittest.TestCase):
                     win.close()
                     qt_app.processEvents()
 
+
+    def test_ctl_chirp_monotone_parser(self):
+        from ta_analyzer.ctl import _build_parser
+        parser = _build_parser()
+        default_args = parser.parse_args(["chirp"])
+        self.assertEqual(default_args.monotone, "increasing")
+        none_args = parser.parse_args(["chirp", "--monotone", "none"])
+        self.assertEqual(none_args.monotone, "none")
+        auto_args = parser.parse_args(["chirp", "--monotone", "auto"])
+        self.assertEqual(auto_args.monotone, "auto")
+        dec_args = parser.parse_args(["chirp", "--monotone", "decreasing"])
+        self.assertEqual(dec_args.monotone, "decreasing")
 
     def test_launch_gui_injects_src_pythonpath(self):
         client = BridgeClient(state_path=str(Path(tempfile.gettempdir()) / "easyta_test_bridge.json"))

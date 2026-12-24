@@ -87,9 +87,29 @@ class BatchCliTests(unittest.TestCase):
             self.assertTrue((data_dir / "processed" / "s1_bgsub_chirpcorr.csv").is_file())
             processed_tas = data_dir / "processed" / "s1_workflow.tas"
             self.assertTrue(processed_tas.is_file())
+            s1_tas_data = json.loads(processed_tas.read_text(encoding="utf-8"))
+            chirp_step = next(s for s in s1_tas_data["pipeline"] if s["op"] == "chirp_correct")
+            self.assertEqual(chirp_step["params"]["detect"]["monotone"], "increasing")
             processed_md = (data_dir / "processed" / "s1_workflow.md").read_text(encoding="utf-8")
             self.assertIn("../s1.csv", processed_md)
             self.assertIn("file:///", processed_md)
+
+            # Verify --chirp-monotone none is recorded cleanly in .tas
+            none_out_dir = tmp_path / "none_out"
+            out_buf_none = io.StringIO()
+            with contextlib.redirect_stdout(out_buf_none):
+                code_none = run_batch_cli([
+                    "run", str(f1),
+                    "--bg-mode", "time_window",
+                    "--bg-t-max", "-0.5",
+                    "--chirp", "auto",
+                    "--chirp-monotone", "none",
+                    "--out-dir", str(none_out_dir),
+                ])
+            self.assertEqual(code_none, 0)
+            none_tas = json.loads((none_out_dir / "s1_workflow.tas").read_text(encoding="utf-8"))
+            none_chirp_step = next(s for s in none_tas["pipeline"] if s["op"] == "chirp_correct")
+            self.assertEqual(none_chirp_step["params"]["detect"]["monotone"], "none")
 
             # Replay generated .tas via existing CLI
             replay_dir = tmp_path / "replay"

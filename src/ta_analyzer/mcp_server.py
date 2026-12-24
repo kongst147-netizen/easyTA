@@ -80,6 +80,7 @@ TOOLS = [
                 "method": {"type": "string", "enum": ["auto", "half_peak", "noise_jump"], "default": "auto"},
                 "signal": {"type": "string", "enum": ["auto", "step", "pulse", "bipolar", "artifact"], "default": "auto"},
                 "model_choice": {"type": "string", "enum": ["auto", "inverse", "quadratic", "cubic", "spline"], "default": "auto"},
+                "monotone": {"type": "string", "enum": ["increasing", "decreasing", "auto", "none"], "default": "increasing"},
                 "excluded": {
                     "type": "array",
                     "items": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2},
@@ -268,6 +269,7 @@ TOOLS = [
                 "chirp": {"type": "string", "enum": ["none", "auto", "ref"], "default": "auto"},
                 "chirp_signal": {"type": "string", "enum": ["auto", "step", "pulse", "bipolar", "artifact"], "default": "auto"},
                 "chirp_model": {"type": "string", "enum": ["auto", "inverse", "quadratic", "cubic", "spline"], "default": "auto"},
+                "chirp_monotone": {"type": "string", "enum": ["increasing", "decreasing", "auto", "none"], "default": "increasing"},
                 "chirp_exclude": {"type": "string"},
                 "chirp_ref": {"type": "string"},
                 "chirp_ref_offset": {"type": "boolean", "default": False},
@@ -445,6 +447,8 @@ def _run_batch_tool(args):
         argv.extend(["--chirp-signal", str(args["chirp_signal"])])
     if args.get("chirp_model"):
         argv.extend(["--chirp-model", str(args["chirp_model"])])
+    if args.get("chirp_monotone"):
+        argv.extend(["--chirp-monotone", str(args["chirp_monotone"])])
     if args.get("chirp_exclude"):
         argv.extend(["--chirp-exclude", str(args["chirp_exclude"])])
     if args.get("chirp_ref"):

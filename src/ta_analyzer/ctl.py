@@ -83,6 +83,7 @@ def _build_parser():
     p_ch.add_argument("--method", choices=("auto", "half_peak", "noise_jump"), default="auto")
     p_ch.add_argument("--signal", choices=("auto", "step", "pulse", "bipolar", "artifact"), default="auto")
     p_ch.add_argument("--model", dest="model_choice", choices=("auto", "inverse", "quadratic", "cubic", "spline"), default="auto")
+    p_ch.add_argument("--monotone", choices=("increasing", "decreasing", "auto", "none"), default="increasing", help="Monotonicity constraint for auto-chirp fitting.")
     p_ch.add_argument("--exclude", dest="excluded", default=None, help="Excluded nm bands, e.g. 500-515,620-630")
     p_ch.add_argument("--output-mode", choices=("common", "high_order", "per_wavelength"), default=None)
     p_ch.add_argument("--heatmap-mode", choices=("common", "individual"), default=None)
@@ -405,6 +406,7 @@ def run_ctl_cli(argv):
                 "method": args.method,
                 "signal": args.signal,
                 "model_choice": args.model_choice,
+                "monotone": args.monotone,
                 "excluded": _parse_excluded(args.excluded),
                 "output_mode": args.output_mode,
                 "heatmap_mode": args.heatmap_mode,

@@ -593,6 +593,8 @@ def _chirp_summary_from_state(state, chirp_params, *, dialog_open=False):
         "quality": detect.get("quality"),
         "signal": detect.get("signal"),
         "model_kind": model.get("kind"),
+        "monotone": detect.get("monotone"),
+        "monotone_direction": detect.get("monotone_direction"),
         "rms_ps": float(state["rms"]) if state.get("rms") is not None else None,
         "rms_fs": float(state["rms"] * 1000.0) if state.get("rms") is not None else None,
         "bounds_nm": list(state["bounds"]) if state.get("bounds") else None,
@@ -619,6 +621,7 @@ def _handle_chirp(app, params):
     method = str(params.get("method") or "auto").strip().lower()
     signal = params.get("signal", "auto")
     model_choice = params.get("model_choice", "auto")
+    monotone = params.get("monotone", "increasing")
     excluded = params.get("excluded")
     output_mode = params.get("output_mode", "common")
     heatmap_mode = params.get("heatmap_mode", "common")
@@ -659,6 +662,7 @@ def _handle_chirp(app, params):
             fit_state = auto_chirp.fit(
                 source.wavelengths, source.times, source.data,
                 mode=signal, excluded=excluded or (), choice=model_choice,
+                monotone=monotone,
             )
             step_params = _build_auto_chirp_params(fit_state, output_mode, heatmap_mode)
             summary = _chirp_summary_from_state(fit_state, step_params, dialog_open=False)
@@ -704,6 +708,7 @@ def _handle_chirp(app, params):
         dialog.configure_auto(
             signal=signal,
             model_choice=model_choice,
+            monotone=monotone,
             excluded=excluded,
             output_mode=output_mode,
             heatmap_mode=heatmap_mode,
@@ -729,6 +734,7 @@ def _handle_chirp(app, params):
     fit_state = auto_chirp.fit(
         source.wavelengths, source.times, source.data,
         mode=signal, excluded=excluded or (), choice=model_choice,
+        monotone=monotone,
     )
     step_params = _build_auto_chirp_params(fit_state, output_mode, heatmap_mode)
     return {

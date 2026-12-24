@@ -32,8 +32,9 @@ def synthetic(mode="step", reverse=False, offset=0., irregular=False, size=48):
     return Dataset.derived(t, w, y, "sim.csv"), zero
 
 
-def parameters(ds, mode="step", choice="auto", output="common"):
-    state = auto_chirp.fit(ds.wavelengths, ds.times, ds.data, mode, choice=choice)
+def parameters(ds, mode="step", choice="auto", output="common", monotone="increasing"):
+    state = auto_chirp.fit(ds.wavelengths, ds.times, ds.data, mode, choice=choice,
+                           monotone=monotone)
     params = chirp_ops._chirp_step_params(state, output, "Common interpolated", state["bounds"])
     return json.loads(json.dumps(params, allow_nan=False))
 
@@ -87,11 +88,13 @@ class PeakTests(unittest.TestCase):
         y = ds.data[::-1, ::-1].copy()
         skip = (w >= 510) & (w <= 532)
         y[skip] = 1e6
-        r = auto_chirp.fit(w, ds.times[::-1], y, "artifact", [(510, 532)])
+        r = auto_chirp.fit(w, ds.times[::-1], y, "artifact", [(510, 532)],
+                           monotone="decreasing")
         self.assertTrue(np.all(r["status"][skip] == "excluded"))
         self.assertTrue(np.isnan(r["onset"][skip]).all())
         pred = auto_chirp.evaluate(w, r["model"], r["bounds"])
         self.assertLess(np.max(abs(pred-zero[::-1])), .02)
+        self.assertTrue(np.all(np.diff(pred[::-1]) <= 1e-9))
 
     def test_reject_noise_spike_and_fallback_to_step(self):
         ds, _ = synthetic()
@@ -177,13 +180,27 @@ class FastPathTests(unittest.TestCase):
 
 class NumericTests(unittest.TestCase):
     def test_bidirectional_and_irregular(self):
-        for reverse in (True, False):
-            ds, expected = synthetic(reverse=reverse, irregular=True)
-            params = parameters(ds)
+        ds_inc, expected_inc = synthetic(reverse=False, irregular=True)
+        params_inc = parameters(ds_inc)
+        self.assertEqual(params_inc["fit"]["model"]["kind"], "inverse")
+        self.assertEqual(params_inc["detect"]["monotone"], "increasing")
+        self.assertEqual(params_inc["detect"]["monotone_direction"], "increasing")
+        self.assertGreater(params_inc["detect"]["pairs"], 10)
+        actual_inc = apply("chirp_correct", ds_inc, params_inc)["chirp_t0_curve"]
+        self.assertLess(np.max(abs(actual_inc-expected_inc)), .02)
+        self.assertTrue(np.all(np.diff(actual_inc) >= -1e-9))
+        self.assertEqual(params_inc["detect"]["quality"], "good")
+
+        ds_dec, expected_dec = synthetic(reverse=True, irregular=True)
+        for mode_mono in ("decreasing", "auto"):
+            params = parameters(ds_dec, monotone=mode_mono)
             self.assertEqual(params["fit"]["model"]["kind"], "inverse")
+            self.assertEqual(params["detect"]["monotone"], mode_mono)
+            self.assertEqual(params["detect"]["monotone_direction"], "decreasing")
             self.assertGreater(params["detect"]["pairs"], 10)
-            actual = apply("chirp_correct", ds, params)["chirp_t0_curve"]
-            self.assertLess(np.max(abs(actual-expected)), .02)
+            actual = apply("chirp_correct", ds_dec, params)["chirp_t0_curve"]
+            self.assertLess(np.max(abs(actual-expected_dec)), .02)
+            self.assertTrue(np.all(np.diff(actual) <= 1e-9))
             self.assertEqual(params["detect"]["quality"], "good")
 
     def test_noise_jump_can_start_before_zero(self):
@@ -227,7 +244,7 @@ class NumericTests(unittest.TestCase):
     def test_all_models_replay_and_clipping(self):
         ds, expected = synthetic(reverse=True)
         for kind in ["inverse", "quadratic", "cubic", "spline"]:
-            params = parameters(ds, choice=kind)
+            params = parameters(ds, choice=kind, monotone="decreasing")
             curve = batch.chirp_curve(batch.shared_chirp_steps(params), 1)
             self.assertEqual(curve["fit"]["model"]["kind"], kind)
             for output in ("common", "high_order", "per_wavelength"):
@@ -236,8 +253,58 @@ class NumericTests(unittest.TestCase):
                 np.testing.assert_allclose(result["chirp_individual_times"], ds.times-t0[:, None])
                 self.assertLess(np.median(abs(t0-expected)), .02)
                 self.assertLess(t0[-1], t0[0])
+                self.assertTrue(np.all(np.diff(t0) <= 1e-9))
             ends = auto_chirp.evaluate([420., 800.], params["fit"]["model"], params["wl_bounds"])
             np.testing.assert_allclose(ends, t0[[0, -1]])
+
+    def test_monotone_constraint_suppresses_bends_and_reuses_cache(self):
+        rng = np.random.default_rng(19)
+        w = np.linspace(450., 750., 60)
+        t = np.arange(-2., 3., .02)
+        base = -0.2 + 0.4 * (w - 450.) / 300.
+        # Add a localized non-monotone dip large enough for spline to bend when unconstrained.
+        dip = -0.22 * np.exp(-((w - 605.) / 35.) ** 2)
+        zero = base + dip
+        x = (t - zero[:, None]) / .055
+        y = ndtr(x) + rng.normal(0., .004, (w.size, t.size)) + .05
+        ds = Dataset.derived(t, w, y, "bent.csv")
+
+        unconstrained = auto_chirp.fit(ds.wavelengths, ds.times, ds.data, choice="spline", monotone="none")
+        self.assertEqual(unconstrained["detect"]["monotone"], "none")
+        self.assertIsNone(unconstrained["detect"]["monotone_direction"])
+        dense_w = np.linspace(unconstrained["bounds"][0], unconstrained["bounds"][1], 300)
+        free_curve = auto_chirp.evaluate(dense_w, unconstrained["model"], unconstrained["bounds"])
+        self.assertTrue(np.any(np.diff(free_curve) < -1e-4))
+
+        cache = {}
+        first = auto_chirp.fit(ds.wavelengths, ds.times, ds.data, choice="inverse", cache=cache)
+        self.assertEqual(first["detect"]["monotone"], "increasing")
+        self.assertEqual(first["detect"]["monotone_direction"], "increasing")
+        with mock.patch.object(auto_chirp, "measure", side_effect=AssertionError):
+            for kind in ("inverse", "quadratic", "cubic", "spline"):
+                r = auto_chirp.fit(ds.wavelengths, ds.times, ds.data, choice=kind,
+                                   monotone="increasing", cache=cache)
+                self.assertEqual(r["detect"]["monotone"], "increasing")
+                self.assertEqual(r["detect"]["monotone_direction"], "increasing")
+                dw = np.linspace(r["bounds"][0], r["bounds"][1], 300)
+                c = auto_chirp.evaluate(dw, r["model"], r["bounds"])
+                self.assertTrue(np.all(np.diff(c) >= -1e-9), msg=f"{kind} not monotone increasing")
+                params = chirp_ops._chirp_step_params(r, "common", "Common interpolated", r["bounds"])
+                replayed = apply("chirp_correct", ds, json.loads(json.dumps(params)))["chirp_t0_curve"]
+                self.assertTrue(np.all(np.diff(replayed) >= -1e-9), msg=f"{kind} replay not monotone")
+            r_none = auto_chirp.fit(ds.wavelengths, ds.times, ds.data, choice="spline",
+                                    monotone="none", cache=cache)
+            self.assertEqual(r_none["detect"]["monotone"], "none")
+            self.assertIsNone(r_none["detect"]["monotone_direction"])
+
+        # Default increasing rejects clearly decreasing dispersion instead of silently flattening.
+        ds_dec, _ = synthetic(reverse=True)
+        with self.assertRaises(ValueError):
+            auto_chirp.fit(ds_dec.wavelengths, ds_dec.times, ds_dec.data)
+
+        # Invalid monotone mode raises ValueError.
+        with self.assertRaises(ValueError):
+            auto_chirp.fit(ds.wavelengths, ds.times, ds.data, monotone="invalid_mode")
 
     def test_old_inverse_replay_still_monotone(self):
         ds, _ = synthetic()
@@ -321,10 +388,11 @@ class DialogTests(unittest.TestCase):
     def test_diagnostics_preview_apply_and_invalidation(self):
         from test_background_robust import _FakeApp
         from ta_analyzer.ui_qt.dialogs.chirp import ChirpDialog
-        ds, _ = synthetic(reverse=True)
+        ds, _ = synthetic(reverse=False)
         app = _FakeApp(ds, lang="ZH")
         dlg = ChirpDialog(None, app)
         try:
+            self.assertEqual(dlg.monotone_combo.currentData(), "increasing")
             dlg.show()
             self.qapp.processEvents()
             from PySide6.QtCore import QEventLoop, QTimer
@@ -337,21 +405,30 @@ class DialogTests(unittest.TestCase):
             self.qapp.processEvents()
             self.assertTrue(dlg.auto_button.isEnabled())
             self.assertEqual(dlg.build_params()["method"], "auto")
+            self.assertEqual(dlg.build_params()["detect"]["monotone"], "increasing")
             diag = dlg.show_diagnostics()
             self.assertIsNotNone(diag)
             diag.close()
+            dlg.monotone_combo.setCurrentIndex(dlg.monotone_combo.findData("none"))
+            self.assertFalse(dlg.fit_state)
+            with mock.patch.object(auto_chirp, "measure", side_effect=AssertionError):
+                res_none = dlg.detect_auto()
+            self.assertIsNotNone(res_none)
+            self.assertEqual(res_none["detect"]["monotone"], "none")
             dlg.exclude_edit.setText("450-750")
             self.assertFalse(dlg.fit_state)
             self.assertIsNone(dlg.detect_auto())
             self.assertFalse(dlg.fit_state)
             dlg.exclude_edit.setText("500-510")
             dlg.model_combo.setCurrentIndex(dlg.model_combo.findData("spline"))
+            dlg.monotone_combo.setCurrentIndex(dlg.monotone_combo.findData("increasing"))
             self.assertIsNotNone(dlg.detect_auto())
             dlg.set_kinetics_mode("high_order")
             preview = dlg.preview_corrected()
             applied = dlg.apply()
             np.testing.assert_allclose(preview, applied.data, equal_nan=True)
             self.assertEqual(app.recorded_ops[-1][2]["fit"]["model"]["kind"], "spline")
+            self.assertEqual(app.recorded_ops[-1][2]["detect"]["monotone"], "increasing")
         finally:
             dlg.close()
 

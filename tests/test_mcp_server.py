@@ -110,6 +110,16 @@ class McpProtocolTests(unittest.TestCase):
         ):
             self.assertIn(required, names)
 
+        tools_by_name = {t["name"]: t for t in list_resp["result"]["tools"]}
+        self.assertEqual(
+            tools_by_name["ta_chirp"]["inputSchema"]["properties"]["monotone"]["default"],
+            "increasing",
+        )
+        self.assertEqual(
+            tools_by_name["ta_batch_run"]["inputSchema"]["properties"]["chirp_monotone"]["default"],
+            "increasing",
+        )
+
         # Verify both newline and Content-Length framing round-trip.
         buf = io.BytesIO()
         _write_message(buf, {"jsonrpc": "2.0", "id": 9, "method": "ping"}, "content-length")
@@ -142,6 +152,7 @@ class McpProtocolTests(unittest.TestCase):
                             "bg_mode": "time_window",
                             "bg_t_max": -0.5,
                             "chirp": "auto",
+                            "chirp_monotone": "none",
                         },
                     },
                 },
@@ -151,7 +162,11 @@ class McpProtocolTests(unittest.TestCase):
             self.assertFalse(resp["result"]["isError"])
             data = json.loads(resp["result"]["content"][0]["text"])
             self.assertEqual(data["counts"]["failed"], 0)
-            self.assertTrue((tmp_path / "processed" / "m_sample_workflow.tas").is_file())
+            tas_path = tmp_path / "processed" / "m_sample_workflow.tas"
+            self.assertTrue(tas_path.is_file())
+            tas = json.loads(tas_path.read_text(encoding="utf-8"))
+            chirp_step = next(s for s in tas["pipeline"] if s["op"] == "chirp_correct")
+            self.assertEqual(chirp_step["params"]["detect"]["monotone"], "none")
 
     @unittest.skipUnless(_QT_OK, "PySide6 unavailable")
     def test_mcp_live_bridge_tools_and_image_snapshot(self):

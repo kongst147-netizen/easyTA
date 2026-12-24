@@ -113,6 +113,7 @@ class ReviewSnapshotTests(unittest.TestCase):
             self.assertEqual(code, 0, msg=buf.getvalue())
             payload = json.loads(buf.getvalue())
             self.assertIn(payload["gate_status"], ("green", "yellow"))
+            self.assertEqual(payload["stages"]["chirp"][0]["monotone"], "increasing")
             self.assertEqual(len(payload["stage0"]["selected"]), 1)
             self.assertEqual(len(payload["stage0"]["skipped"]), 2)
             self.assertEqual(len(payload["stages"]["ta_overview"]), 1)
@@ -124,6 +125,19 @@ class ReviewSnapshotTests(unittest.TestCase):
             self.assertTrue((snap_dir / "preview_summary.json").is_file())
             # Zero files written into the raw data directory
             self.assertEqual(set(os.listdir(raw_dir)), before_files)
+            # Also verify --chirp-monotone none passes through preview cleanly
+            snap_none = tmp_path / "snaps_none"
+            buf_none = io.StringIO()
+            with contextlib.redirect_stdout(buf_none):
+                code_none = run_batch_cli([
+                    "preview", str(raw_dir),
+                    "--snapshot-dir", str(snap_none),
+                    "--bg-t-max", "-0.25",
+                    "--chirp-monotone", "none",
+                ])
+            self.assertEqual(code_none, 0, msg=buf_none.getvalue())
+            payload_none = json.loads(buf_none.getvalue())
+            self.assertEqual(payload_none["stages"]["chirp"][0]["monotone"], "none")
             # Preview .tas replays cleanly
             replay_dir = tmp_path / "replay"
             self.assertEqual(

@@ -205,6 +205,7 @@ def _process_single_dataset(
     chirp_heatmap_mode,
     ref_chirp_params,
     chirp_ref_offset,
+    chirp_monotone="increasing",
     crop_auto=False,
     crop_noise_ratio=4.0,
     crop_wl=None,
@@ -300,6 +301,7 @@ def _process_single_dataset(
                 fit_state = auto_chirp.fit(
                     cur_ds.wavelengths, cur_ds.times, cur_ds.data,
                     mode=chirp_signal, excluded=chirp_excluded or (), choice=chirp_model,
+                    monotone=chirp_monotone,
                 )
                 c_params = _build_auto_chirp_params(
                     fit_state, output_mode=chirp_output_mode, heatmap_mode=chirp_heatmap_mode,
@@ -309,6 +311,8 @@ def _process_single_dataset(
                     "mode": "auto",
                     "quality": detect.get("quality"),
                     "model_kind": (fit_state.get("model") or {}).get("kind"),
+                    "monotone": detect.get("monotone"),
+                    "monotone_direction": detect.get("monotone_direction"),
                     "rms_ps": float(fit_state["rms"]),
                     "coverage": float(detect.get("coverage")) if detect.get("coverage") is not None else None,
                     "count": detect.get("count"),
@@ -447,6 +451,7 @@ def _cmd_run(args):
                     chirp_model=args.chirp_model, chirp_excluded=chirp_excluded,
                     chirp_output_mode=args.chirp_output_mode, chirp_heatmap_mode=args.chirp_heatmap_mode,
                     ref_chirp_params=ref_chirp_params, chirp_ref_offset=args.chirp_ref_offset,
+                    chirp_monotone=args.chirp_monotone,
                     crop_auto=args.crop_auto, crop_noise_ratio=args.crop_noise_ratio, crop_wl=args.crop_wl,
                     node_seq_start=1,
                 )
@@ -467,6 +472,7 @@ def _cmd_run(args):
                     chirp_model=args.chirp_model, chirp_excluded=chirp_excluded,
                     chirp_output_mode=args.chirp_output_mode, chirp_heatmap_mode=args.chirp_heatmap_mode,
                     ref_chirp_params=b_ref_params, chirp_ref_offset=args.chirp_ref_offset,
+                    chirp_monotone=args.chirp_monotone,
                     crop_auto=args.crop_auto, crop_noise_ratio=args.crop_noise_ratio, crop_wl=args.crop_wl,
                     node_seq_start=seq,
                 )
@@ -591,6 +597,7 @@ def _cmd_run(args):
                     chirp_model=args.chirp_model, chirp_excluded=chirp_excluded,
                     chirp_output_mode=args.chirp_output_mode, chirp_heatmap_mode=args.chirp_heatmap_mode,
                     ref_chirp_params=ref_chirp_params, chirp_ref_offset=args.chirp_ref_offset,
+                    chirp_monotone=args.chirp_monotone,
                     crop_auto=args.crop_auto, crop_noise_ratio=args.crop_noise_ratio, crop_wl=args.crop_wl,
                     node_seq_start=1,
                 )
@@ -711,6 +718,7 @@ def _cmd_preview(args):
         chirp_mode=args.chirp,
         chirp_signal=args.chirp_signal,
         chirp_model=args.chirp_model,
+        chirp_monotone=args.chirp_monotone,
         chirp_excluded=_parse_excluded(args.chirp_exclude),
         ref_chirp_params=ref_chirp_params,
         chirp_ref_offset=args.chirp_ref_offset,
@@ -753,6 +761,7 @@ def _build_parser():
     p_run.add_argument("--chirp", choices=("none", "auto", "ref"), default="auto")
     p_run.add_argument("--chirp-signal", choices=("auto", "step", "pulse", "bipolar", "artifact"), default="auto")
     p_run.add_argument("--chirp-model", choices=("auto", "inverse", "quadratic", "cubic", "spline"), default="auto")
+    p_run.add_argument("--chirp-monotone", choices=("increasing", "decreasing", "auto", "none"), default="increasing", help="Monotonicity constraint for auto-chirp fitting.")
     p_run.add_argument("--chirp-exclude", default=None)
     p_run.add_argument("--chirp-output-mode", choices=("common", "high_order", "per_wavelength"), default="common")
     p_run.add_argument("--chirp-heatmap-mode", choices=("common", "individual"), default="common")
@@ -782,6 +791,7 @@ def _build_parser():
     p_prev.add_argument("--chirp", choices=("none", "auto", "ref"), default="auto")
     p_prev.add_argument("--chirp-signal", choices=("auto", "step", "pulse", "bipolar", "artifact"), default="auto")
     p_prev.add_argument("--chirp-model", choices=("auto", "inverse", "quadratic", "cubic", "spline"), default="auto")
+    p_prev.add_argument("--chirp-monotone", choices=("increasing", "decreasing", "auto", "none"), default="increasing", help="Monotonicity constraint for auto-chirp fitting.")
     p_prev.add_argument("--chirp-exclude", default=None)
     p_prev.add_argument("--chirp-ref", default=None)
     p_prev.add_argument("--chirp-ref-step", type=int, default=None)

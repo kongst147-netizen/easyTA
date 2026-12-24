@@ -231,7 +231,17 @@ class ChirpDialog(DialogBase):
                             ("cubic", "三次", "Cubic"),
                             ("spline", "平滑样条", "Smooth spline")]:
             self.model_combo.addItem(tr(zh, en), key)
-        for combo in (self.signal_combo, self.model_combo):
+        self.monotone_combo = QtWidgets.QComboBox()
+        self.monotone_combo.setObjectName("chirp_monotone_combo")
+        self.monotone_combo.setToolTip(tr(
+            "默认强制色散曲线随波长单调递增，抑制散射/慢上升沿导致的回折。若光路含啁啾镜补偿后真实高阶非单调色散，请选“不约束”。",
+            "Defaults to monotonically increasing dispersion to suppress bends from scatter or slow rise. Use Unconstrained for genuine compensated higher-order dispersion."))
+        for key, zh, en in [("increasing", "单调递增", "Monotone ↑"),
+                            ("decreasing", "单调递减", "Monotone ↓"),
+                            ("auto", "单调自动", "Monotone auto"),
+                            ("none", "不约束", "Unconstrained")]:
+            self.monotone_combo.addItem(tr(zh, en), key)
+        for combo in (self.signal_combo, self.model_combo, self.monotone_combo):
             row.addWidget(combo)
             combo.currentIndexChanged.connect(self._invalidate_auto)
         row.addWidget(QtWidgets.QLabel(tr("排除波段 (nm)", "Exclude (nm)")))
@@ -290,13 +300,14 @@ class ChirpDialog(DialogBase):
             return
         args = (ds.wavelengths, ds.times, ds.data, self.signal_combo.currentData(),
                 excluded, self.model_combo.currentData())
+        monotone = self.monotone_combo.currentData()
         cache = self._detection_cache
         self._set_fitting(True)
         self.set_status(tr("正在追踪零点附近的信号…", "Tracking signals near time zero…"))
 
         def compute():
             try:
-                return fit(*args, cache=cache), ""
+                return fit(*args, monotone=monotone, cache=cache), ""
             except Exception as exc:
                 return None, str(exc)
 
@@ -315,7 +326,8 @@ class ChirpDialog(DialogBase):
     def _set_fitting(self, busy):
         self._fitting = busy
         for widget in (self.auto_button, self.signal_combo, self.model_combo,
-                       self.exclude_edit, self.half_peak_button, self.noise_jump_button):
+                       self.monotone_combo, self.exclude_edit,
+                       self.half_peak_button, self.noise_jump_button):
             widget.setEnabled(not busy)
         for label, button in self.footer_buttons.items():
             if label != self._table["cancel"]:
@@ -400,6 +412,19 @@ class ChirpDialog(DialogBase):
             desc = detail % (100*d["coverage"], 100*d["max_gap"], d["pairs"], 1000*d["raw_rms_ps"])
             if d.get("sampled"):
                 desc += tr(" · 抽样 %d/%d", " · sampled %d/%d") % (d["total"], d["eligible"])
+        mono = d.get("monotone")
+        if mono:
+            mono_dir = d.get("monotone_direction")
+            mono_labels = {
+                "increasing": tr("单调递增", "Monotone ↑"),
+                "decreasing": tr("单调递减", "Monotone ↓"),
+                "auto": tr("单调自动", "Monotone auto"),
+                "none": tr("不约束", "Unconstrained"),
+            }
+            label = mono_labels.get(mono, str(mono))
+            if mono == "auto" and mono_dir in ("increasing", "decreasing"):
+                label += " (%s)" % mono_labels[mono_dir]
+            desc += " · " + label
         layout.addWidget(QtWidgets.QLabel(desc))
         scores = "   ".join("%s %.1f" % (self.model_combo.itemText(self.model_combo.findData(k)), 1000*v)
                             for k, v in d["cv_ps"].items())
@@ -943,8 +968,8 @@ class ChirpDialog(DialogBase):
         self.draw_heat(True)
         return self.fit_state
 
-    def configure_auto(self, *, signal=None, model_choice=None, excluded=None,
-                       output_mode=None, heatmap_mode=None):
+    def configure_auto(self, *, signal=None, model_choice=None, monotone=None,
+                       excluded=None, output_mode=None, heatmap_mode=None):
         """Programmatically configure auto-chirp controls without modal popups."""
         if signal is not None:
             idx = self.signal_combo.findData(str(signal))
@@ -954,6 +979,10 @@ class ChirpDialog(DialogBase):
             idx = self.model_combo.findData(str(model_choice))
             if idx >= 0:
                 self.model_combo.setCurrentIndex(idx)
+        if monotone is not None:
+            idx = self.monotone_combo.findData(str(monotone))
+            if idx >= 0:
+                self.monotone_combo.setCurrentIndex(idx)
         if excluded is not None:
             if isinstance(excluded, str):
                 self.exclude_edit.setText(excluded)

@@ -923,6 +923,7 @@ def run_snapshot_preview(
     chirp_mode="auto",
     chirp_signal="auto",
     chirp_model="auto",
+    chirp_monotone="increasing",
     chirp_excluded=(),
     ref_chirp_params=None,
     chirp_ref_offset=False,
@@ -1095,6 +1096,7 @@ def run_snapshot_preview(
                 fit_state = auto_chirp.fit(
                     ref_ds.wavelengths, ref_ds.times, ref_ds.data,
                     mode=chirp_signal, excluded=chirp_excluded or (), choice=chirp_model,
+                    monotone=chirp_monotone,
                 )
                 ref_params = _build_auto_chirp_params(fit_state)
                 fit_order = [ref_idx] + [i for i in range(len(bg_nodes)) if i != ref_idx]
@@ -1130,6 +1132,8 @@ def run_snapshot_preview(
                         "quality": det.get("quality"),
                         "signal": det.get("signal"),
                         "model_kind": (fit_state.get("model") or {}).get("kind"),
+                        "monotone": det.get("monotone"),
+                        "monotone_direction": det.get("monotone_direction"),
                         "rms_ps": float(fit_state["rms"]),
                         "rms_fs": rms_fs,
                         "bounds_nm": list(fit_state.get("bounds") or []),
@@ -1150,6 +1154,7 @@ def run_snapshot_preview(
                         fs = auto_chirp.fit(
                             ds.wavelengths, ds.times, ds.data,
                             mode=chirp_signal, excluded=chirp_excluded or (), choice=chirp_model,
+                            monotone=chirp_monotone,
                         )
                         params = _build_auto_chirp_params(fs)
                         det = fs.get("detect") or {}
@@ -1160,6 +1165,8 @@ def run_snapshot_preview(
                             "quality": det.get("quality"),
                             "signal": det.get("signal"),
                             "model_kind": (fs.get("model") or {}).get("kind"),
+                            "monotone": det.get("monotone"),
+                            "monotone_direction": det.get("monotone_direction"),
                             "rms_ps": float(fs["rms"]),
                             "rms_fs": float(fs["rms"]) * 1e3,
                             "bounds_nm": list(fs.get("bounds") or []),
